@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { readBridgeLines, encodeBridgeFrame } = require("./remoteBridgeFraming.cjs");
 const { spawn } = require("node:child_process");
+const { createRemoteProjectionQueue } = require("./remoteProjectionQueue.cjs");
 const { sshEnvironment } = require("./sshEnvironment.cjs");
 const { buildNodeFindSnippet } = require("./sshRemoteNode.cjs");
 const { createHash } = require("node:crypto");
@@ -12,6 +13,13 @@ const { planHomeStateSync } = require("./homeStateSync.cjs");
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const STAGING_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAYS_MS = [1_500, 3_000, 6_000, 10_000, 15_000];
+
+// A read issued after an observed write must not join a flight dispatched
+// before that write, even if the filesystem watch has not arrived yet.
+const PROJECTION_WRITE_RPCS = new Set([
+  "projection.invalidate", "chat.submitTurn", "chat.submitSteer", "chat.submitTurnControl",
+  "chat.updatePins", "artifact.submit", "files.os.write", "files.workerEnv.write", "sync.applyBundle",
+]);
 
 function shellSingleQuote(value) {
   return `'${String(value).replaceAll("'", `'\\''`)}'`;
@@ -185,6 +193,7 @@ function createSshRemoteClient({
   let rl = null;
   let nextRpcId = 1;
   const pending = new Map();
+  const projectionQueue = createRemoteProjectionQueue();
 
   let connectionState = "disconnected";
   let lastError = null;
@@ -284,12 +293,14 @@ function createSshRemoteClient({
         err.deliveryState = message.error.data?.deliveryState;
         entry.reject(err);
       } else {
+        if (PROJECTION_WRITE_RPCS.has(entry.method)) projectionQueue.advance();
         entry.resolve(message.result);
       }
       return;
     }
     if (message && typeof message.method === "string") {
       if (message.method === "projection.changed") {
+        projectionQueue.advance();
         onProjectionChanged?.(message.params);
         emitter.emit("projection-changed", message.params);
       } else if (message.method === "runtime.state") {
@@ -310,7 +321,7 @@ function createSshRemoteClient({
         pending.delete(id);
         reject(new Error(`Remote RPC '${method}' on '${profile.host}' timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { method, resolve, reject, timer });
       try {
         child.stdin.write(encodeBridgeFrame({ jsonrpc: "2.0", id, method, params }));
       } catch (error) {
@@ -348,6 +359,7 @@ function createSshRemoteClient({
   }
 
   function cleanupProcess() {
+    projectionQueue.reset("SSH projection connection closed.");
     if (rl) {
       try { rl.close(); } catch {}
       rl = null;
@@ -487,6 +499,7 @@ function createSshRemoteClient({
 
   async function close() {
     closedByUser = true;
+    projectionQueue.reset("SSH projection connection closed.");
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -506,7 +519,12 @@ function createSshRemoteClient({
 
   // ProjectionStore-compatible facade
   const projectionStore = {
-    read: (req) => request("projection.read", req),
+    read(req) {
+      if (closedByUser || connectionState !== "connected") {
+        return Promise.reject(new Error("SSH projection is unavailable while the target is disconnected."));
+      }
+      return projectionQueue.read(req, normalized => request("projection.read", normalized));
+    },
     invalidate: (notify = true, kind) => {
       void request("projection.invalidate", { notify, kind }).catch(() => {});
     },

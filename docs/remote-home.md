@@ -52,6 +52,11 @@ The controller stages a content-addressed Node bundle under
 notifications use bounded JSON frames over the SSH process's stdio. The
 bridge uses the existing projection and artifact-delivery contracts where
 the Home lives; it does not expose a network listener or copy the ledger.
+Identical pending projection reads share one SSH request per connection.
+Ledger changes and observed writes separate fresh reads from earlier work.
+Distinct reads remain bounded; queued reads expire and are not replayed
+after a disconnect.
+
 Interactive terminals use a separate SSH PTY. A disconnected request with
 an uncertain result is not retried automatically. Runtime readiness comes
 from the remote control socket, not from SSH connection success.

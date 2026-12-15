@@ -163,7 +163,7 @@ const {
 const { createCodexUsageReader } = require("./codexUsage.cjs");
 const { createTerminalHost } = require("./terminalHost.cjs");
 const { createSshRemoteClient, shellSingleQuote, syncLocalHomeOverSsh, testSshProfile } = require("./sshRemoteClient.cjs");
-const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget, createRemoteProjectionQueue } = require("./remoteClientWindow.cjs");
+const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
 const sshWindows = new Map();
 const ipcMain = { handle: handleClientRequest, on: electronIpcMain.on.bind(electronIpcMain) };
 let sshProfiles;
@@ -1973,7 +1973,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
   if (primary) primaryWindow = win;
   const clientWebContentsId = win.webContents.id;
   if (options.sshTarget) {
-    sshWindows.set(clientWebContentsId, { profile: options.sshTarget, client: null, generation: 0, enqueueProjection: createRemoteProjectionQueue() });
+    sshWindows.set(clientWebContentsId, { profile: options.sshTarget, client: null, generation: 0 });
     win.webContents.session?.setPermissionRequestHandler((_contents, _permission, answer) => answer(false));
     win.webContents.session?.setPermissionCheckHandler(() => false);
   }
@@ -3121,12 +3121,12 @@ function handleClientRequest(channel, localHandler) {
         return { ...result, action: "resolve" };
       }
       const result = operation === "projection-read"
-        ? await target.enqueueProjection(() => {
-          requireSshWindowAccess(event, token);
-          if (target.client !== client || target.retired) throw new Error("The SSH window access changed.");
-          return client.request(remoteWindowRpcs[operation], request);
-        })
+        ? await client.projectionStore.read(request)
         : await client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
+      if (operation === "projection-read") {
+        requireSshWindowAccess(event, token);
+        if (target.client !== client || target.retired) throw new Error("The SSH window access changed.");
+      }
       if ((isolatedRemote || remoteProduct) && operation === "projection-read"
         && ["projection.operator.os.scope", "projection.client_surfaces.list"].includes(request.method)) {
         const detail = request.method === "projection.operator.os.scope"

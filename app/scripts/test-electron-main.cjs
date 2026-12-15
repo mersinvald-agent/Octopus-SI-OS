@@ -270,6 +270,7 @@ function overrides(world) {
           runtimeHostState: () => ({ ready: true, home: profile.remoteHome }),
           snapshot: () => snap,
           request: async (method) => { assert.equal(closed, false); return { host: profile.host, method }; },
+          projectionStore: { read: async () => { assert.equal(closed, false); return { host: profile.host, method: "projection.read" }; } },
           close: async () => { closed = true; world.events.push(["ssh-close", profile.host]); },
         };
       },

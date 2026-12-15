@@ -158,18 +158,21 @@ test("the remote Node resolver uses only the selected dotenv assignment and skip
 });
 
 test("remote projection bursts stay below the bridge pending-request limit", async () => {
-  const { createRemoteProjectionQueue } = require("../electron/remoteClientWindow.cjs");
+  const { createRemoteProjectionQueue } = require("../electron/remoteProjectionQueue.cjs");
   const queue = createRemoteProjectionQueue();
   let active = 0, peak = 0;
-  const operations = Array.from({ length: 48 }, (_, i) => queue(async () => {
-    active += 1;
-    peak = Math.max(peak, active);
-    try {
-      await new Promise(resolve => setImmediate(resolve));
-      if (i === 0) throw new Error("first read failed");
-      return i;
-    } finally { active -= 1; }
-  }));
+  const operations = Array.from({ length: 48 }, (_, i) => queue.read(
+    projectionReadRequest("projection.operator.run.activity", { run_id: "run_" + i }),
+    async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        if (i === 0) throw new Error("first read failed");
+        return i;
+      } finally { active -= 1; }
+    },
+  ));
   const results = await Promise.allSettled(operations);
   assert.equal(peak, 12);
   assert.equal(results[0].status, "rejected");

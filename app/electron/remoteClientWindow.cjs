@@ -30,23 +30,4 @@ function switchClientTarget({ open, retire, previous, next }) {
   return replacement;
 }
 
-// Bound projection bursts independently of the bridge RPC limit so a
-// renderer refresh cannot starve chat, status, or other SSH requests.
-function createRemoteProjectionQueue() {
-  let active = 0;
-  const waiting = [];
-  function drain() {
-    while (active < 12 && waiting.length) {
-      const { operation, resolve, reject } = waiting.shift();
-      active += 1;
-      Promise.resolve().then(operation).then(resolve, reject).finally(() => { active -= 1; drain(); });
-    }
-  }
-  return operation => new Promise((resolve, reject) => {
-    if (waiting.length >= 128) return reject(new Error("Too many queued SSH projection reads."));
-    waiting.push({ operation, resolve, reject });
-    drain();
-  });
-}
-
-module.exports = { RPC, LOCAL_UI, switchClientTarget, createRemoteProjectionQueue };
+module.exports = { RPC, LOCAL_UI, switchClientTarget };
