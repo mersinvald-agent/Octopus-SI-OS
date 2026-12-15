@@ -38,4 +38,22 @@ function switchClientTarget({ open, retire, previous, next }) {
   return replacement;
 }
 
-module.exports = { RPC, LOCAL_UI, AUTHENTICATED_LOCAL_UI, switchClientTarget };
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const ARTIFACT_SUBMIT_TIMEOUT_MS = 90_000;
+const CHAT_ARTIFACTS_DEFAULT_WAIT_MS = 30_000;
+const CHAT_ARTIFACTS_MAX_WAIT_MS = 60_000;
+const CHAT_ARTIFACTS_TIMEOUT_HEADROOM_MS = 30_000;
+
+function rpcTimeoutMs(operation, request) {
+  if (operation === "submit-interface-artifact") return ARTIFACT_SUBMIT_TIMEOUT_MS;
+  if (operation === "operator-chat-artifacts-read") {
+    const raw = Number(request?.waitMs);
+    const waitMs = Number.isFinite(raw) && raw > 0
+      ? Math.min(CHAT_ARTIFACTS_MAX_WAIT_MS, Math.floor(raw))
+      : CHAT_ARTIFACTS_DEFAULT_WAIT_MS;
+    return waitMs + CHAT_ARTIFACTS_TIMEOUT_HEADROOM_MS;
+  }
+  return DEFAULT_RPC_TIMEOUT_MS;
+}
+
+module.exports = { RPC, LOCAL_UI, AUTHENTICATED_LOCAL_UI, switchClientTarget, rpcTimeoutMs };

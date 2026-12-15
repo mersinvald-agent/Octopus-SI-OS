@@ -84,6 +84,16 @@ test("named profiles persist independently and switching A to B to Local retires
   assert.deepEqual(events, ["open A", "open B", "retire A", "open Local", "retire B"]);
 });
 
+test("remote window RPC timeout gives chat artifact long-polls headroom above waitMs", () => {
+  const { rpcTimeoutMs } = require("../electron/remoteClientWindow.cjs");
+  assert.equal(rpcTimeoutMs("submit-interface-artifact", {}), 90_000);
+  assert.equal(rpcTimeoutMs("operator-chat-artifacts-read", { waitMs: 20_000 }), 50_000);
+  assert.equal(rpcTimeoutMs("operator-chat-artifacts-read", { waitMs: 30_000 }), 60_000);
+  assert.equal(rpcTimeoutMs("operator-chat-artifacts-read", { waitMs: 120_000 }), 90_000);
+  assert.equal(rpcTimeoutMs("operator-chat-artifacts-read", {}), 60_000);
+  assert.equal(rpcTimeoutMs("os-file-read", {}), 30_000);
+});
+
 test("macOS SSH environment preserves explicit sockets, bounds launchctl and caches discoveries", () => {
   const env = { PATH: "/usr/bin", OTHER: "kept" };
   let calls = 0, time = 0;

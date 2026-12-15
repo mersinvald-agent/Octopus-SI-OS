@@ -1,10 +1,186 @@
-module.exports = { invalidationProjection };
+module.exports = { invalidationProjection, scopedWatchMode, createScopedTreeWatcher };
 
 const crypto = require("node:crypto");
 const fsSync = require("node:fs");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { projectionTruthChange } = require("./registryRows.cjs");
+
+function scopedWatchMode(relDir) {
+  if (!relDir) return "shallow";
+  const parts = relDir.split("/");
+  const [a, b, c] = parts;
+  if (parts.length === 1) {
+    if (a === "registry") return "recursive";
+    if (["state", "ledger", "app-server-control", "client", "client-state", "interfaces"].includes(a)) return "shallow";
+    return null;
+  }
+  if (parts.length === 2) {
+    if (a === "state") {
+      if (b === "change-journals") return "recursive";
+      if (b === "runs" || b === "ee_instances") return "shallow";
+      return null;
+    }
+    if (a === "client") {
+      if (b === "package-state") return "recursive";
+      if (b === "agents") return "shallow";
+      return null;
+    }
+    if (a === "client-state" && b === "workspace") return "recursive";
+    if (a === "interfaces") return "shallow";
+    return null;
+  }
+  if (parts.length === 3 && a === "interfaces" && c === "worker-environments") return "shallow";
+  if (parts.length === 4 && a === "interfaces" && c === "worker-environments") return "shallow";
+  return null;
+}
+
+function parentRelDir(relDir) {
+  const index = relDir.lastIndexOf("/");
+  return index === -1 ? "" : relDir.slice(0, index);
+}
+
+function createScopedTreeWatcher(root, onFilename, onError, watchFn = fsSync.watch) {
+  const watchers = new Map();
+  let closed = false;
+
+  function closeSubtree(prefix) {
+    for (const [dir, watcher] of [...watchers.entries()]) {
+      if (dir === prefix || (prefix ? dir.startsWith(`${prefix}/`) : true)) {
+        watchers.delete(dir);
+        try { watcher.close(); } catch {}
+      }
+    }
+  }
+
+  function emitExistingRecursive(absDir, relDir) {
+    let entries;
+    try {
+      entries = fsSync.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const childAbs = path.join(absDir, entry.name);
+      if (entry.isDirectory()) emitExistingRecursive(childAbs, childRel);
+      else if (entry.isFile()) onFilename(childRel);
+    }
+  }
+
+  function scanShallowChildren(relDir, emitExisting) {
+    if (closed) return;
+    const absDir = relDir ? path.join(root, relDir) : root;
+    let entries;
+    try {
+      entries = fsSync.readdirSync(absDir, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+        if (relDir) closeSubtree(relDir);
+        return;
+      }
+      throw error;
+    }
+    const presentDirs = new Set();
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (scopedWatchMode(childRel)) {
+          presentDirs.add(childRel);
+          syncDir(childRel, emitExisting);
+        }
+      } else if (emitExisting && entry.isFile()) {
+        onFilename(childRel);
+      }
+    }
+    for (const dir of [...watchers.keys()]) {
+      if (dir && parentRelDir(dir) === relDir && !presentDirs.has(dir)) {
+        closeSubtree(dir);
+      }
+    }
+  }
+
+  function syncDir(relDir, emitExisting) {
+    if (closed) return;
+    const mode = scopedWatchMode(relDir);
+    if (!mode) return;
+    const absDir = relDir ? path.join(root, relDir) : root;
+    let stat;
+    try {
+      stat = fsSync.lstatSync(absDir);
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+        if (relDir) closeSubtree(relDir);
+        return;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      if (relDir) closeSubtree(relDir);
+      return;
+    }
+    if (watchers.has(relDir)) return;
+    const watcher = watchFn(absDir, { recursive: mode === "recursive", persistent: false }, (_event, filename) => {
+      if (closed) return;
+      if (filename === null || filename === undefined) {
+        if (mode === "shallow") {
+          try { scanShallowChildren(relDir, true); } catch (error) { fail(error); return; }
+        }
+        onFilename(relDir || null);
+        return;
+      }
+      const name = (Buffer.isBuffer(filename) ? filename.toString("utf8") : String(filename))
+        .replaceAll("\\", "/")
+        .replace(/^\/+|\/+$/g, "");
+      const childRel = relDir ? (name ? `${relDir}/${name}` : relDir) : name;
+      if (mode === "shallow" && name && !name.includes("/") && scopedWatchMode(childRel)) {
+        try { syncDir(childRel, true); } catch (error) { fail(error); return; }
+      }
+      onFilename(childRel);
+    });
+    watcher.on("error", (error) => {
+      if (closed) return;
+      if (relDir && (error?.code === "ENOENT" || error?.code === "EPERM" || error?.code === "EACCES") && !fsSync.existsSync(absDir)) {
+        closeSubtree(relDir);
+        return;
+      }
+      fail(error);
+    });
+    watchers.set(relDir, watcher);
+    if (mode === "shallow") {
+      scanShallowChildren(relDir, emitExisting);
+    } else if (emitExisting) {
+      emitExistingRecursive(absDir, relDir);
+    }
+  }
+
+  function fail(error) {
+    if (closed) return;
+    closed = true;
+    closeSubtree("");
+    onError(error);
+  }
+
+  try {
+    syncDir("", false);
+  } catch (error) {
+    closed = true;
+    closeSubtree("");
+    throw error;
+  }
+
+  return {
+    close() {
+      closed = true;
+      closeSubtree("");
+    },
+    watchedDirs() {
+      return [...watchers.keys()].sort();
+    },
+  };
+}
 
 function invalidationProjection(store) {
   let projectionGeneration = 1;
@@ -32,25 +208,38 @@ function invalidationProjection(store) {
   }
 
   function ensureProjectionWatchers() {
+    const useScoped = store.useScopedProjectionWatchers ?? (process.platform === "linux");
     for (const root of projectionWatchRoots()) {
       if (projectionWatchers.has(root)) continue;
       try {
-        const watcher = require("node:fs").watch(root, { recursive: true, persistent: false }, (_event, filename) => {
+        const onFilename = (filename) => {
           const change = projectionTruthChange(filename);
           if (change === "policy") invalidateProjection(true, "structure", filename);
           else if (change === "structure") invalidateProjection(false, "structure", filename);
           else if (change === "runs") invalidateProjection(false, "runs", filename);
           else if (change === "files") invalidateProjection(false, "files", filename);
           else if (change === "ledger" || change === "state") signalLedgerProjectionChange();
-        });
-        watcher.on("error", (error) => {
-          try { watcher.close(); } catch {}
-          projectionWatchers.delete(root);
+        };
+        const onError = (error) => {
+          const current = projectionWatchers.get(root);
+          if (current) {
+            projectionWatchers.delete(root);
+            try { current.close(); } catch {}
+          }
           projectionWatchHealth.set(root, String(error?.message ?? error));
           invalidateProjection();
           ensureProjectionFallbackWatchers();
           ensureProjectionFallbackPoller();
-        });
+        };
+        const watcher = useScoped
+          ? createScopedTreeWatcher(root, onFilename, onError, require("node:fs").watch)
+          : (() => {
+            const nativeWatcher = require("node:fs").watch(root, { recursive: true, persistent: false }, (_event, filename) => {
+              onFilename(filename);
+            });
+            nativeWatcher.on("error", onError);
+            return nativeWatcher;
+          })();
         projectionWatchers.set(root, watcher);
         projectionWatchHealth.delete(root);
         invalidateProjection();
@@ -166,7 +355,10 @@ function invalidationProjection(store) {
         if (entry.isSymbolicLink()) continue;
         const absolute = path.join(current, entry.name);
         if (entry.isDirectory()) {
-          pending.push(absolute);
+          const relativeDir = path.relative(root, absolute).replaceAll("\\", "/");
+          if (!relativeDir.startsWith("interfaces/") || scopedWatchMode(relativeDir)) {
+            pending.push(absolute);
+          }
           continue;
         }
         if (!entry.isFile()) continue;

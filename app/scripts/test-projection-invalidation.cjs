@@ -595,3 +595,78 @@ test("application message routes preserve active and archived bindings and show 
   assert.ok(application.partially_connected_run_ids.includes("exact"));
   assert.ok(application.connected_run_ids.includes("result"));
 });
+
+test("scoped tree watcher watches only projection truth paths, skips noisy subtrees, and tracks dynamic dirs", async () => {
+  const { createScopedTreeWatcher, scopedWatchMode } = require("../electron/projection/invalidation.cjs");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "oct-scoped-watch-"));
+  for (const dir of [
+    "registry/interface/provider",
+    "state/runs",
+    "state/ee_instances",
+    "ledger/blobs",
+    "interfaces/provider/codex-home/sessions/2026",
+    "interfaces/provider/streams",
+    "interfaces/provider/worker-environments/env_1/workspace/deep",
+    "interface-hand-in/provider",
+  ]) {
+    await fs.mkdir(path.join(root, dir), { recursive: true });
+  }
+  assert.equal(scopedWatchMode("interfaces/provider/codex-home"), null);
+  assert.equal(scopedWatchMode("interfaces/provider/worker-environments/env_1/workspace"), null);
+  assert.equal(scopedWatchMode("ledger/blobs"), null);
+  assert.equal(scopedWatchMode("interface-hand-in"), null);
+  assert.equal(scopedWatchMode("interfaces/provider/worker-environments/env_1"), "shallow");
+
+  const seen = [];
+  const errors = [];
+  const watcher = createScopedTreeWatcher(root, (file) => seen.push(file), (err) => errors.push(err));
+  const waitFor = async (predicate, label) => {
+    const until = Date.now() + 3000;
+    while (!seen.some(predicate) && Date.now() < until) await delay(20);
+    assert.ok(seen.some(predicate), `Missing ${label}; saw ${JSON.stringify(seen)}`);
+  };
+  try {
+    const initialDirs = watcher.watchedDirs();
+    assert.ok(initialDirs.includes("interfaces/provider"));
+    assert.ok(initialDirs.includes("interfaces/provider/worker-environments/env_1"));
+    assert.ok(initialDirs.includes("ledger"));
+    assert.ok(!initialDirs.some((d) => d.includes("codex-home") || d.includes("streams") || d.includes("blobs") || d.includes("workspace") || d.includes("interface-hand-in")),
+      `Unexpected noisy watches: ${JSON.stringify(initialDirs)}`);
+
+    // Noisy writes must not emit events.
+    await fs.writeFile(path.join(root, "interfaces/provider/codex-home/sessions/2026/rollout.jsonl"), "{}\n");
+    await fs.writeFile(path.join(root, "interfaces/provider/streams/s.log"), "x");
+    await fs.writeFile(path.join(root, "interfaces/provider/worker-environments/env_1/workspace/deep/a.txt"), "x");
+    await fs.writeFile(path.join(root, "ledger/blobs/abc"), "blob");
+    await fs.writeFile(path.join(root, "interface-hand-in/provider/m.json"), "{}");
+    await delay(150);
+    assert.deepEqual(seen, [], `Noisy subtrees should produce no events: ${JSON.stringify(seen)}`);
+
+    // Truth writes across existing and dynamically created directories must emit.
+    await fs.writeFile(path.join(root, "ledger/movements.jsonl"), "{}\n");
+    await waitFor((f) => f === "ledger/movements.jsonl", "ledger/movements.jsonl");
+    await fs.writeFile(path.join(root, "interfaces/provider/worker-environments/env_1/live_state.json"), "{}");
+    await waitFor((f) => f === "interfaces/provider/worker-environments/env_1/live_state.json", "live_state.json");
+
+    await fs.mkdir(path.join(root, "interfaces/new_iface/worker-environments/env_2"), { recursive: true });
+    await fs.writeFile(path.join(root, "interfaces/new_iface/environment.json"), "{}");
+    await fs.writeFile(path.join(root, "interfaces/new_iface/worker-environments/env_2/live_state.json"), "{}");
+    await waitFor((f) => f === "interfaces/new_iface/environment.json", "new_iface/environment.json");
+    await waitFor((f) => f === "interfaces/new_iface/worker-environments/env_2/live_state.json", "new_iface env_2 live_state.json");
+    assert.ok(watcher.watchedDirs().includes("interfaces/new_iface/worker-environments/env_2"));
+
+    await fs.mkdir(path.join(root, "client-state/workspace/receipts"), { recursive: true });
+    await fs.writeFile(path.join(root, "client-state/workspace/receipts/r.json"), "{}");
+    await waitFor((f) => f === "client-state/workspace/receipts/r.json", "workspace receipt");
+
+    // Removing a dynamic interface cleans up its watchers.
+    await fs.rm(path.join(root, "interfaces/new_iface"), { recursive: true, force: true });
+    const until = Date.now() + 3000;
+    while (watcher.watchedDirs().some((d) => d.startsWith("interfaces/new_iface")) && Date.now() < until) await delay(20);
+    assert.ok(!watcher.watchedDirs().some((d) => d.startsWith("interfaces/new_iface")));
+    assert.deepEqual(errors, []);
+  } finally {
+    watcher.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

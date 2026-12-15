@@ -163,7 +163,7 @@ const {
 const { createCodexUsageReader } = require("./codexUsage.cjs");
 const { createTerminalHost } = require("./terminalHost.cjs");
 const { createSshRemoteClient, shellSingleQuote, syncLocalHomeOverSsh, testSshProfile } = require("./sshRemoteClient.cjs");
-const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, AUTHENTICATED_LOCAL_UI: remoteWindowAuthenticatedLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
+const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, AUTHENTICATED_LOCAL_UI: remoteWindowAuthenticatedLocalUi, switchClientTarget, rpcTimeoutMs: remoteWindowRpcTimeoutMs } = require("./remoteClientWindow.cjs");
 const { attachmentList } = require("./remoteAttachments.cjs");
 const sshWindows = new Map();
 const ipcMain = { handle: handleClientRequest, on: electronIpcMain.on.bind(electronIpcMain) };
@@ -3148,7 +3148,7 @@ function handleClientRequest(channel, localHandler) {
       }
       const result = operation === "projection-read"
         ? await client.projectionStore.read(request)
-        : await client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
+        : await client.request(remoteWindowRpcs[operation], request, { timeoutMs: remoteWindowRpcTimeoutMs(operation, request) });
       if (operation === "projection-read") {
         requireSshWindowAccess(event, token);
         if (target.client !== client || target.retired) throw new Error("The SSH window access changed.");

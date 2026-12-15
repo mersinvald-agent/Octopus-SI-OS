@@ -10,7 +10,7 @@ function projectionKey(request) {
 // One scheduler per SSH client. Only pending work is shared; fulfilled
 // snapshots are never cached here. A ledger notification separates successive
 // reads of the same key, but all queued callers can use the next dispatch.
-function createRemoteProjectionQueue({ concurrency = 12, maxWaiting = 128, waitMs = 20_000 } = {}) {
+function createRemoteProjectionQueue({ concurrency = 12, maxWaiting = 128, waitMs = 45_000 } = {}) {
   const running = new Map();
   const waiting = new Map();
   let generation = 0;
