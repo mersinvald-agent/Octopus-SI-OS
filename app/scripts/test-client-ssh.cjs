@@ -6,6 +6,7 @@ const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { PassThrough } = require("node:stream");
 const { test } = require("node:test");
+const { createHash, randomUUID } = require("node:crypto");
 const { WebSocketServer } = require("ws");
 const { buildRemoteBridgeBundle } = require("./build-remote-bridge.cjs");
 const { createSshProfileStore, buildSshBaseArgs, parseRemoteSshStartupOptions, validateSshProfileDraft } = require("../electron/sshProfiles.cjs");
@@ -13,6 +14,8 @@ const { createSshRemoteClient, syncLocalHomeOverSsh, shellSingleQuote } = requir
 const { createSshEnvironmentResolver } = require("../electron/sshEnvironment.cjs");
 const { buildNodeFindSnippet } = require("../electron/sshRemoteNode.cjs");
 const { readBridgeLines } = require("../electron/remoteBridgeFraming.cjs");
+const { createClientAttachmentStagingStore } = require("../electron/clientAttachments.cjs");
+const { CHUNK_BYTES } = require("../electron/remoteAttachments.cjs");
 const { projectionReadRequest } = require("../electron/projectionReadContract.cjs");
 const { defaultInterfaceEndpoint } = require("../electron/interfaceTransport.cjs");
 const { inspectTargetHomeLocal, planHomeStateSync, applyHomeStateSyncBundleToLocalTarget } = require("../electron/homeStateSync.cjs");
@@ -201,7 +204,7 @@ test("SSH framing handles split UTF-8, multiple frames, and oversized unterminat
 
 test("bundled SSH bridge reads real projections, notifies, hands in to a remote socket and reconnects", { timeout: 20000 }, async t => {
   const root = temporary(t);
-  const home = path.join(root, "home with space");
+  const home = path.join(fs.realpathSync(root), "home with space");
   const bundlePath = path.join(root, "bundle.cjs");
   await buildRemoteBridgeBundle({ outfile: bundlePath });
   const authPath = put(home, "state/runtime-instance/state.json", "{}");
@@ -212,6 +215,25 @@ test("bundled SSH bridge reads real projections, notifies, hands in to a remote 
   await once(status, "listening");
   t.after(() => status.close());
   put(home, "ledger/movements.jsonl", "");
+  fs.mkdirSync(path.join(home, "ledger/blobs"));
+  // Use the installed operator chat package seam, but use the bridge's real
+  // content-addressed payload writer and inspect the resulting references.
+  put(home, "registry/interface/world_operator_chat/client.cjs", `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { createHash } = require("node:crypto");
+    exports.readOperatorChatArtifacts = async () => ({});
+    exports.submitOperatorTurn = async (deps, req) => {
+      if (req.text === "refuse") throw Object.assign(new Error("fixture refused"), { deliveryState: "not_sent" });
+      const { attachments } = req;
+      const bindings = await deps.preparePayloadArtifactBindings({ payloadArtifactBindings: [] });
+      const root = path.join(deps.octopusHome(), "ledger/blobs");
+      return { attachmentCount: attachments.length, contentHash: createHash("sha256").update(fs.readFileSync(attachments[0].payloadPath)).digest("hex"),
+        messageVerdict: { admitted: { seq: 18 } },
+        runId: req.runId, chatInterfaceId: "world_operator_chat",
+        payloadManifest: JSON.parse(fs.readFileSync(path.join(root, Buffer.from(bindings[0].content).toString("hex")), "utf8")) };
+    };
+  `);
   fs.mkdirSync(path.join(home, "state/runs"));
   put(home, "registry/interface/provide/interface.json", {
     id: "provide", interface_type: "world", role: "provider", direction: "bidirectional", source_names: ["model"],
@@ -260,7 +282,55 @@ test("bundled SSH bridge reads real projections, notifies, hands in to a remote 
   assert.equal((await client.request("files.os.read", { rootId: "octopus_home", path: "ledger/movements.jsonl" })).kind, "text");
   assert.equal((await client.request("artifact.submit", { interfaceId: "receive", label: "test.event", payload: { sent: true } })).verdict.admitted.seq, 17);
   assert.deepEqual(seen.map(x => x.payload), [{ sent: true }]);
-  assert.match(seen[0].manifest.payload_path, /^\/tmp\/oct-ssh-.*\/home with space\/interface-hand-in\//);
+  assert.match(seen[0].manifest.payload_path, /^(?:\/private)?\/tmp\/oct-ssh-.*\/home with space\/interface-hand-in\//);
+
+  const bytes = Buffer.alloc(CHUNK_BYTES + 23, 0xfe);
+  const metadata = { label: "operator.media.image", name: "image.png", type: "image/png", lastModified: 1 };
+  const store = createClientAttachmentStagingStore({ root: () => root });
+  const handle = await store.stageBytes("owner", metadata, bytes);
+  const payload = await store.consume("owner", handle);
+  t.after(() => store.discard(payload));
+  const stageRoots = () => fs.readdirSync(home).filter(name => name.startsWith(".client-ssh-attachments-"));
+  const assertStagesEmpty = () => assert.deepEqual(fs.readdirSync(path.join(home, stageRoots()[0], "attachment-staging")), []);
+  const revalidate = () => {};
+  assert.equal(connected.hello.capabilities.chatAttachments, true);
+  const submitted = await client.submitChat("chat.submitTurn", { runId: "fixture", attachments: [{ stage: { id: "only-local" } }] }, [payload], revalidate);
+  assert.equal(submitted.messageVerdict.admitted.seq, 18);
+  assert.equal(submitted.attachmentCount, 1);
+  assert.equal(submitted.contentHash, handle.contentHash);
+  assert.equal(submitted.payloadManifest.label, metadata.label);
+  assert.deepEqual(fs.readFileSync(submitted.payloadManifest.payload_path), bytes);
+  assert.equal(fs.statSync(path.join(home, stageRoots()[0])).mode & 0o777, 0o700);
+  assertStagesEmpty();
+  const steered = await client.submitChat("chat.submitSteer", { runId: "fixture" }, [payload], revalidate);
+  assert.equal(steered.verdict.admitted.seq, 18);
+  assert.equal(steered.contentHash, handle.contentHash);
+  assertStagesEmpty();
+  await assert.rejects(client.submitChat("chat.submitSteer", { runId: "fixture", text: "refuse" }, [payload], revalidate), { deliveryState: "not_sent" });
+  assertStagesEmpty();
+  // Fail after begin but before a chunk can leave the client.
+  await assert.rejects(client.submitChat("chat.submitTurn", {}, [{ ...payload, payloadPath: path.join(root, "missing") }], revalidate), { deliveryState: "not_sent" });
+  assertStagesEmpty();
+
+  const id = randomUUID();
+  const hash = createHash("sha256").update("xyz").digest("hex");
+  const begin = (uploadId, sha = hash, size = 3) => client.request("attachment.stageBegin", { ...metadata, id: uploadId, size, contentHash: sha });
+  const append = (uploadId, base64) => client.request("attachment.stageAppend", { id: uploadId, bytes: base64 });
+  await begin(id);
+  await assert.rejects(append(id, "a b c"), /encoding/);
+  await assert.rejects(append(id, Buffer.alloc(CHUNK_BYTES + 1).toString("base64")), /chunk/);
+  await append(id, Buffer.from("abc").toString("base64"));
+  await assert.rejects(client.request("attachment.stageFinalize", { id }), /SHA-256/);
+  assertStagesEmpty();
+  const ids = Array.from({ length: 12 }, () => randomUUID());
+  await Promise.all(ids.map(uploadId => begin(uploadId)));
+  await assert.rejects(begin(randomUUID()), /staging limit/);
+  await client.request("attachment.stagesDiscard", { ids });
+  assertStagesEmpty();
+  const abandonedId = randomUUID();
+  await begin(abandonedId);
+  await append(abandonedId, Buffer.from("xyz").toString("base64"));
+  await client.request("attachment.stageFinalize", { id: abandonedId });
 
   // Drain the initial structure/socket changes so the append is not
   // intentionally coalesced into a stronger kind by the projection owner.
@@ -271,17 +341,23 @@ test("bundled SSH bridge reads real projections, notifies, hands in to a remote 
   const changes = [];
   client.on("connection-state", value => changes.push(value.state));
   const reconnected = nextEvent(client, "connection-state", value => value.state === "connected", 9000);
-  process.kill(Number(fs.readFileSync(path.join(root, "bridge.pid"), "utf8")), "SIGKILL");
+  process.kill(Number(fs.readFileSync(path.join(root, "bridge.pid"), "utf8")), "SIGTERM");
   assert.equal((await reconnected).hello.bundleCached, true);
   assert.ok(changes.includes("reconnecting"));
   assert.equal((await client.request("bridge.ping")).ok, true);
   assert.equal(seen.length, 1, "reconnect never replays a write");
+  assert.deepEqual(stageRoots(), [], "a terminating bridge removes unfinished draft inputs");
   const source = path.join(root, "local");
   put(source, LIB + "/custom.json", entry("custom", "portable"));
   const preview = await syncLocalHomeOverSsh({ localHome: source, profile, existingClient: client });
   assert.equal(preview.mode, "dry_run");
   assert.equal(fs.existsSync(path.join(home, LIB, "custom.json")), false);
   assert.ok(preview.previewDigest);
+  await assert.rejects(client.request("chat.submitTurn", { attachments: [{ stage: { id: abandonedId, contentHash: hash } }] }), { deliveryState: "not_sent" });
+  await begin(randomUUID());
+  assert.equal(stageRoots().length, 1);
+  await client.close();
+  assert.deepEqual(stageRoots(), [], "bridge shutdown removes a partial stage");
 });
 
 test("migration imports new bytes only, strips machine configuration, and leaves triggers disabled", t => {

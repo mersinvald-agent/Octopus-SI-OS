@@ -270,6 +270,11 @@ function overrides(world) {
           runtimeHostState: () => ({ ready: true, home: profile.remoteHome }),
           snapshot: () => snap,
           request: async (method) => { assert.equal(closed, false); return { host: profile.host, method }; },
+          submitChat: async (method, request, stages, current) => {
+            assert.equal(closed, false);
+            current();
+            return world.sshSubmit(method, request, stages, current);
+          },
           projectionStore: { read: async () => { assert.equal(closed, false); return { host: profile.host, method: "projection.read" }; } },
           close: async () => { closed = true; world.events.push(["ssh-close", profile.host]); },
         };
@@ -480,6 +485,66 @@ test("isolated remote startup keeps Home, Chromium, credentials and instance sta
   assert.equal((await main.invoke("octopus:boot-status", remote, token)).remote.connectionState, "connected");
   await assert.rejects(main.invoke("octopus:ssh-targets", remote, token, { action: "local" }), /unavailable in isolated SSH mode/);
   await assert.rejects(main.invoke("octopus:ssh-targets", remote, token, { action: "sync-preview" }), /unavailable in isolated SSH mode/);
+});
+
+test("SSH attachment IPCs keep drafts in their window and restore them on unsent errors", async () => {
+  const main = await launchMain({ world: { sshFixture: true, sshHandles: new Map() } });
+  const [local] = main.windows();
+  const token = await main.unlock(local);
+  const action = (win, request) => main.invoke("octopus:ssh-targets", win, token, request);
+  const { profile } = await action(local, { action: "save", draft: { name: "Lab", host: "lab", remoteHome: "/srv/lab" } });
+  await action(local, { action: "connect", id: profile.id });
+  const remote = main.windows().at(-1);
+  const call = (name, payload) => main.invoke("octopus:" + name, remote, token, payload);
+  const stageBytes = async (name, bytes, label, type) => {
+    const { id } = await call("attachment-stage-begin", { name, label, type, size: bytes.length, lastModified: 1 });
+    await call("attachment-stage-append", { id, bytes: Uint8Array.from(bytes) });
+    return call("attachment-stage-finalize", { id });
+  };
+  const previewRequest = ({ id, contentHash }) => ({ id, contentHash });
+  const preview = stage => call("client-attachment-preview", previewRequest(stage));
+  const bytes = Buffer.from("pasted draft ".repeat(5000));
+  const text = await stageBytes("pasted-text-1.txt", bytes, "operator.file.text", "text/plain");
+  const image = await stageBytes("screenshot.png", Buffer.from([137, 80, 78, 71]), "operator.media.image", "image/png");
+  assert.deepEqual(Buffer.from((await preview(text)).base64, "base64"), bytes);
+  assert.equal((await preview(image)).mimeType, "image/png");
+  await assert.rejects(main.invoke("octopus:client-attachment-preview", local, token, previewRequest(text)), /unavailable/);
+  await assert.rejects(main.invoke("octopus:client-attachment-preview", remote, "wrong-token", previewRequest(text)), /authenticated full client window/);
+  await assert.rejects(main.electron.handlers.get("octopus:client-attachment-preview")(
+    { sender: remote.webContents, senderFrame: {} }, token, previewRequest(text)), /Octopus client window/);
+
+  const source = path.join(main.world.root, "picked.txt");
+  fs.writeFileSync(source, "picked and dropped");
+  main.world.openResult = { canceled: false, filePaths: [source] };
+  const [picked] = (await call("client-attachments-select", { mode: "files" })).attachments;
+  const [dropped] = (await call("stage-dropped-attachments", [source])).attachments;
+  assert.equal(picked.contentHash, dropped.contentHash);
+  const partial = await call("attachment-stage-begin", { name: "temp.txt", label: "operator.file", type: "text/plain", lastModified: 1, size: 4 });
+  assert.equal((await call("attachment-stage-abort", partial)).aborted, true);
+  await call("attachment-stages-discard", [dropped]);
+  await assert.rejects(preview(dropped), /unavailable/);
+  assert.deepEqual(await call("client-file-save", { filename: "artifact.txt", bytes: Uint8Array.from(bytes) }), { saved: false });
+
+  const request = { text: "draft", attachments: [text, image, picked].map(stage => ({ stage })) };
+  for (const [channel, method] of [["submit-chat-turn", "chat.submitTurn"], ["submit-chat-steer", "chat.submitSteer"]]) {
+    main.world.sshSubmit = async (seenMethod, _, stages) => {
+      assert.equal(seenMethod, method);
+      assert.deepEqual(fs.readFileSync(stages[0].payloadPath), bytes);
+      assert.equal(stages.length, 3);
+      throw Object.assign(new Error("Failed before admission"), { deliveryState: "not_sent" });
+    };
+    assert.equal((await call(channel, request)).error.deliveryState, "not_sent");
+    assert.equal((await preview(text)).contentHash, text.contentHash);
+    assert.equal((await preview(image)).contentHash, image.contentHash);
+    assert.equal((await preview(picked)).contentHash, picked.contentHash);
+  }
+  main.world.sshSubmit = async () => ({ verdict: { admitted: { seq: 42 } } });
+  assert.equal((await call("submit-chat-steer", request)).ok, true);
+  await assert.rejects(preview(text), /unavailable/);
+  const beforeNavigation = await stageBytes("draft.txt", bytes, "operator.file", "text/plain");
+  remote.webContents.emit("did-start-navigation", {}, "file:///index.html", false, true);
+  await assert.rejects(preview(beforeNavigation), /unavailable/);
+  remote.destroy();
 });
 
 test("switching from remote A to B to Local scopes projections, watchers and terminals to each window", async () => {

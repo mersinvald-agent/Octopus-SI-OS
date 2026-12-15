@@ -514,4 +514,7 @@ function requiredString(value, field) {
   return output;
 }
 
-module.exports = { createClientAttachmentStagingStore, selectClientAttachments, stageClientAttachmentPaths };
+module.exports = {
+  createClientAttachmentStagingStore, selectClientAttachments, stageClientAttachmentPaths,
+  MAX_SELECTED_FILES, MAX_SELECTED_FILE_BYTES, MAX_SELECTED_TOTAL_BYTES,
+};

@@ -23,6 +23,14 @@ const LOCAL_UI = new Set([
   "window-state", "runtime-events-unsubscribe", "terminal-write", "terminal-resize", "terminal-close",
   "power-save-blocker",
 ]);
+// These operations use local draft data or already-read bytes, not Local Home.
+const AUTHENTICATED_LOCAL_UI = new Set([
+  "attachment-stage-begin", "attachment-stage-append", "attachment-stage-finalize",
+  "attachment-stage-abort", "attachment-stages-discard", "client-attachment-preview",
+  "client-attachments-select", "stage-dropped-attachments",
+  "client-file-save", "client-file-download-copy", "client-file-open",
+  "client-file-open-targets", "client-file-open-with",
+]);
 // Open the replacement first so Electron cannot quit on a last-window close.
 function switchClientTarget({ open, retire, previous, next }) {
   const replacement = open(next);
@@ -30,4 +38,4 @@ function switchClientTarget({ open, retire, previous, next }) {
   return replacement;
 }
 
-module.exports = { RPC, LOCAL_UI, switchClientTarget };
+module.exports = { RPC, LOCAL_UI, AUTHENTICATED_LOCAL_UI, switchClientTarget };

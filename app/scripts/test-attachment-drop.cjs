@@ -75,10 +75,18 @@ test("actual main drop, picker and discard handlers enforce token ownership and 
   const main = ts.createSourceFile("main.cjs", readFileSync(path.join(app, "electron/main.cjs"), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   let live = true, selectedPaths = []; const sessions = [];
   const dependencies = { stageClientAttachmentPaths, selectClientAttachments, dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: selectedPaths }) }, BrowserWindow: { fromWebContents: () => ({ isDestroyed: () => !live }) }, getClientAttachmentStagingStore: () => store, getClientAccessController: () => ({ requireSession: (token) => { if (!["owner", "other"].includes(token)) throw new Error("no session"); sessions.push(token); } }) };
+  const handlers = new Map();
+  dependencies.ipcMain = { handle: (channel, callback) => handlers.set(channel, callback) };
+  dependencies.sshWindows = new Map();
+  const names = ["clientAttachmentAccess", "attachmentSelectionWriters", "handleClientAttachment"];
+  const source = main.statements.filter(node =>
+    (ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+    || (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+      && node.expression.expression.getText(main) === "handleClientAttachment"));
+  Function(...Object.keys(dependencies), source.map(node => node.getText(main)).join("\n"))(...Object.values(dependencies));
   const handler = (channel) => {
-    const statement = main.statements.find((node) => ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(main) === "ipcMain.handle" && node.expression.arguments[0]?.text === channel);
-    assert.ok(statement, `missing actual handler ${channel}`);
-    return Function(...Object.keys(dependencies), `return (${statement.expression.arguments[1].getText(main)});`)(...Object.values(dependencies));
+    assert.ok(handlers.has(channel), `missing actual handler ${channel}`);
+    return handlers.get(channel);
   };
   const stage = handler("octopus:stage-dropped-attachments"), pick = handler("octopus:client-attachments-select"), discard = handler("octopus:attachment-stages-discard"), event = { sender: {} };
   try {

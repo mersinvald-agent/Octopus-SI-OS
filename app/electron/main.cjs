@@ -163,7 +163,8 @@ const {
 const { createCodexUsageReader } = require("./codexUsage.cjs");
 const { createTerminalHost } = require("./terminalHost.cjs");
 const { createSshRemoteClient, shellSingleQuote, syncLocalHomeOverSsh, testSshProfile } = require("./sshRemoteClient.cjs");
-const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
+const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, AUTHENTICATED_LOCAL_UI: remoteWindowAuthenticatedLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
+const { attachmentList } = require("./remoteAttachments.cjs");
 const sshWindows = new Map();
 const ipcMain = { handle: handleClientRequest, on: electronIpcMain.on.bind(electronIpcMain) };
 let sshProfiles;
@@ -1981,14 +1982,20 @@ function createWindow(inheritedAccessToken = "", options = {}) {
     win.on(name, () => { void appendClientLog("warn", event).catch(() => {}); });
   }
   win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) resetWindowChromeState(win);
+    if (isMainFrame && !isInPlace) {
+      resetWindowChromeState(win);
+      releaseSshAttachmentOwner(sshWindows.get(clientWebContentsId));
+    }
   });
   win.webContents.on("render-process-gone", (_event, details) => {
     resetWindowChromeState(win);
+    releaseSshAttachmentOwner(sshWindows.get(clientWebContentsId));
     void appendClientLog("error", "client.renderer.gone", { message: `Renderer exited: ${details.reason}; exit code ${details.exitCode}` }).catch(() => {});
   });
   win.on("closed", () => {
-    void sshWindows.get(clientWebContentsId)?.client?.close();
+    const target = sshWindows.get(clientWebContentsId);
+    releaseSshAttachmentOwner(target);
+    void target?.client?.close();
     sshWindows.delete(clientWebContentsId);
     paneWindowDrag.removeOwner(clientWebContentsId);
     closeUnusedWatchProjections();
@@ -3068,6 +3075,7 @@ function handleClientRequest(channel, localHandler) {
       return { subscribed: Boolean(client) };
     }
     requireSshWindowAccess(event, token);
+    if (remoteWindowAuthenticatedLocalUi.has(operation)) return localHandler(event, token, ...args);
     const request = args[0] ?? {};
     if (operation === "client-extensions") return {
       generation: 0, root: "", manifests: [], state: {}, stateStatus: "valid",
@@ -3095,6 +3103,7 @@ function handleClientRequest(channel, localHandler) {
     if (isFilesAction && request.action !== "resolve") throw new Error("Remote paths cannot be opened in Finder.");
     let submissionStarted = false;
     try {
+      const chatAccess = isChat ? clientAttachmentAccess(event, token) : null;
       const client = sshWindowClient(event.sender, target, token);
       const { hello } = await client.waitReady();
       requireSshWindowAccess(event, token);
@@ -3112,9 +3121,26 @@ function handleClientRequest(channel, localHandler) {
         return { providers: result.providers, repoRoot: "", registryRoot: hello.registryRoot };
       }
       if (isChat) {
-        if (request.attachments?.length) throw Object.assign(new Error("Local file attachment uploads are unavailable over SSH."), { deliveryState: "not_sent" });
-        submissionStarted = true;
-        return operatorChatSubmitSuccess(await client.request(operation === "submit-chat-turn" ? "chat.submitTurn" : "chat.submitSteer", request, { timeoutMs: 90_000 }));
+        const { owner, current } = chatAccess;
+        const staged = [];
+        let admitted = false;
+        try {
+          for (const input of attachmentList(request.attachments)) {
+            current();
+            staged.push(await getClientAttachmentStagingStore().consume(owner, input?.stage));
+          }
+          const revalidate = () => {
+            current();
+            if (target.client !== client) throw new Error("The SSH window access changed.");
+          };
+          revalidate();
+          submissionStarted = true;
+          const result = await client.submitChat(operation === "submit-chat-turn" ? "chat.submitTurn" : "chat.submitSteer", request, staged, revalidate);
+          admitted = Number.isSafeInteger((result.messageVerdict ?? result.verdict)?.admitted?.seq);
+          return operatorChatSubmitSuccess(result);
+        } finally {
+          await finishChatAttachments(token, staged, admitted, { owner, current });
+        }
       }
       if (isFilesAction) {
         const result = await client.request(operation === "os-file-system-action" ? "files.os.resolvePath" : "files.workerEnv.resolvePath", request);
@@ -3137,6 +3163,10 @@ function handleClientRequest(channel, localHandler) {
       return result;
     } catch (error) {
       if (!isChat) throw error;
+      await appendClientLog("error", "operator_chat.ssh_submit_failed", {
+        runId: stringValue(request.runId),
+        diagnostic: operatorChatSubmitDiagnostic(error),
+      }).catch(() => undefined);
       return operatorChatSubmitFailure(error, { submissionStarted });
     }
   });
@@ -3590,72 +3620,95 @@ ipcMain.handle("octopus:open-client-logs", async (_event, token) => {
   return { path: logPath };
 });
 
-ipcMain.handle("octopus:client-attachments-select", async (event, token, request) => {
-  getClientAccessController().requireSession(token);
+function clientAttachmentAccess(event, token) {
+  const target = sshWindows.get(event.sender.id);
+  if (!target) {
+    const current = () => getClientAccessController().requireSession(token);
+    current();
+    return { owner: token, current, remote: false };
+  }
+  requireSshWindowAccess(event, token);
+  const owner = target.attachmentOwner ??= randomUUID();
+  const current = () => {
+    requireSshWindowAccess(event, token);
+    if (target.retired || sshWindows.get(event.sender.id) !== target || target.attachmentOwner !== owner) {
+      throw new Error("The SSH attachment window access changed.");
+    }
+  };
+  current();
+  return { owner, current, remote: true };
+}
+
+function handleClientAttachment(channel, handler) {
+  ipcMain.handle(channel, async (event, token, request) => {
+    const access = clientAttachmentAccess(event, token);
+    const { owner, current, remote } = access;
+    try {
+      const result = await handler(event, request, access);
+      if (remote) current();
+      return result;
+    } finally {
+      if (remote && sshWindows.get(event.sender.id)?.attachmentOwner !== owner) await cleanupSshAttachmentOwner(owner);
+    }
+  });
+}
+
+function attachmentSelectionWriters({ owner, current }) {
+  const store = getClientAttachmentStagingStore();
+  return {
+    stageBytes: (metadata, bytes) => { current(); return store.stageBytes(owner, metadata, bytes); },
+    stageFile: (metadata, sourcePath) => { current(); return store.stageFile(owner, metadata, sourcePath); },
+    discard: async (handle) => store.discard(await store.consume(owner, handle)),
+  };
+}
+
+handleClientAttachment("octopus:client-attachments-select", async (event, request, access) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) throw new Error("Attachment selection requires an active window.");
-  return selectClientAttachments(dialog, win, request, {
-    stageBytes: (metadata, bytes) => getClientAttachmentStagingStore().stageBytes(token, metadata, bytes),
-    stageFile: (metadata, sourcePath) => getClientAttachmentStagingStore().stageFile(token, metadata, sourcePath),
-    discard: async (handle) => {
-      const store = getClientAttachmentStagingStore();
-      await store.discard(await store.consume(token, handle));
-    },
-  });
+  return selectClientAttachments(dialog, win, request, attachmentSelectionWriters(access));
 });
 
-ipcMain.handle("octopus:stage-dropped-attachments", async (event, token, paths) => {
-  getClientAccessController().requireSession(token);
+handleClientAttachment("octopus:stage-dropped-attachments", async (event, paths, access) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || win.isDestroyed()) throw new Error("Attachment drop requires an active window.");
-  const store = getClientAttachmentStagingStore();
-  return stageClientAttachmentPaths(paths, {
-    stageBytes: (metadata, bytes) => store.stageBytes(token, metadata, bytes),
-    stageFile: (metadata, sourcePath) => store.stageFile(token, metadata, sourcePath),
-    discard: async (handle) => store.discard(await store.consume(token, handle)),
-  });
+  return stageClientAttachmentPaths(paths, attachmentSelectionWriters(access));
 });
 
-ipcMain.handle("octopus:client-attachment-preview", async (event, token, request) => {
+handleClientAttachment("octopus:client-attachment-preview", async (event, request, access) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   const current = () => {
-    getClientAccessController().requireSession(token);
+    access.current();
     if (!win || win.isDestroyed() || event.sender.isDestroyed() || win.webContents !== event.sender
       || event.senderFrame !== event.sender.mainFrame) throw new Error("Attachment preview requires its active client window.");
   };
   current();
-  const preview = await getClientAttachmentStagingStore().readPreview(token, request);
+  const preview = await getClientAttachmentStagingStore().readPreview(access.owner, request);
   current();
   return preview;
 });
 
-ipcMain.handle("octopus:attachment-stages-discard", async (_event, token, handles) => {
-  getClientAccessController().requireSession(token);
+handleClientAttachment("octopus:attachment-stages-discard", async (_event, handles, { owner }) => {
   if (!Array.isArray(handles) || handles.length > 12) throw new Error("Invalid attachment cleanup request.");
   const store = getClientAttachmentStagingStore();
-  const results = await Promise.allSettled(handles.map(async (handle) => store.discard(await store.consume(token, handle))));
+  const results = await Promise.allSettled(handles.map(async (handle) => store.discard(await store.consume(owner, handle))));
   const errors = results.filter((result) => result.status === "rejected").map((result) => result.reason);
   if (errors.length) throw new AggregateError(errors, "Some attachment stages could not be discarded.");
 });
 
-ipcMain.handle("octopus:attachment-stage-begin", async (_event, token, request) => {
-  getClientAccessController().requireSession(token);
-  return getClientAttachmentStagingStore().begin(token, request);
+handleClientAttachment("octopus:attachment-stage-begin", async (_event, request, { owner, remote }) => {
+  return getClientAttachmentStagingStore().begin(owner, request, { draft: remote });
 });
 
-ipcMain.handle("octopus:attachment-stage-append", async (_event, token, request) => {
-  getClientAccessController().requireSession(token);
-  return getClientAttachmentStagingStore().append(token, { ...request, bytes: bufferFromIpcBytes(request?.bytes) });
+handleClientAttachment("octopus:attachment-stage-append", async (_event, request, { owner }) => {
+  return getClientAttachmentStagingStore().append(owner, { ...request, bytes: bufferFromIpcBytes(request?.bytes) });
 });
 
-ipcMain.handle("octopus:attachment-stage-finalize", async (_event, token, request) => {
-  getClientAccessController().requireSession(token);
-  return getClientAttachmentStagingStore().finalize(token, request);
+handleClientAttachment("octopus:attachment-stage-finalize", async (_event, request, { owner }) => {
+  return getClientAttachmentStagingStore().finalize(owner, request);
 });
 
-ipcMain.handle("octopus:attachment-stage-abort", async (_event, token, request) => {
-  getClientAccessController().requireSession(token);
-  return getClientAttachmentStagingStore().abort(token, request);
+handleClientAttachment("octopus:attachment-stage-abort", async (_event, request, { owner }) => {
+  return getClientAttachmentStagingStore().abort(owner, request);
 });
 
 ipcMain.handle("octopus:client-directory-select", async (event, token, request) => {
@@ -3788,6 +3841,7 @@ function bindClientWindowAccessToken(event, token) {
 
 function releaseClientDocument(sender) {
   const remote = sshWindows.get(sender.id);
+  releaseSshAttachmentOwner(remote);
   if (remote?.client) {
     const client = remote.client;
     remote.client = null;
@@ -3798,6 +3852,19 @@ function releaseClientDocument(sender) {
   powerSaveBlockers.get(sender)?.release();
   clientBrowserManager?.release(sender);
   terminalHost?.closeDocument(sender.id);
+}
+
+function releaseSshAttachmentOwner(target) {
+  const owner = target?.attachmentOwner;
+  if (!owner) return;
+  target.attachmentOwner = null;
+  void cleanupSshAttachmentOwner(owner);
+}
+
+async function cleanupSshAttachmentOwner(owner) {
+  await clientAttachmentStagingStore?.abortOwner(owner).catch(error => appendClientLog("warning", "operator_chat.attachment_cleanup_failed", {
+    failures: [operatorChatSubmitDiagnostic(error)],
+  }).catch(() => undefined));
 }
 
 function requireClientLockWindow(event, token) {
@@ -5448,12 +5515,13 @@ ipcMain.handle("octopus:runtime-status", async (_event, token, request) => {
   };
 });
 
-async function finishChatAttachments(token, attachments, admitted) {
+async function finishChatAttachments(token, attachments, admitted, { owner = token, current } = {}) {
   if (!attachments.length) return;
   const store = getClientAttachmentStagingStore();
-  const restore = !admitted && getClientAccessController().status(token).profile === "live";
+  let restore = !admitted && getClientAccessController().status(token).profile === "live";
+  try { current?.(); } catch { restore = false; }
   const cleanup = await Promise.allSettled(attachments.map(async (attachment) => {
-    if (restore && store.restore(token, attachment)) return;
+    if (restore && store.restore(owner, attachment)) return;
     await store.discard(attachment);
   }));
   const failures = cleanup.filter((result) => result.status === "rejected")

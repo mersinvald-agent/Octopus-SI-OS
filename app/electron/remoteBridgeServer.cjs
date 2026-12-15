@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { readBridgeLines, encodeBridgeFrame } = require("./remoteBridgeFraming.cjs");
+const { createRemoteAttachmentStore, notSent } = require("./remoteAttachments.cjs");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { createRequire } = require("node:module");
@@ -73,6 +74,7 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
   const stateRoot = path.join(resolvedHome, "state");
   const ledgerPath = path.join(resolvedHome, "ledger", "movements.jsonl");
   const defaultEndpoint = normalizedEndpoint("", resolvedHome, OPERATOR_CHAT_INTERFACE);
+  const attachmentStore = createRemoteAttachmentStore(resolvedHome);
 
   let closed = false;
   let lastRuntimeDigest = "";
@@ -288,6 +290,7 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
           capabilities: {
             projection: true,
             chat: true,
+            chatAttachments: true,
             artifacts: true,
             files: true,
             terminal: true,
@@ -303,7 +306,7 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
         return { ok: true, ts: Date.now() };
 
       case "bridge.shutdown":
-        close();
+        await close();
         return { ok: true };
 
       case "runtime.probe":
@@ -355,46 +358,53 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
         };
       }
 
+      case "attachment.stageBegin": return attachmentStore.begin(params);
+      case "attachment.stageAppend": return attachmentStore.append(params);
+      case "attachment.stageFinalize": return attachmentStore.finalize(params);
+      case "attachment.stagesDiscard": return attachmentStore.discard(params);
+
       case "chat.submitTurn":
       case "chat.submitSteer": {
-        const { submitOperatorTurn } = loadRemoteOperatorChatClient();
-        const requestedPayloads = params?.payloadArtifactBindings === undefined
-          ? undefined
-          : payloadArtifactBindings(params.payloadArtifactBindings);
-        if (params?.attachments?.length) {
-          throw Object.assign(new Error("Local attachment uploads are not available over SSH."), { deliveryState: "not_sent" });
-        }
-        const stagedAttachments = [];
-        const result = await submitOperatorTurn(
-          {
-            clientArtifactsRoot: (interfaceId) => path.join(resolvedHome, "interface-hand-in", interfaceId, "client"),
-            octopusHome: () => resolvedHome,
-            installationRoot: () => resolvedHome,
-            registryRoot: () => registryRoot,
-            handInArtifact: (input) => handInArtifact({
-              ...input,
-              endpoint: stringValue(input.endpoint) === "unix://" ? defaultEndpoint : input.endpoint,
-              octopusHome: resolvedHome,
-            }),
-            readArtifactPayload: (input) => readContentAddressedArtifactPayload({
-              ...input,
-              blobsRoot: path.join(resolvedHome, "ledger", "blobs"),
-            }),
-            readProjection: (projMethod, projParams) => projectionStore.read(projectionReadRequest(projMethod, projParams)),
-            preparePayloadArtifactBindings: ({ payloadArtifactBindings: selectedBase }) => prepareContentAddressedPayloadBindings({
-              blobsRoot: path.join(resolvedHome, "ledger", "blobs"),
+        const result = await attachmentStore.submit(params.attachments, (stagedAttachments, revalidate) => {
+          let submitOperatorTurn, requestedPayloads;
+          try {
+            ({ submitOperatorTurn } = loadRemoteOperatorChatClient());
+            requestedPayloads = params.payloadArtifactBindings === undefined
+              ? undefined : payloadArtifactBindings(params.payloadArtifactBindings);
+          } catch (error) {
+            throw notSent(error);
+          }
+          return submitOperatorTurn(
+            {
+              clientArtifactsRoot: (interfaceId) => path.join(resolvedHome, "interface-hand-in", interfaceId, "client"),
+              octopusHome: () => resolvedHome,
+              installationRoot: () => resolvedHome,
+              registryRoot: () => registryRoot,
+              handInArtifact: (input) => handInArtifact({
+                ...input,
+                endpoint: stringValue(input.endpoint) === "unix://" ? defaultEndpoint : input.endpoint,
+                octopusHome: resolvedHome,
+              }),
+              readArtifactPayload: (input) => readContentAddressedArtifactPayload({
+                ...input,
+                blobsRoot: path.join(resolvedHome, "ledger", "blobs"),
+              }),
+              readProjection: (projMethod, projParams) => projectionStore.read(projectionReadRequest(projMethod, projParams)),
+              preparePayloadArtifactBindings: ({ payloadArtifactBindings: selectedBase }) => prepareContentAddressedPayloadBindings({
+                blobsRoot: path.join(resolvedHome, "ledger", "blobs"),
+                attachments: stagedAttachments,
+                payloadArtifactBindings: selectedBase,
+                revalidate,
+              }),
+            },
+            {
+              ...params,
+              endpoint: "unix://",
+              ...(requestedPayloads === undefined ? {} : { payloadArtifactBindings: requestedPayloads }),
               attachments: stagedAttachments,
-              payloadArtifactBindings: selectedBase,
-              revalidate: async () => {},
-            }),
-          },
-          {
-            ...params,
-            endpoint: "unix://",
-            ...(requestedPayloads === undefined ? {} : { payloadArtifactBindings: requestedPayloads }),
-            attachments: stagedAttachments,
-          },
-        );
+            },
+          );
+        });
         if (method === "chat.submitSteer") {
           return {
             interfaceId: result.chatInterfaceId,
@@ -519,13 +529,15 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
   }
 
   function close() {
-    if (closed) return;
-    closed = true;
-    if (runtimePollTimer) {
-      clearInterval(runtimePollTimer);
-      runtimePollTimer = null;
+    if (!closed) {
+      closed = true;
+      if (runtimePollTimer) {
+        clearInterval(runtimePollTimer);
+        runtimePollTimer = null;
+      }
+      try { projectionStore.close?.(); } catch {}
     }
-    try { projectionStore.close?.(); } catch {}
+    return attachmentStore.close();
   }
 
   return {
@@ -584,7 +596,7 @@ function startStdioBridgeServer({ home, input = process.stdin, output = process.
     const method = typeof message?.method === "string" ? message.method : "";
     if (message?.jsonrpc !== "2.0" || id === null || !method || inFlight >= 32) {
       if (id !== null) {
-        writeFrame({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid request or too many pending requests" } });
+        writeFrame({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid request or too many pending requests", data: { deliveryState: "not_sent" } } });
       }
       return;
     }
@@ -615,22 +627,30 @@ function startStdioBridgeServer({ home, input = process.stdin, output = process.
   };
 
   const rl = readBridgeLines(input, {
-    onLine, onEnd: () => runtime.close(),
-    onError: () => { runtime.close(); input.destroy(); },
+    onLine, onEnd: () => { void runtime.close().catch(reportCloseFailure); },
+    onError: () => input.destroy(),
   });
+  input.once("close", () => rl.close());
   output.on("error", () => { rl.close(); input.destroy(); });
   return { runtime, rl };
+}
+
+function reportCloseFailure(error) {
+  console.error("SSH bridge cleanup failed:", error.message);
 }
 
 if (require.main === module) {
   const { home } = parseCliArgs(process.argv.slice(2));
   const { runtime } = startStdioBridgeServer({ home });
   const exitCleanly = () => {
-    runtime.close();
-    process.exit(0);
+    void runtime.close().then(() => process.exit(0), error => {
+      reportCloseFailure(error);
+      process.exit(1);
+    });
   };
   process.once("SIGTERM", exitCleanly);
   process.once("SIGINT", exitCleanly);
+  if (process.platform !== "win32") process.once("SIGHUP", exitCleanly);
 }
 
 module.exports = {

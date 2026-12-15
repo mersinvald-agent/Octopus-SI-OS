@@ -61,8 +61,15 @@ Interactive terminals use a separate SSH PTY. A disconnected request with
 an uncertain result is not retried automatically. Runtime readiness comes
 from the remote control socket, not from SSH connection success.
 
-Native browser/desktop integration, local voice/audio, local file uploads,
-client Extensions and host setup/administration are not forwarded. Connect
+Chat attachments from paste, the file picker, or drop are staged on this Mac.
+When you send or steer a turn, the bridge transfers verified chunks to a
+private staging directory in the remote Home, then uses the normal chat
+artifact path. Failed uploads leave the local draft available; an uncertain
+chat submission is not automatically replayed. Attachment previews and
+opening or saving downloaded artifact bytes use local macOS controls.
+
+Native browser/desktop integration, local voice/audio, client Extensions
+and host setup/administration are not forwarded. Connect
 to the host or use the local window for administrative operations. Remote
 Home Files are read and edited in place; Finder cannot open remote paths.
 The SSH account is trusted with its own Home, just as when using it in a

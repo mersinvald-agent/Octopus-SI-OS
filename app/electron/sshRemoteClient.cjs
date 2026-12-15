@@ -4,6 +4,7 @@ const path = require("node:path");
 const { readBridgeLines, encodeBridgeFrame } = require("./remoteBridgeFraming.cjs");
 const { spawn } = require("node:child_process");
 const { createRemoteProjectionQueue } = require("./remoteProjectionQueue.cjs");
+const { notSent, submitChatWithRemoteAttachments } = require("./remoteAttachments.cjs");
 const { sshEnvironment } = require("./sshEnvironment.cjs");
 const { buildNodeFindSnippet } = require("./sshRemoteNode.cjs");
 const { createHash } = require("node:crypto");
@@ -312,24 +313,41 @@ function createSshRemoteClient({
   function request(method, params = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}) {
     return new Promise((resolve, reject) => {
       if (!child || !child.stdin || child.killed || child.exitCode !== null) {
-        reject(new Error(`SSH remote bridge '${profile.name}' is not connected (${connectionState}).`));
+        reject(notSent(new Error(`SSH remote bridge '${profile.name}' is not connected (${connectionState}).`)));
         return;
       }
-      if (pending.size >= 32) return reject(new Error("Too many pending SSH bridge requests."));
+      if (pending.size >= 32) return reject(notSent(new Error("Too many pending SSH bridge requests.")));
       const id = nextRpcId++;
+      let frame;
+      try { frame = encodeBridgeFrame({ jsonrpc: "2.0", id, method, params }); }
+      catch (error) { return reject(notSent(error)); }
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`Remote RPC '${method}' on '${profile.host}' timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       pending.set(id, { method, resolve, reject, timer });
       try {
-        child.stdin.write(encodeBridgeFrame({ jsonrpc: "2.0", id, method, params }));
+        child.stdin.write(frame);
       } catch (error) {
         clearTimeout(timer);
         pending.delete(id);
         reject(new Error(`Failed to write RPC '${method}' to SSH bridge: ${error instanceof Error ? error.message : String(error)}`));
       }
     });
+  }
+
+  function submitChat(method, params, attachments, revalidate) {
+    const connection = child;
+    if (attachments.length && helloInfo?.capabilities?.chatAttachments !== true) {
+      return Promise.reject(notSent(new Error("The SSH bridge does not support chat attachments.")));
+    }
+    const rpc = (rpcMethod, input, options) => {
+      if (!connection || child !== connection || closedByUser || connectionState !== "connected") {
+        return Promise.reject(notSent(new Error("The SSH chat connection changed.")));
+      }
+      return request(rpcMethod, input, options);
+    };
+    return submitChatWithRemoteAttachments({ rpc, method, request: params, attachments, revalidate });
   }
 
   function scheduleReconnect(reason) {
@@ -542,6 +560,7 @@ function createSshRemoteClient({
     reconnect,
     close,
     request,
+    submitChat,
     snapshot: snapshotConnection,
     runtimeHostState: () => latestRuntimeState || buildDisconnectedRuntimeState(lastError),
     projectionStore,
