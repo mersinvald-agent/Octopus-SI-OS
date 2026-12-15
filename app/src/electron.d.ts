@@ -78,6 +78,7 @@ declare global {
   interface Window {
     octopusTransport?: {
       readonly platform: NodeJS.Platform;
+      readonly remoteProduct?: boolean;
       readonly windowsTitlebarOverlay: boolean;
       windowsMenuSnapshot?(): Promise<WindowsMenuSnapshot>;
       windowsComputerUse?(request: OctopusWindowsComputerUseRequest): Promise<OctopusWindowsComputerUseState>;
@@ -1449,6 +1450,7 @@ export type SshTargetRequest =
 
 export type SshTargetResponse = {
   isolated?: boolean;
+  separateLocalHome?: boolean;
   profiles?: SshTargetDraft[]; active?: SshTargetDraft | null; profile?: SshTargetDraft;
   ok?: boolean; error?: string; hostname?: string; remoteHome?: string; runtimeReady?: boolean;
   runtimeError?: string; cancelled?: boolean; previewDigest?: string; mode?: string;

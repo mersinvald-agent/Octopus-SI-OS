@@ -43,6 +43,8 @@ export function App() {
   const [onboardingState, setOnboardingState] = useState<OnboardingState>(() => initializeOnboarding());
   const [welcomeDismissed, setWelcomeDismissed] = useState(false);
   const [addingWatcher, setAddingWatcher] = useState(false);
+  const [launchSeparateHome, setLaunchSeparateHome] = useState(false);
+  const remoteProduct = Boolean(window.octopusTransport?.remoteProduct);
   const { access, accessError, setAccess } = useClientAccess();
   const runtimeScopeKey = `${access?.authenticated ? access.profile ?? "" : "locked"}:${access?.watcherProfile?.id ?? ""}`;
   const runtimeHost = useRuntimeHost(runtimeScopeKey);
@@ -76,7 +78,7 @@ export function App() {
 
   useEffect(() => { if (!access?.authenticated) setAddingWatcher(false); }, [access?.authenticated]);
 
-  const primaryUpdateHost = windowMode || runtimeHost.remote ? null : (
+  const primaryUpdateHost = windowMode || runtimeHost.remote || remoteProduct ? null : (
     <AppUpdateHost
       accessProfile={access?.authenticated ? access.profile : null}
       showPreviousHomeBanner={Boolean(access?.authenticated && access.profile === "live" && !showWelcome && !localUnlockRequired && !launchGate)}
@@ -196,6 +198,13 @@ export function App() {
       />
     )
     : null;
+
+  if (launchGate && remoteProduct && access.authenticated && !launchSeparateHome) {
+    return <>{primaryWindowControls}<main className="ssh-target-welcome">
+      <SshTargetsPanel runtime={runtimeHost} />
+      <button type="button" onClick={() => setLaunchSeparateHome(true)}>Start this app’s separate Local Home</button>
+    </main><AppToastViewport /></>;
+  }
 
   if (launchGate) {
     return <>{primaryWindowControls}{launchOverlay}<AppToastViewport />{primaryUpdateHost}</>;

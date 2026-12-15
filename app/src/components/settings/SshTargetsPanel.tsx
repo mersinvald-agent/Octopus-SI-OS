@@ -19,6 +19,7 @@ export function supportsSshTargets() {
 
 export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState }) {
   const [profiles, setProfiles] = useState<SshTargetDraft[]>([]);
+  const [separateLocalHome, setSeparateLocalHome] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [active, setActive] = useState<SshTargetDraft | null>(null);
   const [draft, setDraft] = useState<SshTargetDraft>(blank);
@@ -35,6 +36,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
       setProfiles(result.profiles ?? []);
       setActive(result.active ?? null);
       setIsolated(Boolean(result.isolated));
+      setSeparateLocalHome(Boolean(result.separateLocalHome));
       if (result.active?.host) setDraft(result.active);
     }).catch(err => { if (!cancelled) setError(String(err.message ?? err)); });
     return () => { cancelled = true; };
@@ -69,7 +71,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
     <OcCard className="ssh-targets">
       <div className="ssh-target-actions">
         <OcStatus label={active ? ((active.name || "SSH Remote") + (active.host ? " · " + active.host : "")) : "Local Home"} detail={connection} />
-        {active && !isolated ? <OcButton disabled={busy} onClick={() => void perform({ action: "local" })}>Switch to Local Home</OcButton> : null}
+        {active && !isolated ? <OcButton disabled={busy} onClick={() => void perform({ action: "local" })}>{separateLocalHome ? "Switch to Remote app’s Local Home" : "Switch to Local Home"}</OcButton> : null}
         {active?.host ? <OcButton disabled={busy} onClick={() => void perform({ action: "reconnect" })}>Reconnect</OcButton> : null}
       </div>
       <label>Saved SSH targets
@@ -97,7 +99,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
       </div>
       {active?.host && !isolated ? <div>
         <h3>Sync Local State to Remote</h3>
-        <p>Preview portable state first. Existing remote entries are not replaced.</p>
+        <p>{separateLocalHome ? "Preview a read-only import from ~/.octopus. Existing remote entries are not replaced." : "Preview portable state first. Existing remote entries are not replaced."}</p>
         <OcButton disabled={busy || connection !== "connected"} onClick={() => void perform({ action: "sync-preview" })}>Preview sync</OcButton>
         {preview?.plan ? <>
           <p role="status">{preview.plan.summary.totalWrites} proposed writes. {preview.runtimeBefore?.ready ? "Remote runtime ready." : "Remote runtime not ready."}</p>

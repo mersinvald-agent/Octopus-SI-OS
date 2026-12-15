@@ -105,3 +105,29 @@ Runtime records, ledger history, binaries, credentials, application
 configuration, sockets and local client session state are not migrated.
 Target documents are installed create-only; existing paths (including any
 conflicting IDs) are never overwritten.
+
+
+## Standalone Octopus Remote.app
+
+On macOS, build the distinct app from a verified stock bundle without building
+Rust or reinstalling the stock app:
+
+~~~sh
+npm --prefix app run package:mac:remote
+~~~
+
+The output is `app/build/Octopus Remote.app`. The source defaults to the installed
+`/Applications/Octopus.app`; set `OCTOPUS_REMOTE_DONOR_APP` to another matching
+stock bundle, or pin its runtime with `OCTOPUS_REMOTE_DONOR_RUNTIME_SHA256`.
+The build checks the stock signature, product version, Electron ABI and
+architecture, then copies and verifies the embedded runtime SHA-256. Only the
+outer Remote app is re-signed; the copied native helpers retain their seals.
+Install the output separately and launch with `open -a "Octopus Remote"`.
+
+The product ID is `com.octopus.remote` and its profile lives at
+`~/Library/Application Support/Octopus Remote`. It saves its named targets and
+remembers the last selected target. Its **Local Home** is the `local-home`
+directory inside this profile; it never starts or writes the stock Local Home.
+The migration control may read `~/.octopus` as an import source after you
+choose to preview it. Its manual update path is to rebuild from a verified
+stock donor and replace **Octopus Remote.app**, not the stock app.

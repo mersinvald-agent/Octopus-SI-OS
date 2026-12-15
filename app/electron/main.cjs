@@ -8,6 +8,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
 const { NATIVE_CONTROL_INSET, nativeTrafficLightPosition, nativeControlInset } = require("./windowChrome.cjs");
+const { PRODUCT_NAME: remoteProductName, isRemoteProduct, remoteProductPaths, remoteProductTargets } = require("./remoteProduct.cjs");
 const { resolveClientLaunchSelection, saveClientLaunchSelection } = require("./clientLaunchSelection.cjs");
 const { writeJsonFileAtomicallySync } = require("./atomicJsonFile.cjs");
 
@@ -33,12 +34,17 @@ if (isolatedRemote && (!startupSshTarget || startupSshTarget.startupError)) {
 // persisted client state. Never read or rewrite the installed launch selection.
 const isolatedRoot = isolatedRemote ? fs.mkdtempSync(path.join(os.tmpdir(), "octopus-remote-client-")) : null;
 if (isolatedRoot) app.setPath("appData", isolatedRoot);
+const remoteProduct = isRemoteProduct(app.getAppPath(), { packaged: app.isPackaged, platform: process.platform });
+const remoteProductDirectories = remoteProduct && !isolatedRemote ? remoteProductPaths(app.getPath("appData")) : null;
+const remoteStartupTargets = remoteProductDirectories ? remoteProductTargets(remoteProductDirectories.profile) : null;
+const clientStateRoot = remoteProductDirectories?.profile ?? path.join(app.getPath("appData"), "Octopus");
+if (remoteStartupTargets && !startupSshTarget) startupSshTarget = remoteStartupTargets.startupTarget();
 
-const clientLaunchSelectionPath = path.join(app.getPath("appData"), "Octopus", "launch.json");
-const previousHomeRecordPath = path.join(app.getPath("appData"), "Octopus", "previous-home.json");
+const clientLaunchSelectionPath = path.join(clientStateRoot, "launch.json");
+const previousHomeRecordPath = path.join(clientStateRoot, "previous-home.json");
 const clientLaunchSelection = isolatedRoot
   ? { home: path.join(isolatedRoot, "home"), codexHome: path.join(isolatedRoot, "codex") }
-  : resolveClientLaunchSelection({ selectionPath: clientLaunchSelectionPath, userRoot: os.homedir(), env: process.env });
+  : remoteProductDirectories ?? resolveClientLaunchSelection({ selectionPath: clientLaunchSelectionPath, userRoot: os.homedir(), env: process.env });
 const windowsArchiveArgument = "--octopus-archive-request=";
 if (isWindows) {
   // Chromium holds handles inside Home/client until the previous process exits.
@@ -57,17 +63,17 @@ if (isWindows) {
     }
   }
 }
-const hasLocalHome = Boolean(process.env.OCTOPUS_HOME?.trim()) || fs.existsSync(path.join(clientLaunchSelection.home, "registry"));
+const hasLocalHome = (!remoteProduct && Boolean(process.env.OCTOPUS_HOME?.trim())) || fs.existsSync(path.join(clientLaunchSelection.home, "registry"));
 if (isWindows) {
   const storage = require("./windowsStorage.cjs");
   storage.privateDirectorySync(clientLaunchSelection.home);
   storage.preparePublicationLock(clientLaunchSelection.home);
 } else if (clientLaunchSelection.codexHome) process.env.CODEX_HOME = clientLaunchSelection.codexHome;
 const clientEnvironment = configureDesktopEnvironment(clientLaunchSelection.home, process.env, process.platform);
-const clientProfileRoot = path.join(resolveOctopusHome(), "client");
+const clientProfileRoot = remoteProductDirectories?.profile ?? path.join(resolveOctopusHome(), "client");
 fs.mkdirSync(clientProfileRoot, { recursive: true, mode: 0o700 });
 app.setPath("userData", clientProfileRoot);
-if (isolatedRemote) app.setPath("sessionData", clientProfileRoot);
+if (isolatedRemote || remoteProduct) app.setPath("sessionData", clientProfileRoot);
 const clientLogsRoot = path.join(clientProfileRoot, "logs");
 fs.mkdirSync(clientLogsRoot, { recursive: true, mode: 0o700 });
 app.setAppLogsPath(clientLogsRoot);
@@ -422,9 +428,9 @@ function getClientUpdater() {
       currentVersion: app.getVersion(),
       platform: process.platform,
       arch: process.arch,
-      packaged: app.isPackaged,
+      packaged: app.isPackaged && !remoteProduct,
       executablePath: process.execPath,
-      logsDirectory: path.join(app.getPath("appData"), "Octopus", "logs"),
+      logsDirectory: path.join(clientStateRoot, "logs"),
       resolveHome: resolveOctopusHome,
       previousHomeRecordPath,
       runClientDoctor,
@@ -506,9 +512,9 @@ function getClientAccessController() {
   if (!clientAccessController) {
     clientAccessController = createClientAccessController({
       administratorSecret: clientEnvironment.administratorSecret,
-      credentialPath: (!isolatedRemote && stringValue(process.env.OCTOPUS_CLIENT_ACCESS_PATH))
+      credentialPath: (!isolatedRemote && !remoteProduct && stringValue(process.env.OCTOPUS_CLIENT_ACCESS_PATH))
         || path.join(resolveOctopusHome(), "client-access.json"),
-      ...(isolatedRemote ? { labCredentialPath: path.join(resolveOctopusHome(), "client-lab-access.json") } : {}),
+      ...((isolatedRemote || remoteProduct) ? { labCredentialPath: path.join(resolveOctopusHome(), "client-lab-access.json") } : {}),
       labSecret: clientEnvironment.labSecret,
       openAccess: process.env.OCTOPUS_CLIENT_ACCESS_OPEN,
     });
@@ -1896,13 +1902,15 @@ function createWindow(inheritedAccessToken = "", options = {}) {
   if (isolatedRemote && !options.sshTarget) options = { ...options, sshTarget: startupSshTarget };
   clientWindowClose.assertCanCreateWindow();
   const primary = options.primary !== false;
+  if (remoteStartupTargets && options.sshTarget === undefined) options = { ...options, sshTarget: remoteStartupTargets.startupTarget() };
+  const rememberBounds = primary || remoteProduct;
   const openRequest = options.initialTarget === undefined
     ? {}
     : validateClientWindowOpenRequest({ initialTarget: options.initialTarget });
   if (primary && clientWindows.primaryEntry()) throw new Error("The primary Octopus client window already exists.");
   const iconPath = appIconPath();
   const isMac = process.platform === "darwin";
-  const state = primary ? loadWindowState() : peerClientWindowState();
+  const state = rememberBounds ? loadWindowState() : peerClientWindowState();
   const windowState = isWindows
     ? windows.placeOnDisplay(state, screen.getAllDisplays(), screen.getPrimaryDisplay(), MIN_WINDOW_BOUNDS)
     : state;
@@ -1915,7 +1923,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
       : {}),
     minWidth: windowState.minWidth ?? MIN_WINDOW_BOUNDS.width,
     minHeight: windowState.minHeight ?? MIN_WINDOW_BOUNDS.height,
-    title: isolatedRemote ? "Octopus (Isolated SSH)" : "Octopus",
+    title: isolatedRemote ? "Octopus (Isolated SSH)" : remoteProduct ? remoteProductName : "Octopus",
     ...(iconPath ? { icon: iconPath } : {}),
     ...(isWindows ? windowsFrame(true) : {
       backgroundColor: isMac ? "#00000000" : "#181818",
@@ -1941,7 +1949,8 @@ function createWindow(inheritedAccessToken = "", options = {}) {
       ])).digest("hex").slice(0, 24) } : {}),
       spellcheck: true,
       v8CacheOptions: "bypassHeatCheckAndEagerCompile",
-      ...(accessClaim || isWindows ? { additionalArguments: [
+      ...(accessClaim || isWindows || remoteProduct ? { additionalArguments: [
+        ...(remoteProduct ? ["--octopus-remote-product"] : []),
         ...(accessClaim ? [`--octopus-access-claim=${accessClaim}`] : []),
         ...(isWindows ? ["--octopus-windows-overlay"] : []),
         ...(isWindows && primary && Notification.isSupported() ? ["--octopus-windows-notifications"] : []),
@@ -2008,13 +2017,13 @@ function createWindow(inheritedAccessToken = "", options = {}) {
 
   win.once("ready-to-show", () => {
     if (options.deferredShow) return;
-    if (primary && windowState.maximized) win.maximize();
-    if (primary && windowState.fullscreen) win.setFullScreen(true);
+    if (rememberBounds && windowState.maximized) win.maximize();
+    if (rememberBounds && windowState.fullscreen) win.setFullScreen(true);
     win.show();
-    if (isolatedRemote) void appendClientLog("info", "client.ssh.window_shown", { visible: win.isVisible(), pid: process.pid }).catch(() => {});
+    if (isolatedRemote || remoteProduct) void appendClientLog("info", "client.ssh.window_shown", { visible: win.isVisible(), pid: process.pid }).catch(() => {});
     if (!primary) win.focus();
   });
-  if (primary) trackWindowState(win);
+  if (rememberBounds) trackWindowState(win);
   for (const event of ["enter-full-screen", "leave-full-screen", "maximize", "unmaximize"]) {
     win.on(event, () => {
       if (event === "enter-full-screen" || event === "leave-full-screen") {
@@ -2589,7 +2598,7 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  if (!isolatedRemote) saveClientLaunchSelection(clientLaunchSelectionPath, { home: resolveOctopusHome(), codexHome: resolveOperatorCodexHome() });
+  if (!isolatedRemote && !remoteProduct) saveClientLaunchSelection(clientLaunchSelectionPath, { home: resolveOctopusHome(), codexHome: resolveOperatorCodexHome() });
   app.on("second-instance", (_event, argv) => {
     void app.whenReady().then(() => {
       if (quitCleanupStarted) return;
@@ -2631,7 +2640,7 @@ if (!gotSingleInstanceLock) {
     grantLocalMediaPermissions();
     if (!startupSshTarget) ensureRuntimeHost();
     createWindow("", { sshTarget: startupSshTarget });
-    if (app.isPackaged && !isolatedRemote) void getClientUpdater().checkOnce().catch(() => {});
+    if (app.isPackaged && !isolatedRemote && !remoteProduct) void getClientUpdater().checkOnce().catch(() => {});
     if (!startupSshTarget && hasLocalHome) void initializeRuntimeHost().catch((error) => appendClientLog("error", "client.startup_failed", {
       message: error instanceof Error ? error.message : String(error),
     }));
@@ -3118,7 +3127,7 @@ function handleClientRequest(channel, localHandler) {
           return client.request(remoteWindowRpcs[operation], request);
         })
         : await client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
-      if (isolatedRemote && operation === "projection-read"
+      if ((isolatedRemote || remoteProduct) && operation === "projection-read"
         && ["projection.operator.os.scope", "projection.client_surfaces.list"].includes(request.method)) {
         const detail = request.method === "projection.operator.os.scope"
           ? { status: result.status, projects: result.projects?.length, errors: result.errors }
@@ -3162,7 +3171,7 @@ function sshWindowClient(sender, target, token) {
     onProjectionChanged: ({ kind }) => publish("octopus:projection-changed", { generation: ++target.generation, kind }),
     onRuntimeState: state => {
       publish("octopus:runtime-host-state", sshWindowRuntime(target));
-      if (isolatedRemote) {
+      if (isolatedRemote || remoteProduct) {
         const { hello, state: connection } = client.snapshot();
         void appendClientLog("info", "client.ssh.runtime", {
           host: client.profile.host, connection, remoteHome: state.home, ready: state.ready,
@@ -3180,12 +3189,12 @@ function sshWindowClient(sender, target, token) {
 ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
   if (process.platform !== "darwin") throw new Error("SSH Remote Home is available on macOS.");
   requireSshWindowAccess(event, token);
-  sshProfiles ??= createSshProfileStore({ filePath: path.join(app.getPath("userData"), "ssh-targets.json") });
+  sshProfiles ??= remoteStartupTargets?.store ?? createSshProfileStore({ filePath: path.join(app.getPath("userData"), "ssh-targets.json") });
   const target = sshWindows.get(event.sender.id);
   const profile = target?.profile;
   switch (request.action) {
     case "list":
-      return { profiles: sshProfiles.list(), active: profile ?? null, isolated: isolatedRemote };
+      return { profiles: sshProfiles.list(), active: profile ?? null, isolated: isolatedRemote, separateLocalHome: Boolean(remoteProductDirectories) };
     case "save":
       return sshProfiles.save(request.draft);
     case "test":
@@ -3224,6 +3233,7 @@ ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
           win.destroy();
         },
       });
+      remoteStartupTargets?.select(selected?.id ?? null);
       return { opened: true };
     }
     case "remove":
@@ -3240,7 +3250,8 @@ ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
       try {
         const client = sshWindowClient(event.sender, target, token);
         await client.waitReady();
-        const localHome = resolveOctopusHome();
+        const sourceHome = () => remoteProductDirectories ? path.join(os.homedir(), ".octopus") : resolveOctopusHome();
+        const localHome = sourceHome();
         const dryRun = request.action === "sync-preview";
         let previewDigest = null;
         if (!dryRun) {
@@ -3256,7 +3267,7 @@ ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
           });
           if (confirmation.response !== 1) return { cancelled: true };
           requireSshWindowAccess(event, token);
-          if (target.client !== client || resolveOctopusHome() !== localHome) throw new Error("The source or connection changed.");
+          if (target.client !== client || sourceHome() !== localHome) throw new Error("The source or connection changed.");
           previewDigest = preview.digest;
         }
         const result = await syncLocalHomeOverSsh({ localHome, profile, dryRun, previewDigest, existingClient: client });
@@ -5842,12 +5853,12 @@ ipcMain.handle("octopus:artifact-stream-abort", async (_event, token, request) =
 });
 
 function setAppIdentity() {
-  app.setName(isolatedRemote ? "Octopus (Isolated SSH)" : "Octopus");
+  app.setName(isolatedRemote ? "Octopus (Isolated SSH)" : remoteProduct ? remoteProductName : "Octopus");
   setApplicationMenu();
   const iconPath = appIconPath();
   if (iconPath) {
     app.setAboutPanelOptions({
-      applicationName: "Octopus",
+      applicationName: remoteProduct ? remoteProductName : "Octopus",
       applicationVersion: app.getVersion(),
       iconPath,
     });

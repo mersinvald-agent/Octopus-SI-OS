@@ -42,6 +42,7 @@
     "test:install-linux": "node --test scripts/test-install-linux.cjs",
     "test:cli": "node scripts/build-cli.cjs && node --test scripts/test-cli-client.cjs scripts/test-cli-transcript.cjs scripts/test-cli-terminal.cjs scripts/test-cli-package.cjs scripts/test-cli-target.cjs scripts/test-cli-inspection.cjs scripts/test-cli-storage.cjs scripts/test-package-drift.cjs scripts/test-client-doctor-ledger.cjs scripts/test-release-linux.cjs scripts/test-install-linux.cjs && node scripts/test-cli-setup.cjs",
     "preview": "vite preview --host 127.0.0.1",
+    "package:mac:remote": "node scripts/package-macos-remote.cjs",
     "package:mac": "node scripts/package-macos.cjs",
     "package:windows": "node scripts/package-windows.cjs",
     "release:linux": "node scripts/release-linux.cjs",
