@@ -289,7 +289,9 @@ test("bundled SSH bridge reads real projections, notifies, hands in to a remote 
   const read = (method, params) => client.projectionStore.read(projectionReadRequest(method, params));
   assert.equal((await read("projection.operator.providers.list")).providers[0].model, "test-model");
   await assert.rejects(client.request("not.an.rpc"), { code: -32601 });
-  assert.equal((await client.request("files.os.read", { rootId: "octopus_home", path: "ledger/movements.jsonl" })).kind, "text");
+  const osRoots = await client.request("files.os.roots");
+  assert.ok(osRoots.roots.some(entry => entry.id === "octopus-home"), "SSH OS file roots should expose octopus-home");
+  assert.equal((await client.request("files.os.read", { rootId: "octopus-home", path: "ledger/movements.jsonl" })).kind, "text");
   assert.equal((await client.request("artifact.submit", { interfaceId: "receive", label: "test.event", payload: { sent: true } })).verdict.admitted.seq, 17);
   assert.deepEqual(seen.map(x => x.payload), [{ sent: true }]);
   assert.match(seen[0].manifest.payload_path, /^(?:\/private)?\/tmp\/oct-ssh-.*\/home with space\/interface-hand-in\//);
@@ -420,4 +422,81 @@ test("migration imports new bytes only, strips machine configuration, and leaves
   fs.renameSync(path.join(target, LIB), escape);
   fs.symlinkSync(escape, path.join(target, LIB));
   assert.throws(() => applyHomeStateSyncBundleToLocalTarget(target, plan.bundle), /symlink/);
+});
+
+test("SSH bridge separates long-poll concurrency from general RPCs, exempts shutdown, and allows login-item-settings", async t => {
+  const { AUTHENTICATED_LOCAL_UI } = require("../electron/remoteClientWindow.cjs");
+  assert.equal(AUTHENTICATED_LOCAL_UI.has("login-item-settings"), true);
+
+  const { startStdioBridgeServer } = require("../electron/remoteBridgeServer.cjs");
+  const root = temporary(t);
+  const home = path.join(root, "home");
+  put(home, "registry/interface/world_operator_chat/client.cjs", [
+    "module.exports = {",
+    "  submitOperatorTurn: async () => ({ ok: true }),",
+    "  readOperatorChatArtifacts: async (_ctx, params) => {",
+    "    await new Promise(resolve => setTimeout(resolve, params?.waitMs ?? 120));",
+    "    return { artifacts: [], nextSeq: 0, cursor: 0 };",
+    "  },",
+    "};",
+  ].join("\n"));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const { runtime } = startStdioBridgeServer({ home, input, output, maxInFlightGeneral: 2, maxInFlightLongPoll: 1 });
+  t.after(() => runtime.close());
+
+  const responses = new Map();
+  const waiters = new Map();
+  let buf = "";
+  output.setEncoding("utf8");
+  output.on("data", chunk => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id == null) continue;
+      const resolve = waiters.get(msg.id);
+      if (resolve) {
+        waiters.delete(msg.id);
+        resolve(msg);
+      } else {
+        responses.set(msg.id, msg);
+      }
+    }
+  });
+  const send = (frame) => {
+    const p = new Promise(resolve => {
+      if (responses.has(frame.id)) {
+        const existing = responses.get(frame.id);
+        responses.delete(frame.id);
+        resolve(existing);
+      } else {
+        waiters.set(frame.id, resolve);
+      }
+    });
+    input.write(JSON.stringify(frame) + "\n");
+    return p;
+  };
+
+  // Malformed request gets distinct Invalid JSON-RPC request error.
+  const bad = await send({ jsonrpc: "2.0", id: 1 });
+  assert.equal(bad.error.code, -32600);
+  assert.equal(bad.error.message, "Invalid JSON-RPC request");
+
+  // Saturate the long-poll pool (limit 1); a second long-poll is rejected,
+  // while general RPCs and shutdown remain unaffected.
+  const lp1 = send({ jsonrpc: "2.0", id: 2, method: "chat.readArtifacts", params: { waitMs: 150 } });
+  const lp2 = await send({ jsonrpc: "2.0", id: 3, method: "chat.readArtifacts", params: { waitMs: 150 } });
+  assert.equal(lp2.error.message, "Too many pending SSH bridge requests");
+  assert.equal(lp2.error.data.deliveryState, "not_sent");
+
+  const ping = await send({ jsonrpc: "2.0", id: 4, method: "bridge.ping", params: {} });
+  assert.equal(ping.result.ok, true);
+
+  await lp1;
+  const shut = await send({ jsonrpc: "2.0", id: 5, method: "bridge.shutdown", params: {} });
+  assert.equal(shut.result.ok, true);
 });

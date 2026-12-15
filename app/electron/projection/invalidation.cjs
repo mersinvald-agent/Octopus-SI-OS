@@ -10,23 +10,25 @@ function scopedWatchMode(relDir) {
   if (!relDir) return "shallow";
   const parts = relDir.split("/");
   const [a, b, c] = parts;
+  if (a === "registry") return "recursive";
+  if (parts.length >= 2) {
+    if (a === "state" && b === "change-journals") return "recursive";
+    if (a === "client" && b === "package-state") return "recursive";
+    if (a === "client-state" && b === "workspace") return "recursive";
+  }
   if (parts.length === 1) {
-    if (a === "registry") return "recursive";
     if (["state", "ledger", "app-server-control", "client", "client-state", "interfaces"].includes(a)) return "shallow";
     return null;
   }
   if (parts.length === 2) {
     if (a === "state") {
-      if (b === "change-journals") return "recursive";
       if (b === "runs" || b === "ee_instances") return "shallow";
       return null;
     }
     if (a === "client") {
-      if (b === "package-state") return "recursive";
       if (b === "agents") return "shallow";
       return null;
     }
-    if (a === "client-state" && b === "workspace") return "recursive";
     if (a === "interfaces") return "shallow";
     return null;
   }
@@ -50,22 +52,6 @@ function createScopedTreeWatcher(root, onFilename, onError, watchFn = fsSync.wat
         watchers.delete(dir);
         try { watcher.close(); } catch {}
       }
-    }
-  }
-
-  function emitExistingRecursive(absDir, relDir) {
-    let entries;
-    try {
-      entries = fsSync.readdirSync(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const childRel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      const childAbs = path.join(absDir, entry.name);
-      if (entry.isDirectory()) emitExistingRecursive(childAbs, childRel);
-      else if (entry.isFile()) onFilename(childRel);
     }
   }
 
@@ -122,12 +108,12 @@ function createScopedTreeWatcher(root, onFilename, onError, watchFn = fsSync.wat
       return;
     }
     if (watchers.has(relDir)) return;
-    const watcher = watchFn(absDir, { recursive: mode === "recursive", persistent: false }, (_event, filename) => {
+    // Always watch directories non-recursively so Linux inotify allocates one
+    // watch per directory instead of Node's recursive mode watching every file.
+    const watcher = watchFn(absDir, { recursive: false, persistent: false }, (_event, filename) => {
       if (closed) return;
       if (filename === null || filename === undefined) {
-        if (mode === "shallow") {
-          try { scanShallowChildren(relDir, true); } catch (error) { fail(error); return; }
-        }
+        try { scanShallowChildren(relDir, true); } catch (error) { fail(error); return; }
         onFilename(relDir || null);
         return;
       }
@@ -135,7 +121,7 @@ function createScopedTreeWatcher(root, onFilename, onError, watchFn = fsSync.wat
         .replaceAll("\\", "/")
         .replace(/^\/+|\/+$/g, "");
       const childRel = relDir ? (name ? `${relDir}/${name}` : relDir) : name;
-      if (mode === "shallow" && name && !name.includes("/") && scopedWatchMode(childRel)) {
+      if (name && !name.includes("/") && scopedWatchMode(childRel)) {
         try { syncDir(childRel, true); } catch (error) { fail(error); return; }
       }
       onFilename(childRel);
@@ -149,11 +135,7 @@ function createScopedTreeWatcher(root, onFilename, onError, watchFn = fsSync.wat
       fail(error);
     });
     watchers.set(relDir, watcher);
-    if (mode === "shallow") {
-      scanShallowChildren(relDir, emitExisting);
-    } else if (emitExisting) {
-      emitExistingRecursive(absDir, relDir);
-    }
+    scanShallowChildren(relDir, emitExisting);
   }
 
   function fail(error) {

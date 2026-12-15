@@ -12,6 +12,10 @@ const { buildSshBaseArgs, validateSshProfileDraft } = require("./sshProfiles.cjs
 const { planHomeStateSync } = require("./homeStateSync.cjs");
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const PROJECTION_RPC_TIMEOUT_MS = 60_000;
+const MAX_PENDING_GENERAL = 64;
+const MAX_PENDING_LONG_POLL = 64;
+const LONG_POLL_METHODS = new Set(["chat.readArtifacts"]);
 const STAGING_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAYS_MS = [1_500, 3_000, 6_000, 10_000, 15_000];
 
@@ -316,7 +320,16 @@ function createSshRemoteClient({
         reject(notSent(new Error(`SSH remote bridge '${profile.name}' is not connected (${connectionState}).`)));
         return;
       }
-      if (pending.size >= 32) return reject(notSent(new Error("Too many pending SSH bridge requests.")));
+      const isShutdown = method === "bridge.shutdown";
+      const isLongPoll = LONG_POLL_METHODS.has(method);
+      if (!isShutdown) {
+        let active = 0;
+        for (const entry of pending.values()) {
+          if (!entry.shutdown && entry.longPoll === isLongPoll) active += 1;
+        }
+        const limit = isLongPoll ? MAX_PENDING_LONG_POLL : MAX_PENDING_GENERAL;
+        if (active >= limit) return reject(notSent(new Error("Too many pending SSH bridge requests.")));
+      }
       const id = nextRpcId++;
       let frame;
       try { frame = encodeBridgeFrame({ jsonrpc: "2.0", id, method, params }); }
@@ -325,7 +338,7 @@ function createSshRemoteClient({
         pending.delete(id);
         reject(new Error(`Remote RPC '${method}' on '${profile.host}' timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
-      pending.set(id, { method, resolve, reject, timer });
+      pending.set(id, { method, longPoll: isLongPoll, shutdown: isShutdown, resolve, reject, timer });
       try {
         child.stdin.write(frame);
       } catch (error) {
@@ -541,7 +554,7 @@ function createSshRemoteClient({
       if (closedByUser || connectionState !== "connected") {
         return Promise.reject(new Error("SSH projection is unavailable while the target is disconnected."));
       }
-      return projectionQueue.read(req, normalized => request("projection.read", normalized));
+      return projectionQueue.read(req, normalized => request("projection.read", normalized, { timeoutMs: PROJECTION_RPC_TIMEOUT_MS }));
     },
     invalidate: (notify = true, kind) => {
       void request("projection.invalidate", { notify, kind }).catch(() => {});

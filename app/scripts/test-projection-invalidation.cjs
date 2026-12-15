@@ -616,10 +616,21 @@ test("scoped tree watcher watches only projection truth paths, skips noisy subtr
   assert.equal(scopedWatchMode("ledger/blobs"), null);
   assert.equal(scopedWatchMode("interface-hand-in"), null);
   assert.equal(scopedWatchMode("interfaces/provider/worker-environments/env_1"), "shallow");
+  assert.equal(scopedWatchMode("registry/interface/provider"), "recursive");
+  assert.equal(scopedWatchMode("client-state/workspace/receipts"), "recursive");
 
   const seen = [];
   const errors = [];
-  const watcher = createScopedTreeWatcher(root, (file) => seen.push(file), (err) => errors.push(err));
+  const watchCalls = [];
+  const watcher = createScopedTreeWatcher(
+    root,
+    (file) => seen.push(file),
+    (err) => errors.push(err),
+    (dir, options, listener) => {
+      watchCalls.push({ dir, recursive: Boolean(options?.recursive) });
+      return require("node:fs").watch(dir, options, listener);
+    },
+  );
   const waitFor = async (predicate, label) => {
     const until = Date.now() + 3000;
     while (!seen.some(predicate) && Date.now() < until) await delay(20);
@@ -627,11 +638,17 @@ test("scoped tree watcher watches only projection truth paths, skips noisy subtr
   };
   try {
     const initialDirs = watcher.watchedDirs();
+    assert.ok(watchCalls.every((call) => call.recursive === false), `Expected directory-only non-recursive watches: ${JSON.stringify(watchCalls)}`);
+    assert.ok(initialDirs.includes("registry/interface/provider"));
     assert.ok(initialDirs.includes("interfaces/provider"));
     assert.ok(initialDirs.includes("interfaces/provider/worker-environments/env_1"));
     assert.ok(initialDirs.includes("ledger"));
     assert.ok(!initialDirs.some((d) => d.includes("codex-home") || d.includes("streams") || d.includes("blobs") || d.includes("workspace") || d.includes("interface-hand-in")),
       `Unexpected noisy watches: ${JSON.stringify(initialDirs)}`);
+
+    // Let macOS FSEvents drain any setup mkdir events before testing noisy writes.
+    await delay(100);
+    seen.length = 0;
 
     // Noisy writes must not emit events.
     await fs.writeFile(path.join(root, "interfaces/provider/codex-home/sessions/2026/rollout.jsonl"), "{}\n");
@@ -658,6 +675,8 @@ test("scoped tree watcher watches only projection truth paths, skips noisy subtr
     await fs.mkdir(path.join(root, "client-state/workspace/receipts"), { recursive: true });
     await fs.writeFile(path.join(root, "client-state/workspace/receipts/r.json"), "{}");
     await waitFor((f) => f === "client-state/workspace/receipts/r.json", "workspace receipt");
+    assert.ok(watcher.watchedDirs().includes("client-state/workspace/receipts"));
+    assert.ok(watchCalls.every((call) => call.recursive === false));
 
     // Removing a dynamic interface cleans up its watchers.
     await fs.rm(path.join(root, "interfaces/new_iface"), { recursive: true, force: true });

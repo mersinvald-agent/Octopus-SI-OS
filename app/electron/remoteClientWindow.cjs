@@ -24,12 +24,13 @@ const LOCAL_UI = new Set([
   "power-save-blocker",
 ]);
 // These operations use local draft data or already-read bytes, not Local Home.
+// login-item-settings only toggles the local macOS app's own open-at-login flag.
 const AUTHENTICATED_LOCAL_UI = new Set([
   "attachment-stage-begin", "attachment-stage-append", "attachment-stage-finalize",
   "attachment-stage-abort", "attachment-stages-discard", "client-attachment-preview",
   "client-attachments-select", "stage-dropped-attachments",
   "client-file-save", "client-file-download-copy", "client-file-open",
-  "client-file-open-targets", "client-file-open-with",
+  "client-file-open-targets", "client-file-open-with", "login-item-settings",
 ]);
 // Open the replacement first so Electron cannot quit on a last-window close.
 function switchClientTarget({ open, retire, previous, next }) {

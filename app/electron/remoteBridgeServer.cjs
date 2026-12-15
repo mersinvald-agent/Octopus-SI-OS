@@ -22,6 +22,9 @@ const { inspectTargetHomeLocal, applyHomeStateSyncBundleToLocalTarget } = requir
 const REMOTE_BRIDGE_PROTOCOL_VERSION = 1;
 const OPERATOR_CHAT_INTERFACE = "world_operator_chat";
 const RUNTIME_POLL_INTERVAL_MS = 2_500;
+const MAX_IN_FLIGHT_GENERAL = 64;
+const MAX_IN_FLIGHT_LONG_POLL = 64;
+const LONG_POLL_METHODS = new Set(["chat.readArtifacts"]);
 const execFileAsync = promisify(execFile);
 
 function expandRemoteHome(rawHome) {
@@ -101,7 +104,7 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
   const osFileStore = createOsFileStore({
     resolveRoots: async () => {
       const roots = [
-        { id: "octopus_home", label: "Octopus Home", root: resolvedHome },
+        { id: "octopus-home", label: "Octopus Home", root: resolvedHome },
       ];
       if (fs.existsSync(registryRoot)) {
         roots.push({ id: "registry", label: "Registry", root: registryRoot });
@@ -560,7 +563,13 @@ function parseCliArgs(argv) {
   return { home };
 }
 
-function startStdioBridgeServer({ home, input = process.stdin, output = process.stdout }) {
+function startStdioBridgeServer({
+  home,
+  input = process.stdin,
+  output = process.stdout,
+  maxInFlightGeneral = MAX_IN_FLIGHT_GENERAL,
+  maxInFlightLongPoll = MAX_IN_FLIGHT_LONG_POLL,
+}) {
   function writeFrame(frame) {
     try { output.write(encodeBridgeFrame(frame)); }
     catch {
@@ -577,7 +586,8 @@ function startStdioBridgeServer({ home, input = process.stdin, output = process.
     },
   });
 
-  let inFlight = 0;
+  let inFlightGeneral = 0;
+  let inFlightLongPoll = 0;
   const onLine = (rawLine) => {
     const line = rawLine.trim();
     if (!line) return;
@@ -594,13 +604,28 @@ function startStdioBridgeServer({ home, input = process.stdin, output = process.
     }
     const id = Number.isSafeInteger(message?.id) ? message.id : null;
     const method = typeof message?.method === "string" ? message.method : "";
-    if (message?.jsonrpc !== "2.0" || id === null || !method || inFlight >= 32) {
+    if (message?.jsonrpc !== "2.0" || id === null || !method) {
       if (id !== null) {
-        writeFrame({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid request or too many pending requests", data: { deliveryState: "not_sent" } } });
+        writeFrame({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid JSON-RPC request", data: { deliveryState: "not_sent" } } });
       }
       return;
     }
-    inFlight += 1;
+    const isShutdown = method === "bridge.shutdown";
+    const isLongPoll = LONG_POLL_METHODS.has(method);
+    if (!isShutdown) {
+      const limit = isLongPoll ? maxInFlightLongPoll : maxInFlightGeneral;
+      const active = isLongPoll ? inFlightLongPoll : inFlightGeneral;
+      if (active >= limit) {
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32000, message: "Too many pending SSH bridge requests", data: { deliveryState: "not_sent" } },
+        });
+        return;
+      }
+    }
+    if (isLongPoll) inFlightLongPoll += 1;
+    else if (!isShutdown) inFlightGeneral += 1;
     Promise.resolve()
       .then(() => runtime.dispatch(method, message.params ?? {}))
       .then((result) => {
@@ -623,7 +648,10 @@ function startStdioBridgeServer({ home, input = process.stdin, output = process.
             },
           });
         }
-      }).finally(() => { inFlight -= 1; });
+      }).finally(() => {
+        if (isLongPoll) inFlightLongPoll -= 1;
+        else if (!isShutdown) inFlightGeneral -= 1;
+      });
   };
 
   const rl = readBridgeLines(input, {
