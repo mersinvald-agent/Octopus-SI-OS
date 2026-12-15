@@ -1448,6 +1448,7 @@ export type SshTargetRequest =
   | { action: "sync-apply"; digest: string };
 
 export type SshTargetResponse = {
+  isolated?: boolean;
   profiles?: SshTargetDraft[]; active?: SshTargetDraft | null; profile?: SshTargetDraft;
   ok?: boolean; error?: string; hostname?: string; remoteHome?: string; runtimeReady?: boolean;
   runtimeError?: string; cancelled?: boolean; previewDigest?: string; mode?: string;

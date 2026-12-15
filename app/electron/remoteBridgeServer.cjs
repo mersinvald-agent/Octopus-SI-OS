@@ -2,6 +2,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { readBridgeLines, encodeBridgeFrame } = require("./remoteBridgeFraming.cjs");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { createRequire } = require("node:module");
 const { createProjectionStore } = require("./projection.cjs");
 const { projectionReadRequest } = require("./projectionReadContract.cjs");
@@ -19,6 +21,7 @@ const { inspectTargetHomeLocal, applyHomeStateSyncBundleToLocalTarget } = requir
 const REMOTE_BRIDGE_PROTOCOL_VERSION = 1;
 const OPERATOR_CHAT_INTERFACE = "world_operator_chat";
 const RUNTIME_POLL_INTERVAL_MS = 2_500;
+const execFileAsync = promisify(execFile);
 
 function expandRemoteHome(rawHome) {
   const value = typeof rawHome === "string" && rawHome.trim() ? rawHome.trim() : "~/.octopus";
@@ -39,6 +42,31 @@ function readJsonFileIfPresent(filePath) {
   }
 }
 
+function remoteRuntimeExecutable(pid) {
+  if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    const processExecutable = "/proc/" + pid + "/exe";
+    const executable = fs.readlinkSync(processExecutable);
+    return path.isAbsolute(executable) && path.basename(executable) === "octopus"
+      ? { processExecutable, executable } : null;
+  } catch { return null; }
+}
+
+async function projectRemoteEePolicies(home) {
+  if (process.platform !== "linux") throw new Error("Remote policy projection requires a Linux runtime.");
+  const status = await readRuntimeControlStatus(home);
+  if (status.phase !== "ready" || status.stopping !== null) throw new Error("The remote runtime is not ready to project EE policies.");
+  // The command on PATH may be the interactive installed launcher. Use the
+  // canonical binary identified by this Home's own runtime control response.
+  const binary = remoteRuntimeExecutable(status.pid);
+  if (!binary) throw new Error("The remote runtime did not identify an Octopus executable.");
+  const { stdout } = await execFileAsync(binary.processExecutable, ["project-ee-policies"], {
+    cwd: home, env: { ...process.env, OCTOPUS_HOME: home },
+    timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
+  });
+  return JSON.parse(stdout);
+}
+
 function createRemoteBridgeRuntime({ octopusHome, notify }) {
   const resolvedHome = expandRemoteHome(octopusHome);
   const registryRoot = path.join(resolvedHome, "registry");
@@ -49,12 +77,16 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
   let closed = false;
   let lastRuntimeDigest = "";
   let runtimePollTimer = null;
+  let installedPackageLibrary = null;
 
   const projectionStore = createProjectionStore({
     octopusHome: () => resolvedHome,
     resolveRepoRoot: () => resolvedHome,
     sourceRegistry: () => registryRoot,
+    localPackageLibrary: () => installedPackageLibrary ?? path.join(resolvedHome, "app", "distribution", "local-packages"),
+    localPackageRegistry: () => installedPackageLibrary ? path.join(installedPackageLibrary, "registry") : registryRoot,
     inspectWorkspaceSetupState,
+    projectEePolicies: () => projectRemoteEePolicies(resolvedHome),
     onChange: (generation, kind) => {
       if (closed) return;
       notify("projection.changed", {
@@ -154,6 +186,12 @@ function createRemoteBridgeRuntime({ octopusHome, notify }) {
     try { status = await readRuntimeControlStatus(resolvedHome); }
     catch (error) { probeError = error.message; }
     const pid = status?.pid ?? null;
+    const installedExecutable = remoteRuntimeExecutable(pid)?.executable;
+    if (installedExecutable) {
+      const library = path.resolve(path.dirname(installedExecutable), "../local-packages");
+      if (fs.existsSync(path.join(library, "registry", ".octopus-source.json"))
+        && fs.existsSync(path.join(library, "packs")) && fs.existsSync(path.join(library, "packages"))) installedPackageLibrary = library;
+    }
     const up = status?.phase === "ready" && status.stopping === null;
 
     let storageHealth = null;

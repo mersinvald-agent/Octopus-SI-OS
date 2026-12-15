@@ -409,8 +409,10 @@ async function launchMain(options = {}) {
     OCTOPUS_LOCAL_PACKAGE_LIBRARY: library,
     OCTOPUS_INSTALLATION_ROOT: path.join(root, "install"),
   };
+  Object.assign(env, options.env);
   const fakeProcess = Object.create(process, {
     env: { value: env, enumerable: true },
+    argv: { value: options.argv ?? process.argv, enumerable: true },
     platform: { value: options.platform ?? "darwin", enumerable: true },
     on: { value: () => fakeProcess },
     once: { value: () => fakeProcess },
@@ -455,6 +457,29 @@ async function launchMain(options = {}) {
 }
 
 const surface = { kind: "surface", runId: "run-1", surfaceId: "chat", workspaceKey: "octopus-os" };
+
+test("isolated remote startup keeps Home, Chromium, credentials and instance state out of Local Home", async t => {
+  const main = await launchMain({
+    argv: ["electron", "app", "--isolated-remote", "--remote-ssh", "alpha"],
+    env: { OCTOPUS_CLIENT_ACCESS_OPEN: "1" },
+    world: { sshFixture: true, sshHandles: new Map() },
+  });
+  const [remote] = main.windows();
+  const logs = main.electron.module.app.getPath("logs");
+  const root = main.electron.module.app.getPath("appData");
+  t.after(() => { remote.destroy(); fs.rmSync(root, { recursive: true, force: true }); });
+  assert.match(path.basename(root), /^octopus-remote-client-/);
+  assert.equal(main.electron.module.app.getPath("sessionData"), path.join(root, "home", "client"));
+  assert.equal(main.electron.module.app.getPath("userData"), path.join(root, "home", "client"));
+  assert.equal(logs, path.join(root, "home", "client", "logs"));
+  assert.equal(main.world.runtimeHosts.length, 0);
+  assert.equal(fs.existsSync(path.join(main.world.root, "app-data", "Octopus", "launch.json")), false);
+  assert.equal(fs.existsSync(path.join(main.world.home, "client")), false);
+  const { token } = await main.invoke("octopus:access-status", remote, "");
+  assert.equal((await main.invoke("octopus:boot-status", remote, token)).remote.connectionState, "connected");
+  await assert.rejects(main.invoke("octopus:ssh-targets", remote, token, { action: "local" }), /unavailable in isolated SSH mode/);
+  await assert.rejects(main.invoke("octopus:ssh-targets", remote, token, { action: "sync-preview" }), /unavailable in isolated SSH mode/);
+});
 
 test("switching from remote A to B to Local scopes projections, watchers and terminals to each window", async () => {
   const main = await launchMain({ world: { sshFixture: true, sshHandles: new Map(), dialogResponse: 1 } });

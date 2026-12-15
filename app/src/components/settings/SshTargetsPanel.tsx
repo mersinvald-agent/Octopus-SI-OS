@@ -19,6 +19,7 @@ export function supportsSshTargets() {
 
 export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState }) {
   const [profiles, setProfiles] = useState<SshTargetDraft[]>([]);
+  const [isolated, setIsolated] = useState(false);
   const [active, setActive] = useState<SshTargetDraft | null>(null);
   const [draft, setDraft] = useState<SshTargetDraft>(blank);
   const [busy, setBusy] = useState(false);
@@ -33,6 +34,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
       if (cancelled) return;
       setProfiles(result.profiles ?? []);
       setActive(result.active ?? null);
+      setIsolated(Boolean(result.isolated));
       if (result.active?.host) setDraft(result.active);
     }).catch(err => { if (!cancelled) setError(String(err.message ?? err)); });
     return () => { cancelled = true; };
@@ -67,7 +69,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
     <OcCard className="ssh-targets">
       <div className="ssh-target-actions">
         <OcStatus label={active ? ((active.name || "SSH Remote") + (active.host ? " · " + active.host : "")) : "Local Home"} detail={connection} />
-        {active ? <OcButton disabled={busy} onClick={() => void perform({ action: "local" })}>Switch to Local Home</OcButton> : null}
+        {active && !isolated ? <OcButton disabled={busy} onClick={() => void perform({ action: "local" })}>Switch to Local Home</OcButton> : null}
         {active?.host ? <OcButton disabled={busy} onClick={() => void perform({ action: "reconnect" })}>Reconnect</OcButton> : null}
       </div>
       <label>Saved SSH targets
@@ -93,7 +95,7 @@ export function SshTargetsPanel({ runtime }: { runtime?: OctopusRuntimeHostState
         <OcButton disabled={busy || !profiles.some(profile => profile.id === draft.id)}
           onClick={() => draft.id && window.confirm("Remove this saved SSH profile?") && void perform({ action: "remove", id: draft.id })}>Remove profile</OcButton>
       </div>
-      {active?.host ? <div>
+      {active?.host && !isolated ? <div>
         <h3>Sync Local State to Remote</h3>
         <p>Preview portable state first. Existing remote entries are not replaced.</p>
         <OcButton disabled={busy || connection !== "connected"} onClick={() => void perform({ action: "sync-preview" })}>Preview sync</OcButton>

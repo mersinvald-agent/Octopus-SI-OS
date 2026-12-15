@@ -19,9 +19,26 @@ if (isWindows) {
 }
 let windowsShell = null;
 
+const { buildSshBaseArgs, createSshProfileStore, parseRemoteSshStartupOptions } = require("./sshProfiles.cjs");
+let startupSshTarget = null;
+if (process.platform === "darwin") {
+  try { startupSshTarget = parseRemoteSshStartupOptions(process.argv, process.env); }
+  catch (error) { startupSshTarget = { startupError: error.message }; }
+}
+const isolatedRemote = process.argv.includes("--isolated-remote");
+if (isolatedRemote && (!startupSshTarget || startupSshTarget.startupError)) {
+  throw new Error("--isolated-remote requires a valid macOS --remote-ssh target.");
+}
+// Create a new owned directory before Electron resolves its lock or touches
+// persisted client state. Never read or rewrite the installed launch selection.
+const isolatedRoot = isolatedRemote ? fs.mkdtempSync(path.join(os.tmpdir(), "octopus-remote-client-")) : null;
+if (isolatedRoot) app.setPath("appData", isolatedRoot);
+
 const clientLaunchSelectionPath = path.join(app.getPath("appData"), "Octopus", "launch.json");
 const previousHomeRecordPath = path.join(app.getPath("appData"), "Octopus", "previous-home.json");
-const clientLaunchSelection = resolveClientLaunchSelection({ selectionPath: clientLaunchSelectionPath, userRoot: os.homedir(), env: process.env });
+const clientLaunchSelection = isolatedRoot
+  ? { home: path.join(isolatedRoot, "home"), codexHome: path.join(isolatedRoot, "codex") }
+  : resolveClientLaunchSelection({ selectionPath: clientLaunchSelectionPath, userRoot: os.homedir(), env: process.env });
 const windowsArchiveArgument = "--octopus-archive-request=";
 if (isWindows) {
   // Chromium holds handles inside Home/client until the previous process exits.
@@ -50,6 +67,7 @@ const clientEnvironment = configureDesktopEnvironment(clientLaunchSelection.home
 const clientProfileRoot = path.join(resolveOctopusHome(), "client");
 fs.mkdirSync(clientProfileRoot, { recursive: true, mode: 0o700 });
 app.setPath("userData", clientProfileRoot);
+if (isolatedRemote) app.setPath("sessionData", clientProfileRoot);
 const clientLogsRoot = path.join(clientProfileRoot, "logs");
 fs.mkdirSync(clientLogsRoot, { recursive: true, mode: 0o700 });
 app.setAppLogsPath(clientLogsRoot);
@@ -138,17 +156,11 @@ const {
 } = require("./clientExtensionActions.cjs");
 const { createCodexUsageReader } = require("./codexUsage.cjs");
 const { createTerminalHost } = require("./terminalHost.cjs");
-const { buildSshBaseArgs, createSshProfileStore, parseRemoteSshStartupOptions } = require("./sshProfiles.cjs");
 const { createSshRemoteClient, shellSingleQuote, syncLocalHomeOverSsh, testSshProfile } = require("./sshRemoteClient.cjs");
-const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
+const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget, createRemoteProjectionQueue } = require("./remoteClientWindow.cjs");
 const sshWindows = new Map();
 const ipcMain = { handle: handleClientRequest, on: electronIpcMain.on.bind(electronIpcMain) };
 let sshProfiles;
-let startupSshTarget = null;
-if (process.platform === "darwin") {
-  try { startupSshTarget = parseRemoteSshStartupOptions(); }
-  catch (error) { startupSshTarget = { startupError: error.message }; }
-}
 
 const { createRuntimeHost } = require("./runtimeHost.cjs");
 const { transcribeClientDictation, dictationFailure, invalidateClientDictationAuth } = require("./clientDictation.cjs");
@@ -494,9 +506,11 @@ function getClientAccessController() {
   if (!clientAccessController) {
     clientAccessController = createClientAccessController({
       administratorSecret: clientEnvironment.administratorSecret,
-      credentialPath: stringValue(process.env.OCTOPUS_CLIENT_ACCESS_PATH)
+      credentialPath: (!isolatedRemote && stringValue(process.env.OCTOPUS_CLIENT_ACCESS_PATH))
         || path.join(resolveOctopusHome(), "client-access.json"),
+      ...(isolatedRemote ? { labCredentialPath: path.join(resolveOctopusHome(), "client-lab-access.json") } : {}),
       labSecret: clientEnvironment.labSecret,
+      openAccess: process.env.OCTOPUS_CLIENT_ACCESS_OPEN,
     });
   }
   return clientAccessController;
@@ -1879,6 +1893,7 @@ function handleAppZoomShortcut(event, input) {
 }
 
 function createWindow(inheritedAccessToken = "", options = {}) {
+  if (isolatedRemote && !options.sshTarget) options = { ...options, sshTarget: startupSshTarget };
   clientWindowClose.assertCanCreateWindow();
   const primary = options.primary !== false;
   const openRequest = options.initialTarget === undefined
@@ -1900,7 +1915,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
       : {}),
     minWidth: windowState.minWidth ?? MIN_WINDOW_BOUNDS.width,
     minHeight: windowState.minHeight ?? MIN_WINDOW_BOUNDS.height,
-    title: "Octopus",
+    title: isolatedRemote ? "Octopus (Isolated SSH)" : "Octopus",
     ...(iconPath ? { icon: iconPath } : {}),
     ...(isWindows ? windowsFrame(true) : {
       backgroundColor: isMac ? "#00000000" : "#181818",
@@ -1949,7 +1964,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
   if (primary) primaryWindow = win;
   const clientWebContentsId = win.webContents.id;
   if (options.sshTarget) {
-    sshWindows.set(clientWebContentsId, { profile: options.sshTarget, client: null, generation: 0 });
+    sshWindows.set(clientWebContentsId, { profile: options.sshTarget, client: null, generation: 0, enqueueProjection: createRemoteProjectionQueue() });
     win.webContents.session?.setPermissionRequestHandler((_contents, _permission, answer) => answer(false));
     win.webContents.session?.setPermissionCheckHandler(() => false);
   }
@@ -1996,6 +2011,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
     if (primary && windowState.maximized) win.maximize();
     if (primary && windowState.fullscreen) win.setFullScreen(true);
     win.show();
+    if (isolatedRemote) void appendClientLog("info", "client.ssh.window_shown", { visible: win.isVisible(), pid: process.pid }).catch(() => {});
     if (!primary) win.focus();
   });
   if (primary) trackWindowState(win);
@@ -2573,7 +2589,7 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  saveClientLaunchSelection(clientLaunchSelectionPath, { home: resolveOctopusHome(), codexHome: resolveOperatorCodexHome() });
+  if (!isolatedRemote) saveClientLaunchSelection(clientLaunchSelectionPath, { home: resolveOctopusHome(), codexHome: resolveOperatorCodexHome() });
   app.on("second-instance", (_event, argv) => {
     void app.whenReady().then(() => {
       if (quitCleanupStarted) return;
@@ -2615,7 +2631,7 @@ if (!gotSingleInstanceLock) {
     grantLocalMediaPermissions();
     if (!startupSshTarget) ensureRuntimeHost();
     createWindow("", { sshTarget: startupSshTarget });
-    if (app.isPackaged) void getClientUpdater().checkOnce().catch(() => {});
+    if (app.isPackaged && !isolatedRemote) void getClientUpdater().checkOnce().catch(() => {});
     if (!startupSshTarget && hasLocalHome) void initializeRuntimeHost().catch((error) => appendClientLog("error", "client.startup_failed", {
       message: error instanceof Error ? error.message : String(error),
     }));
@@ -3095,7 +3111,21 @@ function handleClientRequest(channel, localHandler) {
         const result = await client.request(operation === "os-file-system-action" ? "files.os.resolvePath" : "files.workerEnv.resolvePath", request);
         return { ...result, action: "resolve" };
       }
-      return client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
+      const result = operation === "projection-read"
+        ? await target.enqueueProjection(() => {
+          requireSshWindowAccess(event, token);
+          if (target.client !== client || target.retired) throw new Error("The SSH window access changed.");
+          return client.request(remoteWindowRpcs[operation], request);
+        })
+        : await client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
+      if (isolatedRemote && operation === "projection-read"
+        && ["projection.operator.os.scope", "projection.client_surfaces.list"].includes(request.method)) {
+        const detail = request.method === "projection.operator.os.scope"
+          ? { status: result.status, projects: result.projects?.length, errors: result.errors }
+          : { surfaces: result.documents?.length ?? result.surfaces?.length ?? 0 };
+        void appendClientLog("info", "client.ssh.projection", { method: request.method, ...detail }).catch(() => {});
+      }
+      return result;
     } catch (error) {
       if (!isChat) throw error;
       return operatorChatSubmitFailure(error, { submissionStarted });
@@ -3130,7 +3160,17 @@ function sshWindowClient(sender, target, token) {
   const client = createSshRemoteClient({
     profile: target.profile, sshBinary: "/usr/bin/ssh",
     onProjectionChanged: ({ kind }) => publish("octopus:projection-changed", { generation: ++target.generation, kind }),
-    onRuntimeState: () => publish("octopus:runtime-host-state", sshWindowRuntime(target)),
+    onRuntimeState: state => {
+      publish("octopus:runtime-host-state", sshWindowRuntime(target));
+      if (isolatedRemote) {
+        const { hello, state: connection } = client.snapshot();
+        void appendClientLog("info", "client.ssh.runtime", {
+          host: client.profile.host, connection, remoteHome: state.home, ready: state.ready,
+          phase: state.phase, nodePath: hello?.stagedNodePath, nodeVersion: hello?.nodeVersion,
+          error: state.error,
+        }).catch(() => {});
+      }
+    },
   });
   target.client = client;
   void client.connect().catch(() => {});
@@ -3145,13 +3185,14 @@ ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
   const profile = target?.profile;
   switch (request.action) {
     case "list":
-      return { profiles: sshProfiles.list(), active: profile ?? null };
+      return { profiles: sshProfiles.list(), active: profile ?? null, isolated: isolatedRemote };
     case "save":
       return sshProfiles.save(request.draft);
     case "test":
       return testSshProfile(request.draft, { sshBinary: "/usr/bin/ssh" });
     case "local":
     case "connect": {
+      if (isolatedRemote && request.action === "local") throw new Error("Local Home is unavailable in isolated SSH mode.");
       const selected = request.action === "connect" ? sshProfiles.get(request.id) : null;
       if (request.action === "connect" && !selected) throw new Error("Save the SSH profile before connecting.");
       const previous = target && BrowserWindow.fromWebContents(event.sender);
@@ -3193,6 +3234,7 @@ ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
       return { opened: true };
     case "sync-preview":
     case "sync-apply": {
+      if (isolatedRemote) throw new Error("Local Home migration is unavailable in isolated SSH mode.");
       if (!target || target.syncBusy || target.switching) throw new Error("Open the SSH target or wait for its current sync.");
       target.syncBusy = true;
       try {
@@ -5800,7 +5842,7 @@ ipcMain.handle("octopus:artifact-stream-abort", async (_event, token, request) =
 });
 
 function setAppIdentity() {
-  app.setName("Octopus");
+  app.setName(isolatedRemote ? "Octopus (Isolated SSH)" : "Octopus");
   setApplicationMenu();
   const iconPath = appIconPath();
   if (iconPath) {
@@ -5987,8 +6029,8 @@ function appIconPath() {
   if (isWindows && app.isPackaged) return path.join(process.resourcesPath, "octopus.ico");
   const candidates = [
     isDev ? path.join(__dirname, "../public/octopus-dev-dock-icon.png") : "",
-    process.platform === "darwin" ? path.join(__dirname, "../dist/octopus.icns") : "",
-    process.platform === "darwin" ? path.join(__dirname, "../public/octopus.icns") : "",
+    process.platform === "darwin" && app.isPackaged ? path.join(__dirname, "../dist/octopus.icns") : "",
+    process.platform === "darwin" && app.isPackaged ? path.join(__dirname, "../public/octopus.icns") : "",
     path.join(__dirname, "../dist/octopus-app-icon.png"),
     path.join(__dirname, "../public/octopus-app-icon.png"),
     path.join(__dirname, "../dist/favicon.png"),

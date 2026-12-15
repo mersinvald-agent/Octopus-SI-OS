@@ -2149,16 +2149,16 @@ export function OperatorShell({
       }
     };
     const finalized = bridge.onClientPaneTransferFinalized((completion) => { void finishSource(completion); });
-    if (primaryRunIdentityReady && secondaryRunIdentityReady) void bridge.pendingClientPaneSourceFinalizations().then((receipts) => {
+    if (!runtimeHost.remote && primaryRunIdentityReady && secondaryRunIdentityReady) void bridge.pendingClientPaneSourceFinalizations().then((receipts) => {
       for (const receipt of receipts) void finishSource(receipt);
     }).catch((error) => appToast.danger(error instanceof Error ? error.message : String(error)));
 
     return () => { cancelled(); finalized(); };
-  }, [accessProfile, clientWindow.primary, clientWindow.scope, clientWindow.windowId, getWorkspacePaneStates, primaryRunIdentityReady, secondaryRunIdentityReady, sourceTransferMatches, transferPaneOwner]);
+  }, [accessProfile, clientWindow.primary, clientWindow.scope, clientWindow.windowId, getWorkspacePaneStates, primaryRunIdentityReady, secondaryRunIdentityReady, sourceTransferMatches, transferPaneOwner, Boolean(runtimeHost.remote)]);
 
   useEffect(() => {
     const bridge = window.octopusTransport;
-    if (!bridge?.onClientPaneTransferCompleted || !bridge.pendingClientPaneTransfers) return;
+    if (runtimeHost.remote || !bridge?.onClientPaneTransferCompleted || !bridge.pendingClientPaneTransfers) return;
     const dispatch = (completion: ClientPaneTransferCompleted) => {
       void handleClientPaneTransferCompletion(completion);
     };
@@ -2169,7 +2169,7 @@ export function OperatorShell({
       appToast.danger(error instanceof Error ? error.message : String(error));
     });
     return unsubscribe;
-  }, [handleClientPaneTransferCompletion, primaryRunIdentityReady, secondaryRunIdentityReady]);
+  }, [handleClientPaneTransferCompletion, primaryRunIdentityReady, secondaryRunIdentityReady, Boolean(runtimeHost.remote)]);
 
   const openChatInNewWindow = useCallback((runId: string) => {
     void openTargetInClientWindow({
@@ -2305,7 +2305,7 @@ export function OperatorShell({
 
   useEffect(() => {
     const pending = window.octopusTransport?.pendingClientPaneDestinationTransfers;
-    if (!pending) return;
+    if (!pending || runtimeHost.remote) return;
     let active = true;
     void pending().then((transfers) => {
       if (!active) return;
@@ -2314,7 +2314,7 @@ export function OperatorShell({
       appToast.danger(error instanceof Error ? error.message : String(error));
     });
     return () => { active = false; };
-  }, [stageDestinationPaneTransfer]);
+  }, [stageDestinationPaneTransfer, Boolean(runtimeHost.remote)]);
 
   const rollbackAcceptedPaneTransfer = useCallback((transferId: string) => {
     const pending = pendingAcceptedPaneTransfersRef.current.get(transferId);
@@ -2777,7 +2777,7 @@ export function OperatorShell({
     secondaryChatWorkspace.renderedMessages,
   ]);
 
-  useClientPaneDropZone(Boolean(activeSurface));
+  useClientPaneDropZone(Boolean(activeSurface) && !runtimeHost.remote);
 
   if (!activeSurface) {
     return null;

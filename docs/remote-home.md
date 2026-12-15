@@ -35,6 +35,18 @@ Quit any earlier Octopus desktop build before starting this development build; a
 `OCTOPUS_REMOTE_SSH`, `OCTOPUS_REMOTE_HOME`, `OCTOPUS_REMOTE_PORT`, and
 `OCTOPUS_REMOTE_NODE` can select the first window of a newly started process.
 
+To run beside an installed copy without opening or modifying your Local Home,
+use the isolated launcher. It creates a fresh temporary profile so this
+instance does not share the installed app's lock, credentials, or Chromium
+state. Local switching and migration are unavailable in this mode. The
+command below opts this temporary instance into the existing open-device
+session setting (omit it to configure a separate client password).
+
+~~~sh
+env -u SSH_AUTH_SOCK OCTOPUS_CLIENT_ACCESS_OPEN=1 \
+  app/node_modules/.bin/electron app --isolated-remote --remote-ssh ALIAS
+~~~
+
 The controller stages a content-addressed Node bundle under
 `~/.cache/octopus-remote-bridge` on the SSH host. Requests and watch
 notifications use bounded JSON frames over the SSH process's stdio. The

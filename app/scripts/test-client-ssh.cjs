@@ -157,6 +157,25 @@ test("the remote Node resolver uses only the selected dotenv assignment and skip
   assert.match(explicitOld.stderr, /Configured Remote Node .*v22\.23\.3/);
 });
 
+test("remote projection bursts stay below the bridge pending-request limit", async () => {
+  const { createRemoteProjectionQueue } = require("../electron/remoteClientWindow.cjs");
+  const queue = createRemoteProjectionQueue();
+  let active = 0, peak = 0;
+  const operations = Array.from({ length: 48 }, (_, i) => queue(async () => {
+    active += 1;
+    peak = Math.max(peak, active);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      if (i === 0) throw new Error("first read failed");
+      return i;
+    } finally { active -= 1; }
+  }));
+  const results = await Promise.allSettled(operations);
+  assert.equal(peak, 12);
+  assert.equal(results[0].status, "rejected");
+  assert.deepEqual(results.slice(1).map(result => result.value), Array.from({ length: 47 }, (_, i) => i + 1));
+});
+
 test("SSH profile cannot add extra destinations or override the transport", () => {
   for (const extraSshArgs of ["-i", "-vfake", "-o ProxyCommand=command", "-oRemoteCommand=command", "--", "-F a", "-J -N"]) {
     assert.throws(() => validateSshProfileDraft({ host: "homelab", extraSshArgs }), /Unsupported/);
