@@ -401,6 +401,8 @@ test("provider validation waits for a successful registry read and leaves repair
   let providerState = { loading: true, error: "", providers: [] };
   const toasts = [], writes = [];
   const { GeneralSection } = load("src/components/settings/GeneralSettingsSection.tsx", {
+    "./SshTargetsPanel": { supportsSshTargets: () => false },
+    "../../runtimeHost": { useRuntimeHost: () => ({}) },
     "./settingsCatalog": { settingsTargetProps: () => ({}) },
     "../../clientPreferences": { useClientPreferences: () => ({ startupSurfaceId: "voice" }), useSetClientPreferences: () => () => {} },
     "../../design-system/components": {

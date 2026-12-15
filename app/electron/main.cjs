@@ -1,6 +1,6 @@
 const hostPlatform = require("./hostPlatform.cjs");
 const { configureDesktopEnvironment, clientProcessEnvironment } = require("./clientEnvironment.cjs");
-const { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, net: electronNet, Notification, powerSaveBlocker, safeStorage, screen, session, shell, systemPreferences, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain: electronIpcMain, Menu, nativeImage, nativeTheme, net: electronNet, Notification, powerSaveBlocker, safeStorage, screen, session, shell, systemPreferences, Tray } = require("electron");
 const net = require("node:net");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -138,6 +138,18 @@ const {
 } = require("./clientExtensionActions.cjs");
 const { createCodexUsageReader } = require("./codexUsage.cjs");
 const { createTerminalHost } = require("./terminalHost.cjs");
+const { buildSshBaseArgs, createSshProfileStore, parseRemoteSshStartupOptions } = require("./sshProfiles.cjs");
+const { createSshRemoteClient, shellSingleQuote, syncLocalHomeOverSsh, testSshProfile } = require("./sshRemoteClient.cjs");
+const { RPC: remoteWindowRpcs, LOCAL_UI: remoteWindowLocalUi, switchClientTarget } = require("./remoteClientWindow.cjs");
+const sshWindows = new Map();
+const ipcMain = { handle: handleClientRequest, on: electronIpcMain.on.bind(electronIpcMain) };
+let sshProfiles;
+let startupSshTarget = null;
+if (process.platform === "darwin") {
+  try { startupSshTarget = parseRemoteSshStartupOptions(); }
+  catch (error) { startupSshTarget = { startupError: error.message }; }
+}
+
 const { createRuntimeHost } = require("./runtimeHost.cjs");
 const { transcribeClientDictation, dictationFailure, invalidateClientDictationAuth } = require("./clientDictation.cjs");
 const { createClientDictationStream } = require("./clientDictationStream.cjs");
@@ -374,7 +386,7 @@ function clientApplicationInfo() {
 
 function getClientSupportHost() {
   if (!clientSupportHost) clientSupportHost = createClientSupportHost({
-    app, BrowserWindow, ipcMain, dialog, clipboard, shell,
+    app, BrowserWindow, ipcMain: electronIpcMain, dialog, clipboard, shell,
     home: resolveOctopusHome, application: clientApplicationInfo,
     accessStatus: (token) => getClientAccessController().status(token),
     runtime: () => runtimeHost?.snapshot() ?? null,
@@ -657,7 +669,7 @@ function projectionRecipients(profile, watcherId) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
     let session;
     try { session = getClientAccessController().requireSession(accessToken, [profile]); } catch { continue; }
-    if (profile !== "watch" || session.watcherProfileId === watcherId) recipients.push(win.webContents);
+    if (!sshWindows.has(win.webContents.id) && (profile !== "watch" || session.watcherProfileId === watcherId)) recipients.push(win.webContents);
   }
   return recipients;
 }
@@ -1908,7 +1920,10 @@ function createWindow(inheritedAccessToken = "", options = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webviewTag: true,
+      webviewTag: !options.sshTarget,
+      ...(options.sshTarget ? { partition: "persist:octopus-ssh-" + createHash("sha256").update(JSON.stringify([
+        options.sshTarget.host, options.sshTarget.port, options.sshTarget.remoteHome, options.sshTarget.extraSshArgs,
+      ])).digest("hex").slice(0, 24) } : {}),
       spellcheck: true,
       v8CacheOptions: "bypassHeatCheckAndEagerCompile",
       ...(accessClaim || isWindows ? { additionalArguments: [
@@ -1919,7 +1934,7 @@ function createWindow(inheritedAccessToken = "", options = {}) {
     },
   });
   win.webContents.on("will-attach-webview", (event, _preferences, _params, details) => {
-    if (!details?.webContents || !getNativeBrowserSurface().validatePreparedGuest(win.webContents, details.webContents)) event.preventDefault();
+    if (options.sshTarget || !details?.webContents || !getNativeBrowserSurface().validatePreparedGuest(win.webContents, details.webContents)) event.preventDefault();
   });
   const windowBootstrap = clientWindows.register(win, {
     accessToken: inheritedAccessToken,
@@ -1933,6 +1948,11 @@ function createWindow(inheritedAccessToken = "", options = {}) {
   bindAppZoomShortcuts(win);
   if (primary) primaryWindow = win;
   const clientWebContentsId = win.webContents.id;
+  if (options.sshTarget) {
+    sshWindows.set(clientWebContentsId, { profile: options.sshTarget, client: null, generation: 0 });
+    win.webContents.session?.setPermissionRequestHandler((_contents, _permission, answer) => answer(false));
+    win.webContents.session?.setPermissionCheckHandler(() => false);
+  }
   for (const [name, event] of [["unresponsive", "client.renderer.unresponsive"], ["responsive", "client.renderer.responsive"]]) {
     win.on(name, () => { void appendClientLog("warn", event).catch(() => {}); });
   }
@@ -1944,6 +1964,8 @@ function createWindow(inheritedAccessToken = "", options = {}) {
     void appendClientLog("error", "client.renderer.gone", { message: `Renderer exited: ${details.reason}; exit code ${details.exitCode}` }).catch(() => {});
   });
   win.on("closed", () => {
+    void sshWindows.get(clientWebContentsId)?.client?.close();
+    sshWindows.delete(clientWebContentsId);
     paneWindowDrag.removeOwner(clientWebContentsId);
     closeUnusedWatchProjections();
     if (clientWindows.entries().length === 0 && paneDragPreviewHost && !paneDragPreviewHost.win.isDestroyed()) paneDragPreviewHost.win.destroy();
@@ -2536,7 +2558,7 @@ function openNewClientWindowFromMenu(focused = BrowserWindow.getFocusedWindow())
     ?? clientWindows.select({ focusedWindow: focused })?.win;
   const token = authenticatedClientWindowToken(source);
   if (!token) return ensurePrimaryClientWindow();
-  return createWindow(token, { primary: isWindows && !clientWindows.primaryEntry() });
+  return createWindow(token, { primary: isWindows && !clientWindows.primaryEntry(), sshTarget: source && sshWindows.get(source.webContents.id)?.profile });
 }
 
 function sendClientWindowEvent(win, channel, payload) {
@@ -2555,10 +2577,16 @@ if (!gotSingleInstanceLock) {
   app.on("second-instance", (_event, argv) => {
     void app.whenReady().then(() => {
       if (quitCleanupStarted) return;
-      ensureRuntimeHost();
+      const remoteTarget = process.platform === "darwin" ? parseRemoteSshStartupOptions(argv, {}) : null;
+      if (remoteTarget) {
+        const source = clientWindows.select({ focusedWindow: BrowserWindow.getFocusedWindow() })?.win;
+        createWindow(authenticatedClientWindowToken(source), { primary: false, sshTarget: remoteTarget });
+        return;
+      }
+      if (!startupSshTarget) ensureRuntimeHost();
       if (isWindows && argv?.includes(windows.NEW_WINDOW_ARGUMENT)) openNewClientWindowFromMenu();
       else focusAppropriateClientWindow();
-      if (hasLocalHome) return initializeRuntimeHost();
+      if (!startupSshTarget && hasLocalHome) return initializeRuntimeHost();
     }).catch((error) => appendClientLog("error", "client.startup_failed", {
       message: error instanceof Error ? error.message : String(error),
     }));
@@ -2585,10 +2613,10 @@ if (!gotSingleInstanceLock) {
       app.once("will-quit", () => { windowsShell.dispose(); windowsShell = null; });
     }
     grantLocalMediaPermissions();
-    ensureRuntimeHost();
-    createWindow();
+    if (!startupSshTarget) ensureRuntimeHost();
+    createWindow("", { sshTarget: startupSshTarget });
     if (app.isPackaged) void getClientUpdater().checkOnce().catch(() => {});
-    if (hasLocalHome) void initializeRuntimeHost().catch((error) => appendClientLog("error", "client.startup_failed", {
+    if (!startupSshTarget && hasLocalHome) void initializeRuntimeHost().catch((error) => appendClientLog("error", "client.startup_failed", {
       message: error instanceof Error ? error.message : String(error),
     }));
 
@@ -2601,7 +2629,7 @@ if (!gotSingleInstanceLock) {
 
 function grantLocalMediaPermissions() {
   const allowed = (webContents, permission, details) => {
-    if (permission !== "media" || !details?.isMainFrame || !webContents || webContents.isDestroyed()) return false;
+    if (sshWindows.has(webContents?.id) || permission !== "media" || !details?.isMainFrame || !webContents || webContents.isDestroyed()) return false;
     const audioOnly = details.mediaType === "audio" || (details.mediaTypes?.length === 1 && details.mediaTypes[0] === "audio");
     return Boolean(mediaWindowToken(webContents, webContents.mainFrame, audioOnly));
   };
@@ -2716,6 +2744,8 @@ function closeClientResources() {
   clientExtensionStore?.close();
   void clientArtifactStreamStore?.abortAll();
   void clientAttachmentStagingStore?.abortAll();
+  for (const target of sshWindows.values()) void target.client?.close();
+  sshWindows.clear();
   for (const store of projectionStores.values()) store.close?.();
   projectionStores.clear();
 }
@@ -2993,6 +3023,208 @@ function trackTerminalSender(sender) {
     terminalHost?.closeSender(senderId);
   });
 }
+
+// Local Home windows keep their existing handlers unchanged. SSH windows
+// use a separate target and never fall through to a local Home operation.
+function handleClientRequest(channel, localHandler) {
+  electronIpcMain.handle(channel, async (event, token, ...args) => {
+    const target = sshWindows.get(event.sender.id);
+    const operation = channel.slice("octopus:".length);
+    if (target?.retired) throw new Error("This SSH target has been closed.");
+    if (!target) return localHandler(event, token, ...args);
+    requireClientMainFrameWindow(event);
+    if (remoteWindowLocalUi.has(operation)) return localHandler(event, token, ...args);
+    if (operation === "boot-status" || operation === "runtime-events-subscribe") {
+      if (token) requireSshWindowAccess(event, token);
+      const client = token && !target.profile.startupError ? sshWindowClient(event.sender, target, token) : null;
+      const state = sshWindowRuntime(target);
+      if (operation === "boot-status") return state;
+      event.sender.send("octopus:runtime-host-state", state);
+      return { subscribed: Boolean(client) };
+    }
+    requireSshWindowAccess(event, token);
+    const request = args[0] ?? {};
+    if (operation === "client-extensions") return {
+      generation: 0, root: "", manifests: [], state: {}, stateStatus: "valid",
+      lifecycle: {}, credentials: {}, actionStatuses: [], errors: [],
+    };
+    if (operation === "terminal-open") {
+      const owner = terminalOwner(event, token);
+      const client = sshWindowClient(event.sender, target, token);
+      await client.waitReady();
+      trackTerminalSender(event.sender);
+      // No renderer-provided executable, environment, or prepared command.
+      const { terminalId, cols, rows } = request;
+      const home = client.snapshot().hello.octopusHome;
+      const command = "cd " + shellSingleQuote(home) + " && exec \"\u0024{SHELL:-/bin/sh}\" -l";
+      return getTerminalHost().open(owner, { terminalId, cols, rows }, {
+        file: "/usr/bin/ssh", args: [...buildSshBaseArgs(client.profile, { tty: true }), client.profile.host, command],
+      });
+    }
+    const isChat = operation === "submit-chat-turn" || operation === "submit-chat-steer";
+    const isFilesAction = operation === "os-file-system-action" || operation === "worker-environment-file-system-action";
+    if (!Object.hasOwn(remoteWindowRpcs, operation) && !isChat && !isFilesAction
+      && !["transport-defaults", "runtime-status", "provider-interfaces", "validate-runtime-endpoint"].includes(operation)) {
+      throw new Error("This operation is unavailable in an SSH Remote Home window.");
+    }
+    if (isFilesAction && request.action !== "resolve") throw new Error("Remote paths cannot be opened in Finder.");
+    let submissionStarted = false;
+    try {
+      const client = sshWindowClient(event.sender, target, token);
+      const { hello } = await client.waitReady();
+      requireSshWindowAccess(event, token);
+      if (target.client !== client) throw new Error("The SSH window access changed.");
+      if (operation === "transport-defaults") {
+        const { endpoint, octopusHome, registryRoot, stateRoot, ledgerPath } = hello;
+        return { endpoint, octopusHome, registryRoot, stateRoot, ledgerPath, repoRoot: null };
+      }
+      if (operation === "validate-runtime-endpoint") return {
+        valid: ["unix://", "", hello.endpoint].includes(request.endpoint ?? ""), endpoint: hello.endpoint,
+      };
+      if (operation === "runtime-status") return client.request("runtime.status");
+      if (operation === "provider-interfaces") {
+        const result = await client.projectionStore.read(projectionReadRequest("projection.operator.providers.list"));
+        return { providers: result.providers, repoRoot: "", registryRoot: hello.registryRoot };
+      }
+      if (isChat) {
+        if (request.attachments?.length) throw Object.assign(new Error("Local file attachment uploads are unavailable over SSH."), { deliveryState: "not_sent" });
+        submissionStarted = true;
+        return operatorChatSubmitSuccess(await client.request(operation === "submit-chat-turn" ? "chat.submitTurn" : "chat.submitSteer", request, { timeoutMs: 90_000 }));
+      }
+      if (isFilesAction) {
+        const result = await client.request(operation === "os-file-system-action" ? "files.os.resolvePath" : "files.workerEnv.resolvePath", request);
+        return { ...result, action: "resolve" };
+      }
+      return client.request(remoteWindowRpcs[operation], request, { timeoutMs: operation === "submit-interface-artifact" ? 90_000 : 30_000 });
+    } catch (error) {
+      if (!isChat) throw error;
+      return operatorChatSubmitFailure(error, { submissionStarted });
+    }
+  });
+}
+
+function requireSshWindowAccess(event, token) {
+  requireClientMainFrameWindow(event);
+  requireClientLockWindow(event, token);
+  getClientAccessController().requireSession(token, ["live"]);
+}
+
+function sshWindowRuntime(target) {
+  const state = target.client?.runtimeHostState() ?? {
+    phase: target.profile.startupError ? "error" : "starting",
+    ready: false, ownership: "none", home: target.profile.remoteHome || "", pid: null,
+    error: target.profile.startupError ?? null,
+  };
+  return { ...state, remote: { ...state.remote, sshHost: target.profile.host, sshProfileName: target.profile.name,
+    connectionState: target.client?.snapshot().state ?? (target.profile.startupError ? "error" : "disconnected") } };
+}
+
+function sshWindowClient(sender, target, token) {
+  if (target.profile.startupError) throw new Error(target.profile.startupError);
+  if (target.client) return target.client;
+  const publish = (channel, payload) => {
+    if (sender.isDestroyed() || target.client !== client || clientWindows.entryForWebContents(sender.id)?.accessToken !== token) return;
+    try { getClientAccessController().requireSession(token, ["live"]); } catch { return; }
+    sender.send(channel, payload);
+  };
+  const client = createSshRemoteClient({
+    profile: target.profile, sshBinary: "/usr/bin/ssh",
+    onProjectionChanged: ({ kind }) => publish("octopus:projection-changed", { generation: ++target.generation, kind }),
+    onRuntimeState: () => publish("octopus:runtime-host-state", sshWindowRuntime(target)),
+  });
+  target.client = client;
+  void client.connect().catch(() => {});
+  return client;
+}
+
+ipcMain.handle("octopus:ssh-targets", async (event, token, request = {}) => {
+  if (process.platform !== "darwin") throw new Error("SSH Remote Home is available on macOS.");
+  requireSshWindowAccess(event, token);
+  sshProfiles ??= createSshProfileStore({ filePath: path.join(app.getPath("userData"), "ssh-targets.json") });
+  const target = sshWindows.get(event.sender.id);
+  const profile = target?.profile;
+  switch (request.action) {
+    case "list":
+      return { profiles: sshProfiles.list(), active: profile ?? null };
+    case "save":
+      return sshProfiles.save(request.draft);
+    case "test":
+      return testSshProfile(request.draft, { sshBinary: "/usr/bin/ssh" });
+    case "local":
+    case "connect": {
+      const selected = request.action === "connect" ? sshProfiles.get(request.id) : null;
+      if (request.action === "connect" && !selected) throw new Error("Save the SSH profile before connecting.");
+      const previous = target && BrowserWindow.fromWebContents(event.sender);
+      if (previous) {
+        if (target.switching || target.syncBusy) throw new Error("Wait for the current SSH operation to finish.");
+        target.switching = true;
+        try {
+          const choice = await dialog.showMessageBox(previous, {
+            type: "question", buttons: ["Cancel", "Switch Home"], defaultId: 0, cancelId: 0,
+            message: "Switch to " + (selected?.name ?? "Local Home") + "?",
+            detail: "This closes the current SSH window and its terminals. Save any file edits and drafts before switching.",
+          });
+          if (choice.response !== 1) return { cancelled: true };
+          requireSshWindowAccess(event, token);
+          if (selected && JSON.stringify(selected) !== JSON.stringify(sshProfiles.get(selected.id))) throw new Error("SSH target changed; choose it again.");
+        } finally { target.switching = false; }
+      }
+      switchClientTarget({
+        previous,
+        next: selected,
+        open: (profile) => {
+          const existing = !profile && clientWindows.entries().find(({ win, accessToken }) => accessToken === token && !sshWindows.has(win.webContents.id));
+          if (existing) { revealClientWindow(existing.win); return existing.win; }
+          return createWindow(token, { primary: false, sshTarget: profile });
+        },
+        retire: (win) => {
+          target.retired = true;
+          releaseClientDocument(win.webContents);
+          win.destroy();
+        },
+      });
+      return { opened: true };
+    }
+    case "remove":
+      return sshProfiles.remove(request.id);
+    case "reconnect":
+      if (!target) throw new Error("Open the SSH target first.");
+      await sshWindowClient(event.sender, target, token).reconnect();
+      return { opened: true };
+    case "sync-preview":
+    case "sync-apply": {
+      if (!target || target.syncBusy || target.switching) throw new Error("Open the SSH target or wait for its current sync.");
+      target.syncBusy = true;
+      try {
+        const client = sshWindowClient(event.sender, target, token);
+        await client.waitReady();
+        const localHome = resolveOctopusHome();
+        const dryRun = request.action === "sync-preview";
+        let previewDigest = null;
+        if (!dryRun) {
+          const preview = target.preview;
+          target.preview = null;
+          if (!preview || preview.client !== client || preview.localHome !== localHome || preview.digest !== request.digest) {
+            throw new Error("Preview migration on this SSH connection before applying.");
+          }
+          const confirmation = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+            type: "warning", buttons: ["Cancel", "Sync"], defaultId: 0, cancelId: 0,
+            message: "Sync portable Local Home state?",
+            detail: "Create new entries only on " + client.profile.host + ": " + client.snapshot().hello.octopusHome + ".",
+          });
+          if (confirmation.response !== 1) return { cancelled: true };
+          requireSshWindowAccess(event, token);
+          if (target.client !== client || resolveOctopusHome() !== localHome) throw new Error("The source or connection changed.");
+          previewDigest = preview.digest;
+        }
+        const result = await syncLocalHomeOverSsh({ localHome, profile, dryRun, previewDigest, existingClient: client });
+        if (dryRun) target.preview = { digest: result.previewDigest, client, localHome };
+        return result;
+      } finally { target.syncBusy = false; }
+    }
+    default: throw new Error("Unknown SSH target action.");
+  }
+});
 
 ipcMain.handle("octopus:transport-defaults", async (_event, token) => {
   const session = getClientAccessController().requireSession(token, ["live", "lab", "watch"]);
@@ -3446,6 +3678,7 @@ ipcMain.handle("octopus:client-file-open-with", async (_event, token, request) =
 });
 
 ipcMain.on("octopus:client-file-start-drag", (event, token, request) => {
+  if (sshWindows.has(event.sender.id)) { return; }
   let profile = "unknown";
   try {
     ({ profile } = getClientAccessController().requireSession(token, ALL_CLIENT_PROFILES));
@@ -3471,6 +3704,7 @@ ipcMain.on("octopus:client-window-bootstrap", (event) => {
 });
 
 ipcMain.on("octopus:client-pane-transfer-begin", (event, token, request) => {
+  if (sshWindows.has(event.sender.id)) { event.returnValue = { ok: false, error: { message: "Pane transfer is not supported over SSH." } }; return; }
   try {
     getClientAccessController().requireSession(token, ALL_CLIENT_PROFILES);
     clientWindows.setAccessToken(event.sender.id, token);
@@ -3500,6 +3734,13 @@ function bindClientWindowAccessToken(event, token) {
 }
 
 function releaseClientDocument(sender) {
+  const remote = sshWindows.get(sender.id);
+  if (remote?.client) {
+    const client = remote.client;
+    remote.client = null;
+    remote.preview = null;
+    void client.close();
+  }
   windowsDesktop?.closeOwner(sender.id);
   powerSaveBlockers.get(sender)?.release();
   clientBrowserManager?.release(sender);
@@ -3713,6 +3954,7 @@ ipcMain.handle("octopus:client-pane-transfer-commit", async (event, token, reque
   return result.outcome;
 });
 ipcMain.on("octopus:client-pane-transfer-acknowledge", (event, token, request) => {
+  if (sshWindows.has(event.sender.id)) { event.returnValue = { ok: false, error: { message: "Pane transfer is not supported over SSH." } }; return; }
   try {
     getClientAccessController().requireSession(token, ALL_CLIENT_PROFILES);
     clientWindows.setAccessToken(event.sender.id, token);
@@ -3759,7 +4001,7 @@ for (const [channel, method] of [
   ["begin", "begin"], ["move", "move"], ["finish", "finish"],
   ["cancel", "cancel"], ["reattach", "reattach"], ["detach", "detach"], ["drop-zone", "registerDropZone"], ["anchor", "anchor"],
 ]) {
-  ipcMain.handle(`octopus:client-pane-drag-${channel}`, (event, token, request) => {
+  handleClientRequest(`octopus:client-pane-drag-${channel}`, (event, token, request) => {
     getClientAccessController().requireSession(token, ALL_CLIENT_PROFILES);
     const entry = clientWindows.entryForWebContents(event.sender.id);
     if (!entry || entry.accessToken !== token) throw new Error("Pane window drag requires its authenticated client owner.");
@@ -4006,8 +4248,8 @@ async function mediaAccessStatus(event, token, device, request) {
 }
 
 for (const device of ["microphone", "camera"]) {
-  ipcMain.handle(`octopus:${device}-access-status`, (event, token) => mediaAccessStatus(event, token, device, false));
-  ipcMain.handle(`octopus:request-${device}-access`, (event, token) => mediaAccessStatus(event, token, device, true));
+  handleClientRequest(`octopus:${device}-access-status`, (event, token) => mediaAccessStatus(event, token, device, false));
+  handleClientRequest(`octopus:request-${device}-access`, (event, token) => mediaAccessStatus(event, token, device, true));
 }
 
 ipcMain.handle("octopus:gesture-trace-save", async (_event, token, text) => {
@@ -4733,7 +4975,7 @@ ipcMain.handle("octopus:cdp-viewer-open", async (event, token, request) => {
 });
 
 for (const [channel, method] of [["prepare", "prepare"], ["ack", "acknowledge"], ["sync", "sync"], ["cursor-arrived", "cursorArrived"], ["action", "action"], ["downloads", "downloads"], ["close", "close"]]) {
-  ipcMain.handle(`octopus:native-browser-viewer-${channel}`, async (event, token, request) => {
+  handleClientRequest(`octopus:native-browser-viewer-${channel}`, async (event, token, request) => {
     getClientAccessController().requireSession(token, ["live"]);
     if (event.senderFrame !== event.sender.mainFrame) throw new Error("Native browser presentation requires the owning client frame.");
     await initializeRuntimeHost();
@@ -5469,6 +5711,7 @@ ipcMain.handle("octopus:dictation-stream-start", async (event, token, request) =
 });
 
 ipcMain.on("octopus:dictation-stream-audio", (event, token, attemptId, bytes) => {
+  if (sshWindows.has(event.sender.id)) { return; }
   const entry = clientDictationStreams.get(`${token}:${attemptId}`);
   if (!entry || entry.owner !== event.sender.id) return;
   try {

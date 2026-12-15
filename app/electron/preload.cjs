@@ -90,6 +90,7 @@ function acknowledgeClientPaneTransferSync(request) {
 }
 
 contextBridge.exposeInMainWorld("octopusTransport", {
+  sshTargets: (request) => invokeAccess("octopus:ssh-targets", request),
   platform: process.platform,
   windowsTitlebarOverlay: process.platform === "win32" && process.argv.includes("--octopus-windows-overlay"),
   ...(process.platform === "win32" ? {

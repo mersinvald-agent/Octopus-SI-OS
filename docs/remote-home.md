@@ -1,0 +1,89 @@
+# SSH Remote Home on macOS
+
+Use Settings → General → Home connection to save, edit, duplicate, remove, or test
+named SSH profiles. Choose a saved target and select **Switch to SSH target**.
+The panel shows the current target and connection state. It is also available
+when a remote cannot start or be reached. **Switch to Local Home** returns to
+the local client. Switching away from an SSH target asks before closing that
+window and its SSH terminals; save drafts and edits first. Each SSH target has
+its own renderer storage.
+
+Provision a compatible Linux Octopus Home and start its runtime before using
+the desktop. The remote account needs Node 22 with built-in SQLite (Node 24
+LTS recommended) and access to the Home and its sockets. Confirm that
+`ssh ALIAS true` works from macOS first, including host-key trust. The client
+uses the system OpenSSH in batch mode (no password or passphrase prompts),
+so `~/.ssh/config`, ProxyJump, IdentityFile, custom ports and SSH agents
+available to the desktop process work without an Octopus-specific setup.
+Forwarding is disabled on the client connection. For extra options not
+accepted by the profile editor, configure the host alias in OpenSSH.
+
+For development, from the repository root:
+
+```sh
+npm --prefix app run build
+app/node_modules/.bin/electron app --remote-ssh ALIAS --remote-home '~/.octopus'
+```
+
+Quit any earlier Octopus desktop build before starting this development build; an already running client owns its single-instance lock. The packaged binary accepts the same flags when invoked directly.
+`OCTOPUS_REMOTE_SSH`, `OCTOPUS_REMOTE_HOME`, `OCTOPUS_REMOTE_PORT`, and
+`OCTOPUS_REMOTE_NODE` can select the first window of a newly started process.
+
+The controller stages a content-addressed Node bundle under
+`~/.cache/octopus-remote-bridge` on the SSH host. Requests and watch
+notifications use bounded JSON frames over the SSH process's stdio. The
+bridge uses the existing projection and artifact-delivery contracts where
+the Home lives; it does not expose a network listener or copy the ledger.
+Interactive terminals use a separate SSH PTY. A disconnected request with
+an uncertain result is not retried automatically. Runtime readiness comes
+from the remote control socket, not from SSH connection success.
+
+Native browser/desktop integration, local voice/audio, local file uploads,
+client Extensions and host setup/administration are not forwarded. Connect
+to the host or use the local window for administrative operations. Remote
+Home Files are read and edited in place; Finder cannot open remote paths.
+The SSH account is trusted with its own Home, just as when using it in a
+terminal. Only connect to hosts you trust.
+
+## One-time portable migration
+
+Use **Preview sync** in the SSH Home connection panel. Review the counts and
+conflicts, then approve the native confirmation. CLI equivalent:
+
+```sh
+npm --prefix app run build:remote-bridge
+node app/scripts/sync-home-to-ssh.cjs --remote-ssh ALIAS --dry-run
+# Review the preview, then pass its previewDigest verbatim:
+node app/scripts/sync-home-to-ssh.cjs --remote-ssh ALIAS --apply PREVIEW_DIGEST
+```
+
+Supply `--remote-home` or `--local-home` if not using the defaults. Pass the
+same paths to both commands. Preview reads the Homes and may stage the
+bridge cache; it does not write the target Home. Apply requires a running
+Linux Home, rechecks the preview fingerprint, and probes runtime control
+before and after. The result lists creates, skips, and failures; an interrupted
+apply may have created some entries. Preview again rather than blindly
+replaying the write.
+
+- Adds user memory and custom system-library publications without replacing
+  anything already present. Unmodified publications are copied byte-for-byte.
+  Adapted entries keep their IDs; dropping local evidence or host-slot data
+  changes their content revisions. Installation-specific grants are not
+  transferred by these entries.
+- Adds project names, goals, portable presentation, ancestry and policy
+  restrictions only when the parent and template exist on the target.
+  Reconfigure source folders, driver host slots and application defaults
+  on Linux. Agent templates that pin local capabilities are not recreated.
+- Imports supported schedule and unauthenticated HTTP watch descriptors
+  **disabled**, using target sensor owners. Review the configuration and add
+  receiving routes before arming. Unsupported trigger types/settings are
+  reported, not silently activated.
+- Adds a discoverable handoff entry to the target system library summarizing
+  project goals, imported knowledge and recent task metadata. It does not
+  restore task threads. Review handoff text and your own custom notes for
+  private information before migrating to a different trust domain.
+
+Runtime records, ledger history, binaries, credentials, application
+configuration, sockets and local client session state are not migrated.
+Target documents are installed create-only; existing paths (including any
+conflicting IDs) are never overwritten.

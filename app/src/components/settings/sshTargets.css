@@ -1,0 +1,7 @@
+.ssh-targets { display: grid; gap: 12px; padding: 16px; }
+.ssh-target-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ssh-target-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+.ssh-targets label { display: grid; gap: 4px; }
+.ssh-targets :is(input, select) { padding: 6px; border: 1px solid currentColor; border-radius: 6px; }
+.ssh-targets pre { max-height: 240px; overflow: auto; white-space: pre-wrap; }
+.ssh-target-welcome { margin: 54px auto 0; width: min(660px, calc(100vw - 48px)); max-height: calc(100vh - 70px); overflow: auto; }

@@ -200,6 +200,7 @@ declare global {
       relaunchClient(): Promise<{ relaunching: true }>;
       defaults(): Promise<OctopusTransportDefaults>;
       providerInterfaces(): Promise<OctopusProviderInterfacesResponse>;
+      sshTargets?(request: SshTargetRequest): Promise<SshTargetResponse>;
       bootStatus(): Promise<OctopusRuntimeHostState>;
       chatgptAccount(): Promise<OctopusChatgptAccount>;
       chatgptRateLimits(): Promise<OctopusChatgptUsage>;
@@ -1435,7 +1436,28 @@ export type OctopusHomeStorageHealth = {
 
 export type OctopusInterfaceFailure = { interfaceId: string; message: string };
 
+export type SshTargetDraft = {
+  id?: string; name: string; host: string; remoteHome: string;
+  port?: string | number | null; nodePath?: string | null; extraSshArgs?: string | string[];
+};
+
+export type SshTargetRequest =
+  | { action: "list" | "local" | "reconnect" | "sync-preview" }
+  | { action: "test" | "save"; draft: SshTargetDraft }
+  | { action: "connect" | "remove"; id: string }
+  | { action: "sync-apply"; digest: string };
+
+export type SshTargetResponse = {
+  profiles?: SshTargetDraft[]; active?: SshTargetDraft | null; profile?: SshTargetDraft;
+  ok?: boolean; error?: string; hostname?: string; remoteHome?: string; runtimeReady?: boolean;
+  runtimeError?: string; cancelled?: boolean; previewDigest?: string; mode?: string;
+  runtimeBefore?: { ready: boolean; error?: string }; runtimeAfter?: { ready: boolean; error?: string };
+  plan?: { summary: { totalWrites: number }; warnings: string[]; items: Record<string, unknown> };
+  applied?: { created: unknown[]; skipped: unknown[]; failed: unknown[] };
+};
+
 export type OctopusRuntimeHostState = {
+  remote?: { sshHost?: string; sshProfileName?: string; connectionState?: string };
   phase: string;
   ready: boolean;
   ownership: "none" | "external";

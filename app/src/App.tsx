@@ -25,6 +25,7 @@ import { appToast, AppToastViewport } from "./toasts";
 import { AppUpdateHost } from "./components/updates/AppUpdateHost";
 import { ClientPreferencesProvider } from "./clientPreferences";
 import { useRuntimeHost } from "./runtimeHost";
+import { SshTargetsPanel } from "./components/settings/SshTargetsPanel";
 import { MAIN_CLIENT_WINDOW_BOOTSTRAP } from "./shell/clientWindowModel";
 
 const QuickTaskAccessUnavailable = lazy(() => import("./components/QuickTaskWindow").then((module) => ({ default: module.QuickTaskAccessUnavailable })));
@@ -52,10 +53,10 @@ export function App() {
   );
   const primaryWindowControls = windowMode ? null : <TrafficLights />;
   const welcomeMode = useMemo(() => new URLSearchParams(window.location.search).get("welcome"), []);
-  const showWelcome = !welcomeDismissed && (onboardingState.completed !== true || welcomeMode === "1");
+  const showWelcome = !runtimeHost.remote && !welcomeDismissed && (onboardingState.completed !== true || welcomeMode === "1");
   const localUnlockRequired = Boolean(access?.configured && !access.authenticated);
   const [runtimeHasBeenReady, setRuntimeHasBeenReady] = useState(false);
-  const launchGate = access?.profile === "live"
+  const launchGate = !runtimeHost.remote && access?.profile === "live"
     && runtimeHost.available
     && runtimeHost.phase !== "probing"
     && runtimeHost.phase !== "access_required"
@@ -75,7 +76,7 @@ export function App() {
 
   useEffect(() => { if (!access?.authenticated) setAddingWatcher(false); }, [access?.authenticated]);
 
-  const primaryUpdateHost = windowMode ? null : (
+  const primaryUpdateHost = windowMode || runtimeHost.remote ? null : (
     <AppUpdateHost
       accessProfile={access?.authenticated ? access.profile : null}
       showPreviousHomeBanner={Boolean(access?.authenticated && access.profile === "live" && !showWelcome && !localUnlockRequired && !launchGate)}
@@ -178,11 +179,11 @@ export function App() {
     );
   }
 
-  if (access.profile === "live" && runtimeHost.available && runtimeHost.phase === "probing" && !runtimeHasBeenReady) {
+  if (!runtimeHost.remote && access.profile === "live" && runtimeHost.available && runtimeHost.phase === "probing" && !runtimeHasBeenReady) {
     return <>{primaryWindowControls}<OctopusLoadingState className="app-loading-state" label="Opening Octopus" /><AppToastViewport />{primaryUpdateHost}</>;
   }
 
-  const launchOverlay = access.profile === "live" && (launchGate || launchVisible)
+  const launchOverlay = !runtimeHost.remote && access.profile === "live" && (launchGate || launchVisible)
     ? (
       <LaunchTerminal
         greeting={!launchedOnceRef.current}
@@ -226,11 +227,12 @@ export function App() {
     }
   }
 
-  return (
-    <>
-      {primaryWindowControls}
-      <ClientPreferencesProvider key={profileInstanceKey} profile={access.profile}>
-        <WorkspaceSetupGate accessProfile={access.profile} runtimeHome={runtimeHost.home}>
+  if (runtimeHost.remote && !runtimeHasBeenReady && !runtimeHost.ready) {
+    return <>{primaryWindowControls}<main className="ssh-target-welcome">
+      <SshTargetsPanel runtime={runtimeHost} />
+    </main><AppToastViewport /></>;
+  }
+  const operatorShell = (
           <OperatorShell
             accessProfile={access.profile}
             clientWindow={clientWindow}
@@ -245,7 +247,14 @@ export function App() {
             runtimeHost={runtimeHost}
             watcherProfile={access.watcherProfile ?? null}
           />
-        </WorkspaceSetupGate>
+  );
+  return (
+    <>
+      {primaryWindowControls}
+      <ClientPreferencesProvider key={profileInstanceKey} profile={access.profile}>
+        {runtimeHost.remote ? operatorShell : (
+          <WorkspaceSetupGate accessProfile={access.profile} runtimeHome={runtimeHost.home}>{operatorShell}</WorkspaceSetupGate>
+        )}
       </ClientPreferencesProvider>
       {addingWatcher ? (
         <WatcherProfileDialog onBack={() => setAddingWatcher(false)} onJoin={async (id) => {

@@ -9,6 +9,8 @@ import { loadChatSettings, saveChatSettings } from "../chat/storage";
 import { providerDefaultModel, providerDefaultReasoningEffort } from "../chat/chatWorkspaceCapabilities";
 import type { ClientSurfaceDescriptor } from "../../shell/surfaceTypes";
 import { clientNavigationDestinations } from "../../shell/navigation";
+import { SshTargetsPanel, supportsSshTargets } from "./SshTargetsPanel";
+import { useRuntimeHost } from "../../runtimeHost";
 import { SettingsHeading } from "./SettingsHeading";
 import { MarkActivitySettingsRow, NotificationSoundSettingsRow } from "./NotificationSettingsSection";
 
@@ -17,6 +19,7 @@ import { readProjection, saveSetupFile } from "../../projectionClient";
 import { serializeSetupFile, setupFileFromHome, setupFileName } from "../../onboarding/setupFile";
 import { useClientExtensions } from "../../extensions/useClientExtensions";
 export function GeneralSection({ accessProfile, surfaces }: { accessProfile: OctopusClientAccessProfile; surfaces: ClientSurfaceDescriptor[] }) {
+  const runtime = useRuntimeHost();
   const preferences = useClientPreferences();
   const setClientPreferences = useSetClientPreferences();
   const providerState = useDeclaredProviders();
@@ -62,7 +65,7 @@ export function GeneralSection({ accessProfile, surfaces }: { accessProfile: Oct
   }
 
   useEffect(() => {
-    if (accessProfile !== "live" || !window.octopusTransport?.loginItemSettings) return;
+    if (runtime.remote || accessProfile !== "live" || !window.octopusTransport?.loginItemSettings) return;
     let cancelled = false;
     window.octopusTransport.loginItemSettings()
       .then((state) => {
@@ -72,7 +75,7 @@ export function GeneralSection({ accessProfile, surfaces }: { accessProfile: Oct
         if (!cancelled) setLoginItem({ supported: false, enabled: false, loading: false, error: error instanceof Error ? error.message : String(error) });
       });
     return () => { cancelled = true; };
-  }, [accessProfile]);
+  }, [accessProfile, Boolean(runtime.remote)]);
 
   async function setOpenAtLogin(enabled: boolean) {
     const bridge = window.octopusTransport;
@@ -131,6 +134,8 @@ export function GeneralSection({ accessProfile, surfaces }: { accessProfile: Oct
         description="Desktop behavior that is stored locally for this client."
         title="General"
       />
+
+      {accessProfile === "live" && supportsSshTargets() ? <SshTargetsPanel runtime={runtime} /> : null}
 
       <OcGroup title="Startup & tasks" description="Choose the launch destination and task display preferences.">
         <OcCard>

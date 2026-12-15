@@ -391,7 +391,7 @@ export function OperatorShell({
   );
   const taskWorkspaceNavigationRef = useRef({ main: chatWorkspace, secondary: secondaryChatWorkspace });
   taskWorkspaceNavigationRef.current = { main: chatWorkspace, secondary: secondaryChatWorkspace };
-  const voiceSession = useVoiceSession(accessProfile);
+  const voiceSession = useVoiceSession(runtimeHost.remote ? "watch" : accessProfile);
   const voiceContext = useMemo(() => projectHomeVoiceContext(
     homeChatWorkspace.renderedMessages, homeRunId,
     homeChatWorkspace.activeRun?.runId === homeRunId ? homeChatWorkspace.activeRun.chatInterfaceId : "",
@@ -455,7 +455,7 @@ export function OperatorShell({
 
   useEffect(() => {
     const bridge = window.octopusTransport;
-    if (!bridge?.setGlobalDictationShortcut) return;
+    if (runtimeHost.remote || !bridge?.setGlobalDictationShortcut) return;
     const shortcut = keyboardShortcuts.start_dictation?.[0] ?? "";
     void bridge.setGlobalDictationShortcut({
       enabled: clientPreferences.globalQuickDictation,
@@ -465,13 +465,14 @@ export function OperatorShell({
       setClientPreferences({ globalQuickDictation: false });
       appToast.warning(error instanceof Error ? error.message : String(error));
     });
-  }, [clientPreferences.globalQuickDictation, keyboardShortcuts.start_dictation, setClientPreferences]);
+  }, [clientPreferences.globalQuickDictation, keyboardShortcuts.start_dictation, setClientPreferences, Boolean(runtimeHost.remote)]);
 
   useEffect(() => {
+    if (runtimeHost.remote) return;
     void window.octopusTransport?.setNativeCommandShortcuts?.(keyboardShortcuts).catch((error) => {
       appToast.warning(error instanceof Error ? error.message : String(error));
     });
-  }, [keyboardShortcuts]);
+  }, [keyboardShortcuts, Boolean(runtimeHost.remote)]);
 
   useEffect(() => window.octopusTransport?.onNativeClientCommand?.((command) => {
     if (!isClientCommandId(command)) return;
@@ -1041,7 +1042,7 @@ export function OperatorShell({
   const launcherTab = activeSecondaryTab?.target.kind === "launcher" ? activeSecondaryTab : null;
   const launcherTabId = launcherTab?.id ?? "";
   const launcherWorkspaceKey = launcherTab?.target.workspaceKey ?? activeClientSurfaceIdentity.workspaceKey;
-  const browserAvailable = accessProfile === "live" && Boolean(window.octopusTransport?.clientBrowser);
+  const browserAvailable = !runtimeHost.remote && accessProfile === "live" && Boolean(window.octopusTransport?.clientBrowser);
 
   const changeLauncherAddress = useCallback((value: string) => {
     const draft = workspacePane.getLauncherAddressAt(paneStateKey, launcherTabId);

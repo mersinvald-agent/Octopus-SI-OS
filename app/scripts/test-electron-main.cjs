@@ -152,7 +152,7 @@ function fakeElectron(world) {
         close() { this.emit("close"); }
       },
       clipboard: { writeText: (text) => { world.clipboard = text; } },
-      dialog: { showOpenDialog: async () => world.openResult ?? ({ canceled: true, filePaths: [] }), showSaveDialog: async () => world.saveResult ?? ({ canceled: true }), showMessageBox: async () => ({ response: 0 }) },
+      dialog: { showOpenDialog: async () => world.openResult ?? ({ canceled: true, filePaths: [] }), showSaveDialog: async () => world.saveResult ?? ({ canceled: true }), showMessageBox: async () => ({ response: world.dialogResponse ?? 0 }) },
       globalShortcut: {
         register: (accelerator, callback) => { shortcuts.set(accelerator, callback); return true; },
         unregister: (accelerator) => { shortcuts.delete(accelerator); },
@@ -256,6 +256,24 @@ function overrides(world) {
     }) }),
     "./runtimeHost.cjs": (real) => ({ ...real, createRuntimeHost: fakeRuntimeHost(world) }),
     "./terminalHost.cjs": () => ({ createTerminalHost: fakeTerminalHost(world) }),
+    "./sshRemoteClient.cjs": real => world.sshFixture ? {
+      ...real,
+      createSshRemoteClient: ({ profile, onProjectionChanged, onRuntimeState }) => {
+        const snap = { state: "connected", hello: { octopusHome: profile.remoteHome } };
+        let closed = false;
+        world.events.push(["ssh-connect", profile.host]);
+        world.sshHandles.set(profile.host, { invalidate: onProjectionChanged, update: onRuntimeState });
+        return {
+          profile,
+          connect: async () => snap,
+          waitReady: async () => { assert.equal(closed, false); return snap; },
+          runtimeHostState: () => ({ ready: true, home: profile.remoteHome }),
+          snapshot: () => snap,
+          request: async (method) => { assert.equal(closed, false); return { host: profile.host, method }; },
+          close: async () => { closed = true; world.events.push(["ssh-close", profile.host]); },
+        };
+      },
+    } : real,
     "./clientDataSource.cjs": (real) => ({ ...real, createClientProjectionStore: fakeProjectionStore(world) }),
     "./clientWindows.cjs": (real) => ({ ...real, createClientWindowRegistry: (options) => real.createClientWindowRegistry({ ...options, readyTimeoutMs: 150, transferTimeoutMs: 150 }) }),
     "./clientAccess.cjs": (real) => ({
@@ -437,6 +455,37 @@ async function launchMain(options = {}) {
 }
 
 const surface = { kind: "surface", runId: "run-1", surfaceId: "chat", workspaceKey: "octopus-os" };
+
+test("switching from remote A to B to Local scopes projections, watchers and terminals to each window", async () => {
+  const main = await launchMain({ world: { sshFixture: true, sshHandles: new Map(), dialogResponse: 1 } });
+  const [local] = main.windows();
+  const token = await main.unlock(local);
+  const action = (win, request) => main.invoke("octopus:ssh-targets", win, token, request);
+  const save = async (name) => (await action(local, { action: "save", draft: { name, host: name, remoteHome: "/srv/" + name } })).profile;
+  const a = await save("alpha"), b = await save("beta");
+  const read = (win) => main.invoke("octopus:projection-read", win, token, { method: "projection.runs.list" });
+  await action(local, { action: "connect", id: a.id });
+  const remoteA = main.windows().at(-1);
+  assert.deepEqual(await read(remoteA), { host: "alpha", method: "projection.read" });
+  await assert.rejects(main.invoke("octopus:desktop-surface-request", remoteA, token, {}), /unavailable in an SSH Remote/);
+  await main.invoke("octopus:terminal-open", remoteA, token, { terminalId: "term" });
+  await action(remoteA, { action: "connect", id: b.id });
+  assert.equal(remoteA.isDestroyed(), true);
+  assert.deepEqual(main.eventsOf("ssh-close"), [["ssh-close", "alpha"]]);
+  assert.ok(main.eventsOf("terminal-close-document").some(([, id]) => id === remoteA.webContents.id));
+  const remoteB = main.windows().at(-1);
+  assert.notEqual(remoteA.options.webPreferences.partition, remoteB.options.webPreferences.partition);
+  assert.deepEqual(await read(remoteB), { host: "beta", method: "projection.read" });
+  const originalSend = remoteA.webContents.send;
+  remoteA.webContents.send = () => assert.fail("retired renderer received a projection");
+  main.world.sshHandles.get("alpha").invalidate({ kind: "ledger" });
+  remoteA.webContents.send = originalSend;
+  await action(remoteB, { action: "local" });
+  assert.deepEqual(main.windows(), [local]);
+  assert.deepEqual(main.eventsOf("ssh-close"), [["ssh-close", "alpha"], ["ssh-close", "beta"]]);
+  assert.deepEqual(await read(local), {});
+  local.destroy();
+});
 
 test("Windows usage and both dictation modes use the selected Home and bundled Codex", async () => {
   const main = await launchMain({ platform: "win32" });

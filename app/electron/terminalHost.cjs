@@ -20,7 +20,7 @@ class TerminalHost extends EventEmitter {
     this.pendingExits = new Set();
   }
 
-  open(ownerValue, request = {}) {
+  open(ownerValue, request = {}, launch = null) {
     const owner = terminalOwner(ownerValue);
     const terminalId = terminalIdValue(request.terminalId);
     const cols = dimension(request.cols, 100);
@@ -29,7 +29,7 @@ class TerminalHost extends EventEmitter {
     let session = this.sessions.get(key);
     if (session?.stopping) throw new Error("terminal shell is closing");
     if (!session?.running) {
-      session = this.createSession(owner, terminalId, cols, rows, request);
+      session = this.createSession(owner, terminalId, cols, rows, request, launch);
     } else {
       this.resizeSession(session, cols, rows);
     }
@@ -211,13 +211,13 @@ class TerminalHost extends EventEmitter {
     session.stopping = true;
   }
 
-  createSession(owner, terminalId, cols, rows, request) {
+  createSession(owner, terminalId, cols, rows, request, launch) {
     const cwd = request.cwd == null || request.cwd === ""
       ? os.homedir()
       : absoluteExistingDirectory(request.cwd, "terminal working directory");
     const env = environmentValue(request.env);
     const preparedCommand = preparedCommandValue(request.preparedCommand);
-    const shell = resolveShell();
+    const shell = launch ?? resolveShell();
     const session = {
       id: crypto.randomUUID(),
       key: terminalSessionKey(owner, terminalId),
