@@ -14,7 +14,7 @@ async function buildRemoteBridgeBundle({
     bundle: true,
     platform: "node",
     format: "cjs",
-    target: "node22",
+    target: "node24",
     sourcemap: false,
     minify: false,
     external: ["node:*", "electron"],

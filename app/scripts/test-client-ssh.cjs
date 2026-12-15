@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
+const { spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { PassThrough } = require("node:stream");
 const { test } = require("node:test");
@@ -9,6 +10,8 @@ const { WebSocketServer } = require("ws");
 const { buildRemoteBridgeBundle } = require("./build-remote-bridge.cjs");
 const { createSshProfileStore, buildSshBaseArgs, parseRemoteSshStartupOptions, validateSshProfileDraft } = require("../electron/sshProfiles.cjs");
 const { createSshRemoteClient, syncLocalHomeOverSsh, shellSingleQuote } = require("../electron/sshRemoteClient.cjs");
+const { createSshEnvironmentResolver } = require("../electron/sshEnvironment.cjs");
+const { buildNodeFindSnippet } = require("../electron/sshRemoteNode.cjs");
 const { readBridgeLines } = require("../electron/remoteBridgeFraming.cjs");
 const { projectionReadRequest } = require("../electron/projectionReadContract.cjs");
 const { defaultInterfaceEndpoint } = require("../electron/interfaceTransport.cjs");
@@ -78,6 +81,82 @@ test("named profiles persist independently and switching A to B to Local retires
   assert.deepEqual(events, ["open A", "open B", "retire A", "open Local", "retire B"]);
 });
 
+test("macOS SSH environment preserves explicit sockets, bounds launchctl and caches discoveries", () => {
+  const env = { PATH: "/usr/bin", OTHER: "kept" };
+  let calls = 0, time = 0;
+  const resolve = createSshEnvironmentResolver({
+    platform: "darwin", now: () => time,
+    lookup(file, args, options) {
+      calls += 1;
+      assert.equal(file, "/bin/launchctl");
+      assert.deepEqual(args, ["getenv", "SSH_AUTH_SOCK"]);
+      assert.equal(options.env, env);
+      assert.ok(options.timeout <= 500 && options.maxBuffer <= 4096);
+      return "/private/tmp/agent-" + calls + "/Listeners\n";
+    },
+  });
+  for (const explicit of ["/explicit/agent.sock", ""]) {
+    const supplied = { ...env, SSH_AUTH_SOCK: explicit };
+    assert.equal(resolve(supplied), supplied);
+  }
+  assert.equal(calls, 0);
+  const resolved = { ...env, SSH_AUTH_SOCK: "/private/tmp/agent-1/Listeners" };
+  assert.deepEqual(resolve(env), resolved);
+  assert.deepEqual(resolve(env), resolved);
+  assert.equal(Object.hasOwn(env, "SSH_AUTH_SOCK"), false);
+  assert.equal(calls, 1);
+  time += 31_000;
+  assert.equal(resolve(env).SSH_AUTH_SOCK, "/private/tmp/agent-2/Listeners");
+  assert.equal(createSshEnvironmentResolver({ platform: "linux", lookup: () => assert.fail("no launchctl on Linux") })(env), env);
+});
+
+test("missing or malformed launchd agent sockets leave the environment intact and retry after a short cache", () => {
+  let calls = 0, time = 0;
+  const env = { PATH: "/usr/bin" };
+  const resolve = createSshEnvironmentResolver({
+    platform: "darwin", now: () => time,
+    lookup() {
+      calls += 1;
+      if (calls === 1) throw new Error("launchctl timed out");
+      if (calls === 2) return "SSH_AUTH_SOCK not found\n";
+      return "/tmp/socket\n";
+    },
+  });
+  assert.equal(resolve(env), env);
+  assert.equal(resolve(env), env);
+  assert.equal(calls, 1);
+  time += 6000;
+  assert.equal(resolve(env), env);
+  time += 6000;
+  assert.equal(resolve(env).SSH_AUTH_SOCK, "/tmp/socket");
+});
+
+test("the remote Node resolver uses only the selected dotenv assignment and skips older Node versions", t => {
+  const root = temporary(t);
+  const makeNode = (file, version) => {
+    const executable = put(root, file, '#!/bin/sh\nprintf "%s\\n" ' + shellSingleQuote(version) + '\n');
+    fs.chmodSync(executable, 0o700);
+    return executable;
+  };
+  const oldNode = makeNode("bin/node", "v22.23.3");
+  const envNode = makeNode("bin/new-node", "v25.0.0");
+  const customNode = makeNode("path with space/node", "v24.22.3");
+  const installedNode = makeNode(".local/share/octopus-node/bin/node", "v24.5.1");
+  put(root, "Custom Home/.env",
+    'touch "' + root + '/unexpected-side-effect"\nexport OCTOPUS_NODE = "' + customNode + '" # use this Node\r\n');
+  const run = (explicit, OCTOPUS_NODE) => spawnSync("/bin/sh", ["-c",
+    buildNodeFindSnippet(explicit, "~/Custom Home", shellSingleQuote) + '\nprintf "%s\\n" "$NODE_BIN"'],
+    { env: { HOME: root, PATH: root + "/bin:/usr/bin:/bin", OCTOPUS_NODE }, encoding: "utf8" });
+  assert.equal(run(null, envNode).stdout.trim(), envNode);
+  assert.equal(run(null, oldNode).stdout.trim(), customNode);
+  assert.equal(fs.existsSync(path.join(root, "unexpected-side-effect")), false);
+  fs.unlinkSync(customNode);
+  assert.equal(run(null, oldNode).stdout.trim(), installedNode);
+  const explicitOld = run(oldNode, envNode);
+  assert.equal(explicitOld.status, 42, "an explicit incompatible path must not silently fall back");
+  assert.match(explicitOld.stderr, /Configured Remote Node .*v22\.23\.3/);
+});
+
 test("SSH profile cannot add extra destinations or override the transport", () => {
   for (const extraSshArgs of ["-i", "-vfake", "-o ProxyCommand=command", "-oRemoteCommand=command", "--", "-F a", "-J -N"]) {
     assert.throws(() => validateSshProfileDraft({ host: "homelab", extraSshArgs }), /Unsupported/);
@@ -136,16 +215,20 @@ test("bundled SSH bridge reads real projections, notifies, hands in to a remote 
   }));
   t.after(() => { for (const ws of server.clients) ws.terminate(); server.close(); });
 
+  const olderNode = put(root, "nix-bin/node", '#!/bin/sh\necho "v22.23.3"\n');
+  fs.chmodSync(olderNode, 0o700);
+  const installedNode = put(root, ".local/share/octopus-node/bin/node",
+    '#!/bin/sh\nexec ' + shellSingleQuote(process.execPath) + ' "$@"\n');
+  fs.chmodSync(installedNode, 0o700);
   const sshBinary = put(root, "ssh", "#!/bin/sh\nexport HOME=" + shellSingleQuote(root) + "\n"
-    + 'for last do :; done\ncase "$last" in exec\\ *) echo $$ > "$HOME/bridge.pid";; esac\nexec /bin/sh -c "$last"\n');
+    + 'export PATH="$HOME/nix-bin:$PATH"\nunset OCTOPUS_NODE\nfor last do :; done\ncase "$last" in exec\\ *) echo $$ > "$HOME/bridge.pid";; esac\nexec /bin/sh -c "$last"\n');
   fs.chmodSync(sshBinary, 0o700);
-  // Explicit Node path is required only for this isolated HOME; the default
-  // discovery is exercised with the inherited PATH on the test process.
   const profile = { host: "fixture", remoteHome: home };
   const client = createSshRemoteClient({ profile, sshBinary, bundlePath });
   t.after(() => client.close());
   const connected = await client.connect();
   assert.equal(connected.hello.octopusHome, home);
+  assert.equal(connected.hello.nodeVersion, process.version);
   assert.equal(connected.hello.bundleCached, false);
   assert.equal(connected.runtime.ready, true);
   assert.equal((await client.request("runtime.status")).up, true);

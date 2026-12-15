@@ -146,7 +146,7 @@ function validateSshProfileDraft(draft) {
   }
   const remoteHome = validateRemoteHome(draft.remoteHome);
   const port = validatePort(draft.port);
-  const nodePath = validateNodePath(draft.nodePath);
+  const nodePath = validateNodePath(draft.nodePath ?? draft.remoteNodePath);
   const extraSshArgs = normalizeExtraSshArgs(draft.extraSshArgs);
   return {
     ...(id ? { id } : {}),

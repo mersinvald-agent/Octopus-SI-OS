@@ -9,13 +9,19 @@ window and its SSH terminals; save drafts and edits first. Each SSH target has
 its own renderer storage.
 
 Provision a compatible Linux Octopus Home and start its runtime before using
-the desktop. The remote account needs Node 22 with built-in SQLite (Node 24
-LTS recommended) and access to the Home and its sockets. Confirm that
+the desktop. The remote account needs Node.js 24 or newer and access to the Home and its sockets. Confirm that
 `ssh ALIAS true` works from macOS first, including host-key trust. The client
 uses the system OpenSSH in batch mode (no password or passphrase prompts),
 so `~/.ssh/config`, ProxyJump, IdentityFile, custom ports and SSH agents
 available to the desktop process work without an Octopus-specific setup.
-Forwarding is disabled on the client connection. For extra options not
+If a macOS GUI process has no SSH agent socket in its environment, Octopus
+checks the current launchd session for the socket. Agent forwarding is disabled.
+
+An explicit **Remote Node** setting must be Node 24+. Otherwise the bridge
+checks the remote environment's `OCTOPUS_NODE`, the selected remote Home's
+`.env` assignment for `OCTOPUS_NODE`, then
+`~/.local/share/octopus-node/bin/node`, `/usr/local/bin/node`, and the remote
+`PATH`. Older versions are skipped. The `.env` file is read as data, not executed. For extra options not
 accepted by the profile editor, configure the host alias in OpenSSH.
 
 For development, from the repository root:

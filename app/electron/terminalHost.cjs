@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { sshEnvironment } = require("./sshEnvironment.cjs");
 const pty = process.platform === "win32" ? require("./windowsTerminal.cjs") : require("node-pty");
 
 const MAX_TRANSCRIPT_BYTES = 256 * 1024;
@@ -240,18 +241,19 @@ class TerminalHost extends EventEmitter {
       submitLaunchWhenTyped: false,
       typeTimer: null,
     };
+    const childEnv = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        process.platform !== "win32" || !Object.keys(env).some(name => name.toUpperCase() === key.toUpperCase()))),
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      ...env,
+    };
     const child = pty.spawn(shell.file, shell.args, {
       name: "xterm-256color",
       cols,
       rows,
       cwd,
-      env: {
-        ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-          process.platform !== "win32" || !Object.keys(env).some(name => name.toUpperCase() === key.toUpperCase()))),
-        TERM: "xterm-256color",
-        COLORTERM: "truecolor",
-        ...env,
-      },
+      env: launch && path.basename(shell.file) === "ssh" ? sshEnvironment(childEnv) : childEnv,
     });
     this.sessions.set(session.key, session);
     session.process = child;

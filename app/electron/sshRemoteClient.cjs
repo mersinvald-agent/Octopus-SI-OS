@@ -3,6 +3,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { readBridgeLines, encodeBridgeFrame } = require("./remoteBridgeFraming.cjs");
 const { spawn } = require("node:child_process");
+const { sshEnvironment } = require("./sshEnvironment.cjs");
+const { buildNodeFindSnippet } = require("./sshRemoteNode.cjs");
 const { createHash } = require("node:crypto");
 const { buildSshBaseArgs, validateSshProfileDraft } = require("./sshProfiles.cjs");
 const { planHomeStateSync } = require("./homeStateSync.cjs");
@@ -47,6 +49,7 @@ function runSshCommand({ sshBinary = "ssh", profile, remoteCommand, stdinBytes =
     const args = [...buildSshBaseArgs(profile, { tty: false }), profile.host, remoteCommand];
     const child = spawn(sshBinary, args, {
       stdio: ["pipe", "pipe", "pipe"],
+      env: sshEnvironment(),
     });
     child.stdin.on("error", () => {});
     const stdoutChunks = [];
@@ -98,28 +101,11 @@ function runSshCommand({ sshBinary = "ssh", profile, remoteCommand, stdinBytes =
   });
 }
 
-function buildNodeFindSnippet(explicitNodePath) {
-  if (explicitNodePath) {
-    const q = shellSingleQuote(explicitNodePath);
-    return `NODE_BIN=${q}; if [ ! -x "$NODE_BIN" ] && ! command -v "$NODE_BIN" >/dev/null 2>&1; then echo "OCTOPUS_ERR:NODE_NOT_FOUND:$NODE_BIN" >&2; exit 41; fi`;
-  }
-  return [
-    `NODE_BIN=""`,
-    `for cand in "$(command -v node 2>/dev/null || true)" "$HOME/.nvm/current/bin/node" "$HOME/.nix-profile/bin/node" "/usr/local/bin/node" "/usr/bin/node" "/opt/homebrew/bin/node"; do`,
-    `  if [ -n "$cand" ] && [ -x "$cand" ]; then NODE_BIN="$cand"; break; fi`,
-    `done`,
-    `if [ -z "$NODE_BIN" ]; then echo "OCTOPUS_ERR:NODE_NOT_FOUND" >&2; exit 41; fi`,
-  ].join("\n");
-}
-
 async function stageRemoteBridge({ sshBinary = "ssh", profile, bundle }) {
   const remoteFileName = `bridge-${bundle.sha256}.cjs`;
   const checkCmd = [
-    buildNodeFindSnippet(profile.nodePath),
-    `INFO=$("$NODE_BIN" -e 'const major=Number(process.versions.node.split(".")[0]); if(!Number.isFinite(major)||major<22){process.exit(42);} console.log(JSON.stringify({node:process.execPath,version:process.version,platform:process.platform,arch:process.arch,home:process.env.HOME||""}));')`,
-    `RC=$?`,
-    `if [ "$RC" -eq 42 ]; then echo "OCTOPUS_ERR:NODE_TOO_OLD:$("$NODE_BIN" -v 2>/dev/null || true)" >&2; exit 42; fi`,
-    `if [ "$RC" -ne 0 ]; then exit "$RC"; fi`,
+    buildNodeFindSnippet(profile.nodePath, profile.remoteHome, shellSingleQuote),
+    'INFO=$("$NODE_BIN" -e \'console.log(JSON.stringify({node:process.execPath,version:process.version,platform:process.platform,arch:process.arch}));\') || exit 43',
     `TARGET="$HOME/.cache/octopus-remote-bridge/${remoteFileName}"`,
     `CACHED=0`,
     '"$NODE_BIN" -e \'const [file,expected]=process.argv.slice(1);const fs=require("node:fs");try{if(!fs.lstatSync(file).isFile() || require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex")!==expected)process.exit(1)}catch{process.exit(1)}\' "$TARGET" '+bundle.sha256+' && CACHED=1 || true',
@@ -129,12 +115,10 @@ async function stageRemoteBridge({ sshBinary = "ssh", profile, bundle }) {
   const probe = await runSshCommand({ sshBinary, profile, remoteCommand: checkCmd });
   if (probe.code !== 0) {
     const stderr = probe.stderr.trim();
-    if (stderr.includes("OCTOPUS_ERR:NODE_NOT_FOUND")) {
-      throw new Error(`Node.js 22+ was not found on '${profile.host}'. Install Node 24+ or set a custom Remote Node Path.`);
-    }
-    if (stderr.includes("OCTOPUS_ERR:NODE_TOO_OLD")) {
-      const ver = stderr.split("OCTOPUS_ERR:NODE_TOO_OLD:")[1]?.split(/\s+/)[0] || "unknown";
-      throw new Error(`Remote host '${profile.host}' has Node ${ver}, but Octopus Remote Bridge requires Node 22+ (Node 24+ recommended).`);
+    const diagnosis = stderr.split("\n").findIndex(line => line === "OCTOPUS_ERR:NODE_UNSUITABLE");
+    if (diagnosis >= 0) {
+      throw new Error("Remote host '" + profile.host + "' needs Node.js 24 or newer. Checked:\n"
+        + stderr.split("\n").slice(diagnosis + 1).join("\n"));
     }
     throw new Error(stderr || `SSH preflight to '${profile.host}' exited with code ${probe.code}.`);
   }
@@ -147,6 +131,9 @@ async function stageRemoteBridge({ sshBinary = "ssh", profile, bundle }) {
   const firstColon = rest.indexOf(":");
   const cached = rest.slice(0, firstColon) === "1";
   const remoteInfo = JSON.parse(rest.slice(firstColon + 1));
+  if (!path.posix.isAbsolute(remoteInfo?.node ?? "") || Number(/^v(\d+)\./.exec(remoteInfo.version)?.[1] ?? 0) < 24) {
+    throw new Error("SSH preflight did not identify a Node.js 24+ executable.");
+  }
 
   if (!cached) {
     const uploadCmd = [
@@ -409,7 +396,7 @@ function createSshRemoteClient({
 
       const remoteLaunchCmd = `exec ${shellSingleQuote(staged.nodePath)} ${staged.remoteBridgeFile} --home ${shellSingleQuote(profile.remoteHome)}`;
       const args = [...buildSshBaseArgs(profile, { tty: false }), profile.host, remoteLaunchCmd];
-      const proc = spawn(sshBinary, args, { stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawn(sshBinary, args, { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment() });
       child = proc;
       proc.stdin.on("error", () => {});
 
