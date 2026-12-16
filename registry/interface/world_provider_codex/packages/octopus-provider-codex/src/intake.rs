@@ -302,6 +302,7 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
     let output = ctx.var_dir.join("input-artifacts");
     let mut validated_source = None;
     let mut validated_edit = false;
+    let mut stalled = crate::recovery_delay::RecoveryDelay::default();
     let mut delivery_artifact: Option<PreparedIntakeArtifact> = None;
     let mut writer_artifact: Option<PreparedIntakeArtifact> = None;
     ctx.signal_ready().await?;
@@ -311,6 +312,12 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
             return Ok(());
         }
         if let Some(pending) = &state.pending {
+            if let Some(deadline) = stalled.deadline() {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
             last_work = tokio::time::Instant::now();
             evidence.catch_up(
                 &ctx,
@@ -421,6 +428,7 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
         {
             state.completed_through = Some(pending.source.seq.0);
             state.pending = None;
+            stalled = Default::default();
             save_state(&state_path, &state, state_limit)?;
             evidence.rows.clear();
             validated_source = None;
@@ -464,6 +472,7 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
         );
         let Some(latest) = read_record().await? else { return Ok(()); };
         if latest != current {
+            stalled.defer(tokio::time::Instant::now());
             continue;
         }
         if let Ok(chain) = &chain {
@@ -501,7 +510,9 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
         let ordered_result = pending_edit.ordered.as_ref().map(|attempt|writer_evidence.result(&ctx,attempt)).transpose()?.flatten();
         let result = if pending_edit.ordered.is_some() { None } else {checked_input_result(&ctx, &config, pending_edit, &evidence.rows)?};
         if ordered_result == Some(true) || result.as_ref().is_some_and(|result| result.ok) {
-            await_evidence(&mut reader, &ctx).await?;
+            // A receipt is not proof of a unique transition. In particular,
+            // a permanently branched chain cannot heal on every foreign append.
+            stalled.defer(tokio::time::Instant::now());
             continue;
         }
         let rejected = ordered_result == Some(false) || result.is_some()
@@ -539,7 +550,7 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
             let chain = match chain {
                 Ok(chain) => chain,
                 Err(_) => {
-                    await_evidence(&mut reader, &ctx).await?;
+                    stalled.defer(tokio::time::Instant::now());
                     continue;
                 }
             };
@@ -557,6 +568,7 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
                 .ok_or("pending input disappeared")?
                 .edit = Some(edit);
             save_state(&state_path, &state, state_limit)?;
+            stalled = Default::default();
             validated_edit = false;
             writer_artifact = None;
             continue;
@@ -585,7 +597,12 @@ async fn run(ctx: InterfaceLiftContext) -> Result<(), String> {
             }
             continue;
         }
-        await_evidence(&mut reader, &ctx).await?;
+        if chain.is_err() {
+            stalled.defer(tokio::time::Instant::now());
+        } else {
+            stalled = Default::default();
+            await_evidence(&mut reader, &ctx).await?;
+        }
     }
 }
 
