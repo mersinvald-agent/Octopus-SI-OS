@@ -145,6 +145,7 @@ pub(crate) async fn codex_life(
         }
     }
 
+    let mut delayed = BTreeMap::<u64, crate::recovery_delay::RecoveryDelay>::new();
     let mut last_work = tokio::time::Instant::now();
     loop {
         if ctx.cancel.is_cancelled() {
@@ -161,14 +162,33 @@ pub(crate) async fn codex_life(
             return result;
         }
         let mut ready_deferred = None;
+        let mut retry_at = tokio::time::Instant::now() + IDLE_BEFORE_SLEEP;
+        let mut checked_waiter = false;
         for (&seq, deferred) in deferred_turns.range(..reader.next_seq()) {
             if !interrupted_effects.reconciled(&deferred.run).await?
                 || run_holds_open_request(driver.as_deref(), &deferred.run).await
             {
                 continue;
             }
+            if let Some(deadline) = delayed.get(&seq).and_then(|d| d.deadline()) {
+                if deadline > tokio::time::Instant::now() {
+                    retry_at = retry_at.min(deadline);
+                    continue;
+                }
+            }
+            // Give the main reader a chance to deliver the missing result
+            // between expensive arbitration passes. Never sleep this reader.
+            if checked_waiter {
+                retry_at = tokio::time::Instant::now();
+                break;
+            }
             match prepare_deferred_provider_turn(&ctx, &descriptor, &deferred.run, deferred, &active_controls).await {
-                Ok(DeferredTurnReadiness::AwaitingSessionSettlement) => {}
+                Ok(DeferredTurnReadiness::AwaitingSessionSettlement) => {
+                    let delay = delayed.entry(seq).or_default();
+                    delay.defer(tokio::time::Instant::now());
+                    retry_at = retry_at.min(delay.deadline().expect("just deferred"));
+                    checked_waiter = true;
+                }
                 Ok(DeferredTurnReadiness::Ready(turn)) => {
                     ready_deferred = Some((seq, turn));
                     break;
@@ -239,6 +259,7 @@ pub(crate) async fn codex_life(
                 shutdown_driver(&ctx, &mut driver).await?;
                 return Err(error);
             }
+            delayed.retain(|key,_| deferred_turns.get(key).is_some_and(|d|d.run != run));
             remove_deferred_provider_turn(&ctx, seq)?;
             if broker.is_starting() {
                 broker.finish();
@@ -336,6 +357,7 @@ pub(crate) async fn codex_life(
                         }
                         last_work = tokio::time::Instant::now();
                     }
+                    _ = tokio::time::sleep_until(retry_at), if !delayed.is_empty() => {}
                     result = reader.wait_for_change(&ctx.cancel) => result?,
                 }
             } else {
@@ -363,6 +385,7 @@ pub(crate) async fn codex_life(
                         }
                         last_work = tokio::time::Instant::now();
                     }
+                    _ = tokio::time::sleep_until(retry_at), if !delayed.is_empty() => {}
                     result = reader.wait_for_change(&ctx.cancel) => result?,
                 }
             }
@@ -810,6 +833,7 @@ pub(crate) async fn codex_life(
                 if broker.is_finished() { remove_control_if_same(&active_controls, &run, &broker).await; }
             }
             if !deferred_turns.is_empty() {
+                delayed.retain(|key,_| deferred_turns.get(key).is_some_and(|d|d.run != run));
                 break;
             }
             if keep_ready_connected {
