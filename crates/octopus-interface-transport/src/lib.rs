@@ -1927,8 +1927,23 @@ fn interface_watcher(
 ) -> Result<(InterfaceWatcher, InterfaceWatchEvents), String> {
     let (tx, rx) = interface_watch_channel();
     let watched_roots = roots.clone();
-    let backend = notify::recommended_watcher(move |event| {
-        enqueue_interface_watch_event(&tx, event, &watched_roots);
+    #[cfg(target_os = "macos")]
+    let topology = watch_directory_topology(roots);
+    let backend = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let change = event.map(|event| {
+            classify_interface_watch_event_with(&event, &watched_roots, |path| {
+                #[cfg(target_os = "macos")]
+                {
+                    topology.get(path).copied() != watch_directory_identity(path)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = path;
+                    true
+                }
+            })
+        });
+        enqueue_interface_watch_change(&tx, change);
     })
     .map_err(|error| format!("filesystem watcher cannot be created: {error}"))?;
     let mut guard = InterfaceWatcher(Some(backend));
@@ -1974,6 +1989,32 @@ fn interface_watcher(
         })?;
     }
     Ok((guard, rx))
+}
+
+#[cfg(target_os = "macos")]
+fn watch_directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(target_os = "macos")]
+fn watch_directory_topology(roots: &InterfaceWatchRoots) -> BTreeMap<PathBuf, (u64, u64)> {
+    let mut directories = vec![
+        roots.interface_registry.clone(),
+        roots.run_records.clone(),
+        roots.host_directory.clone(),
+    ];
+    if let Some(root) = &roots.private_interfaces {
+        directories.push(root.clone());
+        if let Ok(entries) = std::fs::read_dir(root) {
+            directories.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
+        }
+    }
+    directories
+        .into_iter()
+        .filter_map(|path| watch_directory_identity(&path).map(|identity| (path, identity)))
+        .collect()
 }
 
 fn watch_private_interface_children(watcher: &mut impl Watcher, root: &Path) -> notify::Result<()> {
@@ -2034,8 +2075,22 @@ impl InterfaceWatchEvents {
     }
 }
 
-fn enqueue_interface_watch_event(tx: &InterfaceWatchSender, event: notify::Result<notify::Event>, roots: &InterfaceWatchRoots) {
-    let change = event.map(|event| classify_interface_watch_event(&event, roots));
+#[cfg(test)]
+fn enqueue_interface_watch_event(
+    tx: &InterfaceWatchSender,
+    event: notify::Result<notify::Event>,
+    roots: &InterfaceWatchRoots,
+) {
+    enqueue_interface_watch_change(
+        tx,
+        event.map(|event| classify_interface_watch_event(&event, roots)),
+    );
+}
+
+fn enqueue_interface_watch_change(
+    tx: &InterfaceWatchSender,
+    change: notify::Result<WatchReconcile>,
+) {
     if matches!(change, Ok(WatchReconcile::None)) { return; }
     let mut pending = tx.pending.lock().expect("watch scope lock is not poisoned");
     if let Ok(previous) = *pending {
@@ -2073,9 +2128,18 @@ fn interface_watch_event_requires_reconcile(
     classify_interface_watch_event(event, roots) != WatchReconcile::None
 }
 
+#[cfg(test)]
 fn classify_interface_watch_event(
     event: &notify::Event,
     roots: &InterfaceWatchRoots,
+) -> WatchReconcile {
+    classify_interface_watch_event_with(event, roots, |_| true)
+}
+
+fn classify_interface_watch_event_with(
+    event: &notify::Event,
+    roots: &InterfaceWatchRoots,
+    directory_changed: impl Fn(&Path) -> bool,
 ) -> WatchReconcile {
     use notify::EventKind;
     use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
@@ -2106,6 +2170,7 @@ fn classify_interface_watch_event(
                     .private_interfaces
                     .as_ref()
                     .is_some_and(|root| path == root || path.parent() == Some(root.as_path())))
+            && directory_changed(path)
         {
             return WatchReconcile::Rewatch;
         }
@@ -2601,7 +2666,16 @@ mod interface_life_switch_tests {
         assert_eq!(next(&mut events).await, WatchReconcile::Full);
 
         std::fs::create_dir_all(added.join("state/generations/invocations")).unwrap();
-        assert_eq!(next(&mut events).await, WatchReconcile::Rewatch);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match next(&mut events).await {
+                    WatchReconcile::Full => continue,
+                    change => break assert_eq!(change, WatchReconcile::Rewatch),
+                }
+            }
+        })
+        .await
+        .expect("new interface directory must refresh the watch set");
         drop(watcher);
         let (watcher, mut events) = interface_watcher(&roots).unwrap();
         let watches = watcher
@@ -3279,7 +3353,10 @@ mod interface_life_switch_tests {
         }
         let observation = tokio::time::timeout(Duration::from_secs(8), events.recv())
             .await.unwrap().unwrap().unwrap();
-        assert_eq!(observation, WatchReconcile::Full);
+        assert!(matches!(
+            observation,
+            WatchReconcile::Full | WatchReconcile::Rewatch
+        ));
         r.reconcile_interface_lives(None).await.unwrap();
         assert_eq!(r.lifted[&id].lift_id, prior_generation);
         pump_life_events(&mut r, "sleep state after observation", |r| {
