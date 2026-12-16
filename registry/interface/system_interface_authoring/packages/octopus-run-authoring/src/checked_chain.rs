@@ -84,6 +84,7 @@ pub struct FileCheckedRunReader<'a> {
     pub(crate) reader: std::io::BufReader<std::fs::File>,
     pub(crate) next_seq: u64,
     pub(crate) snapshot_bytes: u64,
+    pub(crate) prefix_metadata: BTreeSet<ContentHash>,
     pub(crate) prefix_hash: Option<blake3::Hasher>,
     pub(crate) last_row_hash: Option<ContentHash>,
     pub(crate) provider_context: Option<InterfaceLiftContext>,
@@ -98,7 +99,7 @@ impl<'a> FileCheckedRunReader<'a> {
         let rows = ledger_rows::LedgerRows::shared(evidence.movements_path);
         let file = std::fs::File::open(&evidence.movements_path).map_err(|e| e.to_string())?;
         let ledger = ledger_rows::LedgerFile::of(&file)?;
-        let mut reader = Self { evidence, rows, ledger, reader: std::io::BufReader::new(file), next_seq: 0, snapshot_bytes: 0, prefix_hash: None, last_row_hash: None, provider_context: None };
+        let mut reader = Self { evidence, rows, ledger, reader: std::io::BufReader::new(file), next_seq: 0, snapshot_bytes: 0, prefix_metadata: BTreeSet::new(), prefix_hash: None, last_row_hash: None, provider_context: None };
         if let Some(after_seq) = after_seq {
             if !reader.resume_indexed(after_seq)? && !reader.resume_spotlight(after_seq)? {
                 reader.project_through(after_seq)?;
@@ -230,7 +231,9 @@ impl<'a> FileCheckedRunReader<'a> {
             hash.update(&row);
             let (projection, _) = self.rows.decoder.decode_projection(&row, seq as usize).map_err(|e| e.to_string())?;
             if needs_grant(&projection) {
-                self.rows.decoder.decode(&row, seq as usize).map_err(|e| e.to_string())?
+                self.rows.decoder.decode_observing_metadata(&row, seq as usize, |h| {
+                    self.prefix_metadata.insert(h);
+                }).map_err(|e| e.to_string())?
             } else { projection }
         } else { self.rows.decode_with_grant_if(&row, seq, needs_grant)? };
         if movement.seq.0 != seq { return Err("checked authoring evidence ledger has a sequence gap".into()); }

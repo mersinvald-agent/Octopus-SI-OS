@@ -1658,7 +1658,9 @@ fn fold_history<T>(
             ContentHash::of_bytes(&row),
         ));
     }
-    if let Some(cap) = capture { cap.hasher = reader.prefix_hash.take().ok_or("missing writer checkpoint prefix")?; }
+    if let Some(cap) = capture {
+        cap.finish(reader.prefix_hash.take().ok_or("missing writer checkpoint prefix")?, reader.prefix_metadata);
+    }
     let selected = select(&current);
     cache.insert(binding.run.clone(), current);
     Ok(selected)
