@@ -3,7 +3,7 @@ use crate::ledger_rows::replay::proof::{Read as Dependency, Trace};
 
 // The verifier revision is part of the external pin policy. A digest in the
 // checkpoint directory (or computed from the candidate) is NOT a trust root.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX: usize = 64 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,9 @@ struct Envelope {
 struct Dependencies {
     // Authoritative byte positions recorded during a *sequential* fold.
     edges: Vec<(u64, u64, ContentHash)>,
+    metadata: BTreeSet<ContentHash>,
+    snapshots: BTreeSet<ContentHash>,
+    artifacts: Vec<ArtifactRef>,
     reads: Vec<Dependency>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recheck: Vec<(u64, u64, bool)>,
@@ -30,7 +33,22 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    pub(super) fn finish(&mut self, hasher: blake3::Hasher, metadata: BTreeSet<ContentHash>) {
+        self.hasher = hasher;
+        self.dependencies.metadata.extend(metadata);
+    }
     pub(super) fn edge(&mut self, seq: u64, offset: u64, m: &Movement) -> Result<(), String> {
+        let snapshot = m
+            .runtime()
+            .and_then(|r| r.run_record_hash.as_deref())
+            .and_then(ContentHash::from_hex)
+            .ok_or("writer checkpoint snapshot missing")?;
+        self.dependencies.snapshots.insert(snapshot);
+        self.dependencies.artifacts.push(
+            m.artifact
+                .clone()
+                .ok_or("writer checkpoint artifact missing")?,
+        );
         self.dependencies
             .edges
             .push((seq, offset, result_transit::stamp(m)?));
@@ -46,7 +64,7 @@ impl Capture {
 }
 
 fn pin(bytes: &[u8]) -> String {
-    let mut h = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v1");
+    let mut h = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v2");
     blake3::Hasher::finalize(h.update(bytes))
         .to_hex()
         .to_string()
@@ -76,6 +94,16 @@ fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Result<ContentHa
     ))
 }
 
+fn verify_blob(dir: &Path, hash: &ContentHash, limit: u64) -> Result<(), String> {
+    let bytes =
+        octopus_interfaces::read_artifact_carrier_file_bounded(&dir.join(hash.to_hex()), limit)
+            .map_err(|e| e.to_string())?;
+    if ContentHash::of_bytes(&bytes) != *hash {
+        return Err("writer checkpoint dependency changed".into());
+    }
+    Ok(())
+}
+
 fn verify_dependencies(
     c: &RunAuthoringConfig,
     ctx: &InterfaceLiftContext,
@@ -92,57 +120,32 @@ fn verify_dependencies(
         max_control_frame_bytes: l.max_control_frame_bytes,
     };
     let mut reader = FileCheckedRunReader::open(&evidence, None)?.with_provider_context(ctx);
-    let mut hydration = std::time::Duration::ZERO;
-    let mut payloads = std::time::Duration::ZERO;
-    let edges = crate::HandoffTimer::start("checkpoint_edges");
-    for &(seq, pos, stamp) in &d.edges {
-        reader
-            .reader
-            .seek(std::io::SeekFrom::Start(pos))
-            .map_err(|e| e.to_string())?;
-        let BoundedLedgerRow::Complete(row) =
-            read_bounded_ledger_row(&mut reader.reader, l.max_control_frame_bytes)?
-        else {
-            return Err("writer checkpoint missing edge".into());
-        };
-        if reader.reader.stream_position().map_err(|e| e.to_string())? > end {
-            return Err("writer checkpoint edge past prefix".into());
-        }
-        let phase = std::time::Instant::now();
-        // Force hydration of grant and binding sidecars, not just the route.
-        let m = reader
-            .rows
-            .decoder
-            .decode(&row, seq as usize)
-            .map_err(|e| e.to_string())?;
-        if m.seq.0 != seq || result_transit::stamp(&m)? != stamp {
-            return Err("writer checkpoint admitted edge changed".into());
-        }
-        hydration += phase.elapsed();
-        let phase = std::time::Instant::now();
-        reader.artifact(
-            m.artifact
-                .as_ref()
-                .ok_or("writer checkpoint artifact missing")?,
-        )?;
-        let hash = m
-            .runtime()
-            .and_then(|r| r.run_record_hash.as_deref())
-            .and_then(ContentHash::from_hex)
-            .ok_or("writer checkpoint snapshot missing")?;
-        reader.snapshot_bytes = 0;
-        if ContentHash::of_bytes(&reader.snapshot(&hash)?) != hash {
-            return Err("writer checkpoint snapshot changed".into());
-        }
-        payloads += phase.elapsed();
+    // The independent pin covers the projection and the BLAKE3 digest of
+    // every raw ledger byte. External content still needs fresh verification.
+    if d.artifacts.len() != d.edges.len() || d.edges.iter().any(|(_, pos, _)| *pos >= end) {
+        return Err("writer checkpoint edge coverage mismatch".into());
     }
-    drop(edges);
-    for (phase, elapsed) in [
-        ("checkpoint_hydrate", hydration),
-        ("checkpoint_payload_snapshot", payloads),
-    ] {
-        if elapsed.as_millis() >= 200 {
-            tracing::warn!(target:"octopus_run_authoring::handoff", phase = phase, elapsed_ms = elapsed.as_millis() as u64, "slow provider handoff");
+    {
+        let _phase = crate::HandoffTimer::start("checkpoint_metadata_hashes");
+        let metadata = ctx
+            .movements_path
+            .parent()
+            .ok_or("missing ledger parent")?
+            .join("metadata");
+        for hash in &d.metadata {
+            verify_blob(&metadata, hash, l.max_payload_bytes)?;
+        }
+    }
+    {
+        let _phase = crate::HandoffTimer::start("checkpoint_artifacts");
+        for reference in &d.artifacts {
+            reader.artifact(reference)?;
+        }
+    }
+    {
+        let _phase = crate::HandoffTimer::start("checkpoint_snapshots");
+        for hash in &d.snapshots {
+            verify_blob(&ctx.blobs_dir, hash, l.max_payload_bytes)?;
         }
     }
     let phase = crate::HandoffTimer::start("checkpoint_pinned_dependencies");
@@ -493,4 +496,17 @@ fn cold_slots_do_not_block_peer_process_response() {
     assert_eq!(std::fs::read(tmp.path().join("answered")).unwrap(), b"busy");
     drop((first, second));
     assert!(try_slot(&open()).unwrap().is_some());
+}
+
+#[test]
+fn metadata_sidecars_are_hashed_even_after_warm_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let hash = ContentHash::of_bytes(b"grant");
+    let path = root.path().join(hash.to_hex());
+    std::fs::write(&path, b"grant").unwrap();
+    verify_blob(root.path(), &hash, 5).unwrap();
+    std::fs::write(&path, b"other").unwrap();
+    assert!(verify_blob(root.path(), &hash, 5).is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(verify_blob(root.path(), &hash, 5).is_err());
 }
