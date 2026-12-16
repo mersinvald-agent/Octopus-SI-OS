@@ -314,6 +314,50 @@ class LifeTests(unittest.TestCase):
         with mock.patch.object(self.boundary, "hand_artifact", side_effect=self.hand):
             self.life.process_pending()
 
+    def test_text_batch_retry_keeps_exact_members_and_order(self):
+        self.config["intake"]["text_batch_limit"] = 4
+        updates = [{"update_id": n, "message": message(str(n), message_id=n)} for n in range(10, 13)]
+        self.assertEqual(self.life.persist_updates(updates), 3)
+        self.assertEqual(self.life.persist_updates(updates), 0)
+        records = self.life.load_pending()
+        self.assertEqual(len(records), 1)
+        with mock.patch.object(self.boundary, "hand_artifact", side_effect=RuntimeError("busy")):
+            self.life.process_pending()
+        self.assertEqual(self.life.persist_updates(updates), 0)
+        with mock.patch.object(self.boundary, "hand_artifact", side_effect=self.hand):
+            self.life.process_unit(self.life.load_pending())
+        self.assertEqual(len(self.handed), 1)
+        self.assertEqual([e["message_id"] for e in self.handed[0][1]["batch"]], [10, 11, 12])
+        self.assertEqual(self.life.persist_updates(updates), 0)
+        self.assertFalse(self.life.load_pending())
+
+    def test_opt_in_batch_respects_forum_topics_and_rechecks_authorization(self):
+        self.config["intake"]["text_batch_limit"] = 3
+        self.life.access["free_chats"].add(-400)
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        updates = [{"update_id": i, "message": message(str(i), chat=chat, message_id=i,
+                    message_thread_id=topic, is_topic_message=True)} for i, topic in enumerate((4, 4, 19, 4), 1)]
+        self.assertEqual(self.life.persist_updates(updates), 4)
+        records = self.life.load_pending()
+        self.assertEqual(len(records), 3)
+        self.life.access["users"].remove(111)
+        with self.assertRaises(ValueError):
+            self.life.process_unit(records[:1])
+        self.life.access["users"].add(111)
+        with mock.patch.object(self.boundary, "hand_artifact", side_effect=self.hand):
+            self.life.process_pending()
+        self.assertEqual([e["topic_id"] for _, e in self.handed], [4, 19, 4])
+        self.assertEqual([e["message_id"] for e in self.handed[0][1]["batch"]], [1, 2])
+
+    def test_batch_excludes_commands_replies_and_foreign_senders(self):
+        self.config["intake"]["text_batch_limit"] = 8
+        self.deliver(*[{"update_id": i, "message": msg} for i, msg in enumerate([
+            message("one", message_id=1), message("/stop", message_id=2),
+            message("three", message_id=3), message("other", sender=222),
+            message("reply", message_id=4, reply_to_message={"message_id": 1})], 1)])
+        self.assertEqual([e["message_id"] for _, e in self.handed], [1, 2, 3, 4])
+        self.assertTrue(all("batch" not in e for _, e in self.handed))
+
     def test_admitted_private_message_becomes_one_world_event(self):
         update = {"update_id": 10, "message": message("deploy status?", reply_to_message={"message_id": 4, "from": {"id": 999, "is_bot": True}, "text": "Deployed."})}
         self.deliver(update)

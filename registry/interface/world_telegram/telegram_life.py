@@ -226,17 +226,64 @@ class Life:
     def pending_path(self, key):
         return os.path.join(PENDING_DIR, f"{key}.json")
 
+    def batch_scope(self, update):
+        if update_kind(update) != "message":
+            return None
+        msg = update["message"]
+        if not isinstance(msg, dict) or not isinstance(msg.get("text"), str) or not msg["text"].strip():
+            return None
+        if set(msg) - {"message_id", "date", "chat", "from", "text", "message_thread_id", "is_topic_message"}:
+            return None
+        chat = chat_of(msg)
+        user = sender_id(msg)
+        if not chat or not is_id(chat.get("id")) or not is_id(user) or not is_id(msg.get("message_id")):
+            return None
+        if msg["text"].lstrip().startswith("/") or len(msg["text"]) > 2048:
+            return None
+        if not authorize(self.config, self.access, chat["id"], user)[0]:
+            return None
+        addressed, _ = message_address(self.config, self.access, self.bot, msg)
+        topic = topic_of(msg)
+        label = route_event(self.config["intake"], self.routing, chat["id"], topic, user)
+        if addressed is not None and label:
+            return chat["id"], topic, user, label, addressed
+        return None
+
+    def member_keys(self, record):
+        return [record["key"]] + [update_key(self.bot["id"], u) for u in record.get("text_tail", [])]
+
     def persist_updates(self, updates):
         processed = set(self.load_state()["processed"])
+        intake = self.config["intake"]
+        limit = min(intake.get("text_batch_limit", 1), intake["dedup_retention"])
+        pending = self.load_pending()
+        queued = {k for r in pending for k in self.member_keys(r)}
         stored = 0
-        for update in updates:
+        for i, update in enumerate(updates):
             key = update_key(self.bot["id"], update)
-            if key in processed or os.path.exists(self.pending_path(key)):
+            if key in processed or key in queued or os.path.exists(self.pending_path(key)):
                 continue
-            if len(os.listdir(PENDING_DIR)) >= self.config["intake"]["max_pending_events"]:
+            space = intake["max_pending_events"] - max(len(queued), len(os.listdir(PENDING_DIR)))
+            if space <= 0:
                 raise RuntimeError("Telegram pending update ceiling reached; updates stay with Telegram until it drains")
-            boundary.atomic_json(self.pending_path(key), {"schema_version": 1, "key": key, "update_id": update["update_id"], "update": update, "received_at_unix_ms": now_ms(), "attempts": 0, "next_attempt_at_unix_ms": 0})
-            stored += 1
+            record = {"schema_version": 1, "key": key, "update_id": update["update_id"], "update": update,
+                      "received_at_unix_ms": now_ms(), "attempts": 0, "next_attempt_at_unix_ms": 0}
+            scope = self.batch_scope(update) if limit > 1 else None
+            if scope is not None:
+                keys = {key}
+                for candidate in updates[i+1:i+min(limit, space)]:
+                    child = update_key(self.bot["id"], candidate)
+                    if (child in processed or child in queued or child in keys or
+                            candidate["update_id"] != update["update_id"] + len(keys) or
+                            self.batch_scope(candidate) != scope):
+                        break
+                    record["text_label"] = scope[3]
+                    record.setdefault("text_tail", []).append(candidate)
+                    keys.add(child)
+            boundary.atomic_json(self.pending_path(key), record)
+            members = self.member_keys(record)
+            queued.update(members)
+            stored += len(members)
         return stored
 
     def load_pending(self):
@@ -247,9 +294,12 @@ class Life:
             path = os.path.join(PENDING_DIR, name)
             try:
                 record = boundary.read_json_file(path, 16777216, "pending update")
-                record = require_keys(record, {"schema_version", "key", "update_id", "update", "received_at_unix_ms", "attempts", "next_attempt_at_unix_ms"}, {"last_error"}, "Telegram pending update")
+                record = require_keys(record, {"schema_version", "key", "update_id", "update", "received_at_unix_ms", "attempts", "next_attempt_at_unix_ms"}, {"last_error", "text_tail", "text_label"}, "Telegram pending update")
                 if record["schema_version"] != 1 or f"{record['key']}.json" != name or not isinstance(record["update"], dict):
                     raise ValueError("Telegram pending update identity is malformed")
+                if "text_tail" in record and (not isinstance(record.get("text_label"), str) or not isinstance(record["text_tail"], list)
+                        or not 1 <= len(record["text_tail"]) <= 7 or not all(isinstance(u, dict) for u in record["text_tail"])):
+                    raise ValueError("invalid pending text batch")
                 records.append(record)
             except (ValueError, OSError) as error:
                 boundary.stderr(f"Telegram pending update {name} is unreadable and stays for inspection: {error}", key=f"pending:{name}")
@@ -257,9 +307,10 @@ class Life:
 
     def finish(self, records, fingerprints=()):
         keys = [record["key"] for record in records]
+        members = [key for record in records for key in self.member_keys(record)]
 
         def mark(state):
-            state["processed"].extend(key for key in keys if key not in state["processed"])
+            state["processed"].extend(key for key in members if key not in state["processed"])
             cache = dict(state["message_fingerprints"])
             for key, fingerprint in fingerprints:
                 cache.pop(key, None)
@@ -351,7 +402,33 @@ class Life:
         chat = chat_of(body) if isinstance(body, dict) else None
         return (chat["id"], self.resolve_topic(kind, body, chat)) if chat else None
 
+    def process_text_batch(self, record):
+        updates = [record["update"], *record["text_tail"]]
+        scope = self.batch_scope(updates[0])
+        keys = self.member_keys(record)
+        if scope is None or scope[3] != record["text_label"] or len(keys) != len(set(keys)):
+            raise ValueError("pending text batch is no longer eligible")
+        events, fingerprints = [], []
+        for i, (key, update) in enumerate(zip(keys, updates)):
+            if (update["update_id"] != record["update_id"] + i or self.batch_scope(update) != scope
+                    or key != update_key(self.bot["id"], update)):
+                raise ValueError("pending text batch changed identity or route")
+            event, typing = self.message_event([{"key": key, "update": update, "update_id": update["update_id"]}], "message")
+            if event is None:
+                raise ValueError("pending text batch member was refused")
+            events.append(event)
+            fingerprints.append((f"{scope[0]}:{event['message_id']}", message_fingerprint(update["message"], self.bot, self.config)))
+        batch = "text-" + hashlib.sha256(",".join(keys).encode()).hexdigest()
+        envelope = dict(events[-1], event_key=batch, batch=events,
+                        message={"text": "\n".join(e["message"]["text"] for e in events)})
+        boundary.hand_json_idempotent(scope[3], envelope, f"telegram-event-{batch}", self.config)
+        self.finish([record], fingerprints)
+        if typing is not None:
+            self.typing_start(*typing)
+
     def process_unit(self, unit):
+        if len(unit) == 1 and "text_tail" in unit[0]:
+            return self.process_text_batch(unit[0])
         update = unit[0]["update"]
         kind = update_kind(update)
         if kind is None:

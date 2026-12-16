@@ -317,9 +317,10 @@ def validate_config(config):
     intake = require_keys(
         config["intake"],
         {"event_label", "allowed_updates", "long_poll_timeout_s", "network_backoff_ms", "network_backoff_cap_ms", "conflict_backoff_ms", "conflict_backoff_cap_ms", "max_pending_events", "pending_retry_cap_ms", "pending_max_age_ms", "offset_max_idle_ms", "dedup_retention", "media_group_quiet_ms", "answer_callbacks", "reply_context_chars"},
-        {"topic_routes", "topic_routes_env", "default_allowed_user_ids", "default_allowed_user_ids_env"},
+        {"topic_routes", "topic_routes_env", "default_allowed_user_ids", "default_allowed_user_ids_env", "text_batch_limit"},
         "Telegram intake",
     )
+    require_int(intake.get("text_batch_limit", 1), "Telegram intake.text_batch_limit", 1, 8)
     require_artifact_label(intake["event_label"], "Telegram intake.event_label")
     updates = require_string_list(intake["allowed_updates"], "Telegram intake.allowed_updates")
     unknown_updates = sorted(set(updates) - set(SUPPORTED_UPDATES))
