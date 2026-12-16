@@ -12,7 +12,7 @@ impl ProviderHandoffSession {
         let session = Self {
             interface: ctx.interface.clone(),
             movements_path: movements_path.clone(),
-            writer_history: Arc::new(Mutex::new(BTreeMap::new())),
+            replay: Arc::default(), writer_history: Arc::new(Mutex::new(BTreeMap::new())),
             writer_call_generations: Arc::new(Mutex::new(writer_run::WriterCallIndex::default())),
             evidence: ProviderLedgerEvidenceIndex::shared(
                 ctx.interface.clone(),
@@ -306,52 +306,78 @@ impl ProviderLedgerEvidenceIndex {
     fn catch_up_full_tail(&mut self, mut file: std::fs::File, ledger_file: ledger_rows::LedgerFile) -> Result<(), String> {
         file.seek(std::io::SeekFrom::Start(self.byte_offset))
             .map_err(|error| format!("provider ledger index seek failed: {error}"))?;
-        let mut reader = std::io::BufReader::new(file);
+        let mut reader = std::io::BufReader::with_capacity(128 * 1024, file);
+        let large = self.observed_len.saturating_sub(self.byte_offset) >= 8 * 1024 * 1024;
+        let lanes = if large {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(3))
+        } else { 1 };
         loop {
-            if self.through_seq.is_some_and(|last| self.next_seq > last) { return Ok(()); }
-            match read_bounded_ledger_row(&mut reader, self.max_row_bytes)? {
-                BoundedLedgerRow::Complete(row) => {
-                    let movement = self
-                        .ledger
-                        .decode_with_grant_if(&row, self.next_seq, |movement| self.owns_interface_movement(movement))
-                        .map_err(|error| {
-                        format!(
-                            "provider ledger index encountered malformed movement at byte {}: {error}",
-                            self.byte_offset
-                        )
-                    })?;
-                    if movement.seq.0 != self.next_seq {
-                        return Err(format!(
-                            "provider ledger index expected movement seq {}, found {}",
-                            self.next_seq, movement.seq.0
-                        ));
-                    }
-                    self.note(&movement)?;
-                    let start = self.byte_offset;
-                    self.byte_offset = self
-                        .byte_offset
-                        .checked_add(row.len() as u64)
-                        .ok_or_else(|| "provider ledger byte watermark overflowed".to_string())?;
-                    let digest = ContentHash::of_bytes(&row);
-                    self.tail = Some((start, digest));
-                    self.ledger.note(ledger_file, self.next_seq, ledger_rows::LedgerRow {
-                        start, end: self.byte_offset, digest, outbound: ledger_rows::OutboundRow::of(&movement),
-                    })?;
-                    self.observed_len = self.observed_len.max(self.byte_offset);
-                    self.next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
-                        "provider ledger sequence watermark overflowed".to_string()
-                    })?;
-                }
-                BoundedLedgerRow::Partial | BoundedLedgerRow::Eof => return Ok(()),
+            let mut rows = Vec::new();
+            let mut bytes = 0usize;
+            let start_seq = self.next_seq;
+            while rows.len() < if lanes > 1 { 2048 } else { 1 } && bytes < 4 * 1024 * 1024 {
+                let seq = start_seq.checked_add(rows.len() as u64).ok_or("ledger sequence overflow")?;
+                if self.through_seq.is_some_and(|last| seq > last) { break; }
+                let BoundedLedgerRow::Complete(row) = read_bounded_ledger_row(&mut reader, self.max_row_bytes)? else { break; };
+                bytes = bytes.saturating_add(row.len());
+                rows.push((seq, row));
             }
-        }
-    }
-
-    fn owns_interface_movement(&self, movement: &Movement) -> bool {
-        match (&movement.kind, &movement.from, &movement.to) {
-            (MovementKind::InterfaceArrival, Endpoint::Interface(interface), Endpoint::Interface(_))
-            | (MovementKind::InterfaceOutbound, Endpoint::Interface(_), Endpoint::Interface(interface)) => interface == &self.interface,
-            _ => false,
+            if rows.is_empty() { return Ok(()); }
+            let ledger = &self.ledger;
+            let interface = self.interface.clone();
+            let owns = |m: &Movement| owns_movement(&interface, m);
+            let decode = |chunk: &[(u64, Vec<u8>)]| chunk.iter().map(|(seq,row)| {
+                ledger.decode_with_grant_if(row, *seq, |m| lanes == 1 && owns(m))
+            }).collect::<Vec<_>>();
+            let decoded = if lanes == 1 || rows.len() < 256 {
+                decode(&rows)
+            } else {
+                std::thread::scope(|scope| -> Result<Vec<_>,String> {
+                    let mut chunks = rows.chunks(rows.len().div_ceil(lanes));
+                    let first = chunks.next().unwrap();
+                    let jobs = chunks.map(|part| {
+                        std::thread::Builder::new().spawn_scoped(scope, move || decode(part))
+                            .map_err(|e| e.to_string())
+                    }).collect::<Result<Vec<_>,_>>()?;
+                    let mut result = decode(first);
+                    for job in jobs {
+                        result.extend(job.join().map_err(|_| "ledger decoder failed")?);
+                    }
+                    Ok(result)
+                })?
+            };
+            for ((_,row), movement) in rows.into_iter().zip(decoded) {
+                let movement = movement.and_then(|m| {
+                    if lanes > 1 && owns(&m) {
+                        self.ledger.decode_with_grant_if(&row, self.next_seq, |_| true)
+                    } else {
+                        Ok(m)
+                    }
+                }).map_err(|error| format!(
+                    "provider ledger index encountered malformed movement at byte {}: {error}", self.byte_offset
+                ))?;
+                if movement.seq.0 != self.next_seq {
+                    return Err(format!(
+                        "provider ledger index expected movement seq {}, found {}",
+                        self.next_seq, movement.seq.0
+                    ));
+                }
+                self.note(&movement)?;
+                let start = self.byte_offset;
+                self.byte_offset = self
+                    .byte_offset
+                    .checked_add(row.len() as u64)
+                    .ok_or_else(|| "provider ledger byte watermark overflowed".to_string())?;
+                let digest = ContentHash::of_bytes(&row);
+                self.tail = Some((start, digest));
+                self.ledger.note(ledger_file, self.next_seq, ledger_rows::LedgerRow {
+                    start, end: self.byte_offset, digest, outbound: ledger_rows::OutboundRow::of(&movement),
+                })?;
+                self.observed_len = self.observed_len.max(self.byte_offset);
+                self.next_seq = self.next_seq.checked_add(1).ok_or_else(|| {
+                    "provider ledger sequence watermark overflowed".to_string()
+                })?;
+            }
         }
     }
 
@@ -373,7 +399,7 @@ impl ProviderLedgerEvidenceIndex {
             }
             return Ok(());
         }
-        if !self.owns_interface_movement(movement) {
+        if !owns_movement(&self.interface, movement) {
             return Ok(());
         }
         let metadata = movement
@@ -1196,5 +1222,13 @@ impl SpotlightBounds {
             visit(movement)?;
         }
         Ok(Some(()))
+    }
+}
+
+fn owns_movement(owner: &InterfaceId, movement: &Movement) -> bool {
+    match (&movement.kind, &movement.from, &movement.to) {
+        (MovementKind::InterfaceArrival, Endpoint::Interface(interface), Endpoint::Interface(_))
+        | (MovementKind::InterfaceOutbound, Endpoint::Interface(_), Endpoint::Interface(interface)) => interface == owner,
+        _ => false,
     }
 }

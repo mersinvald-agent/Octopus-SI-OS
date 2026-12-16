@@ -369,6 +369,9 @@ async fn exercise_interrupted_source_order(
             max_manifest_bytes:limits.max_manifest_bytes, max_payload_bytes:limits.max_payload_bytes };
         let chain = checked_run_file_chain(&evidence, &attached.run_path, &before, connected.content.as_bytes(), proof[proof.len()-2].seq.0-1, &[writer]).unwrap();
         assert_eq!(chain.len(),1); validate_checked_provider_transition(&chain[0]).unwrap();
+        let rows = ledger_rows::replay::Cache::default();
+        rows.validate_provider(&chain[0]).unwrap();
+        rows.validate_provider(&chain[0]).unwrap();
         let next = RunRecord::from_bytes(&chain[0].after).unwrap();
         let config = attempt_config(&next,&attached.config).unwrap();
         let expected_roles = if detached { vec![role.id.clone()] } else { vec![role.id.clone(),scoped.id.clone()] };
@@ -394,6 +397,7 @@ async fn exercise_interrupted_source_order(
             }
             let mut invalid=chain[0].clone();invalid.after=serde_json::to_vec(&value).unwrap();
             assert!(validate_checked_provider_transition(&invalid).is_err(),"{mutation}, detached={detached}");
+            assert!(rows.validate_provider(&invalid).is_err());
         }
     }
     // Payload selection changes future grants; unchanged owner rows keep their pinned bytes.

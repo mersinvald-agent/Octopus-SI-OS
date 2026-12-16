@@ -195,7 +195,7 @@ pub(super) fn source_snapshot_from_evidence(
         max_stderr_bytes: evidence.max_control_frame_bytes, max_manifest_bytes: evidence.max_manifest_bytes,
         max_payload_bytes: evidence.max_payload_bytes };
     let session = ProviderHandoffSession { interface: config.provider_interface.clone(), movements_path: evidence.movements_path.to_path_buf(),
-        writer_history: Arc::new(Mutex::new(BTreeMap::new())), writer_call_generations: Arc::new(Mutex::new(writer_run::WriterCallIndex::default())),
+        replay: Arc::default(), writer_history: Arc::new(Mutex::new(BTreeMap::new())), writer_call_generations: Arc::new(Mutex::new(writer_run::WriterCallIndex::default())),
         evidence: Arc::new(Mutex::new(ProviderLedgerEvidenceIndex::with_spotlight(config.provider_interface.clone(),
             evidence.movements_path.to_path_buf(), evidence.max_control_frame_bytes, evidence.ledger_index_path))) };
     session.index()?.through_seq = rebase.is_empty().then_some(source);
@@ -463,7 +463,7 @@ impl ProviderOutputHandoff {
             let (_, source) = self.session.index()?.exact_provider_source_outbound(&self.config.run, &self.config.provider_interface, self.source_movement_seq)?;
             let hash = source.run_record_hash.as_deref().and_then(ContentHash::from_hex).ok_or("withdrawal lost its pinned original source")?;
             let (before, _) = pinned_run_record(&self.ctx, &hash, "withdrawal original source")?;
-            let chain = checked_selected_run_advance_state(&self.ctx, &self.run_path, &before, &state.run_record_bytes, self.source_movement_seq, &self.config).map_err(String::from)?;
+            let chain = checked_selected_run_advance_state_cached(&self.session.replay,&self.ctx, &self.run_path, &before, &state.run_record_bytes, self.source_movement_seq, &self.config).map_err(String::from)?;
             pending = chain.iter().map(|transition| {
                 let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
                 persisted_pending_handoff(&after, &self.config.provider_interface)

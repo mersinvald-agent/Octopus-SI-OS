@@ -303,7 +303,7 @@ impl ProviderOutputHandoff {
                             return Ok((Vec::new(), tip, true));
                         }
                     }
-                    let chain = checked_selected_run_advance_state(
+                    let chain = checked_selected_run_advance_state_cached(&session.replay,
                         ctx, &run_path, pinned_run_record, &current_run_record, source_movement_seq, &config,
                     )?;
                     let evidence_seq = chain.last().map(|transition| transition.call.seq.0).unwrap_or(source_movement_seq);
@@ -569,8 +569,9 @@ impl ProviderOutputHandoff {
                     .map_err(|_| "new handoff state is already borrowed".to_string())?;
                 let publications = handoff.checked_context_publications(&coauthor_chain, &state.run_record_bytes)?;
                 let input_entries = take_unpublished_context_inputs(&mut state, source_movement_seq)?;
+                let rows = &handoff.session.replay;
                 for transition in &coauthor_chain {
-                    let authored = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+                    let authored = rows.parsed(&transition.after)?;
                     handoff.restore_published_context(&mut state, &current_record, &authored, &publications)?;
                 }
                 restore_consumed_context_inputs(&mut state, input_entries)?;

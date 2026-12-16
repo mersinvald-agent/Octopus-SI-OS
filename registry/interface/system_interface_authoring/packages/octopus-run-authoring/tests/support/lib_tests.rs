@@ -2084,7 +2084,7 @@
         let session = ProviderHandoffSession {
             interface: InterfaceId::new("world_provider_test"),
             movements_path: movements_path.canonicalize().unwrap(),
-            writer_history: Arc::new(Mutex::new(BTreeMap::new())),
+            replay: Arc::default(), writer_history: Arc::new(Mutex::new(BTreeMap::new())),
             writer_call_generations: Arc::new(Mutex::new(writer_run::WriterCallIndex::default())),
             evidence: Arc::new(Mutex::new(ProviderLedgerEvidenceIndex::new(
                 InterfaceId::new("world_provider_test"),

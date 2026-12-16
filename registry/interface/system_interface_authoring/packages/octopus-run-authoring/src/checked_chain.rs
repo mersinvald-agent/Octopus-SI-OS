@@ -993,13 +993,29 @@ pub(crate) fn checked_selected_run_advance_state(
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_selected_run_advance_state_cached(&Default::default(), ctx, path, before, after, after_seq, config)
+}
+
+pub(crate) fn checked_selected_run_advance_state_cached(
+    cache: &ledger_rows::replay::Cache,
+    ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
+    config: &RunAuthoringConfig,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
     if preserves_provider_evidence(before, after, &config.provider_interface)? {
         return Ok(Vec::new());
     }
-    checked_provider_run_advance_state(ctx, path, before, after, after_seq, config)
+    checked_provider_run_advance_state_cached(cache, ctx, path, before, after, after_seq, config)
 }
 
 pub(crate) fn checked_provider_run_advance_state(
+    ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
+    config: &RunAuthoringConfig,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_provider_run_advance_state_cached(&Default::default(), ctx, path, before, after, after_seq, config)
+}
+
+pub(crate) fn checked_provider_run_advance_state_cached(
+    cache: &ledger_rows::replay::Cache,
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
@@ -1022,14 +1038,14 @@ pub(crate) fn checked_provider_run_advance_state(
         None, &writers, &[], Some(config), None)?;
     let _phase = crate::HandoffTimer::start("validate_transitions");
     for transition in &chain {
-        let original = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
-        let next = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+        let original = cache.parsed(&transition.before)?;
+        let next = cache.parsed(&transition.after)?;
         if !transition.foreign
             && payload_artifact_bindings(&original, &config.provider_interface)? != payload_artifact_bindings(&next, &config.provider_interface)?
             && !(transition.writer == provider_writer && input_revision::is_payload_revision(&original, &next, &config.provider_interface)?) {
             return Err("checked owner advance changed the exact payload selection".into());
         }
-        if transition.writer == provider_writer { validate_checked_provider_transition(transition)?; }
+        if transition.writer == provider_writer { cache.validate_provider(transition)?; }
         else { validate_checked_owner_transition(transition)?; }
     }
     Ok(chain)
