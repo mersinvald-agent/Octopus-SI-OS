@@ -68,6 +68,9 @@ pub(crate) async fn codex_life(
     let control_gates = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
     let interrupted_effects = InterruptedEffectArbiter::new(ctx.clone());
     drop(timer);
+    let admission = octopus_run_authoring::HandoffTimer::start("boot_admission");
+    ctx.admit_local_scan().await?;
+    drop(admission);
     let timer = octopus_run_authoring::HandoffTimer::start("boot_catch_up");
     let mut deferred_turns = load_deferred_provider_turns(&ctx, &descriptor)?;
     // Keep the local cold scan inside the lifecycle's bounded waking phase.
