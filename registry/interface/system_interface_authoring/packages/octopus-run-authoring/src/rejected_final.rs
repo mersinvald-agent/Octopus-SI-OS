@@ -225,8 +225,8 @@ fn validate_proof(reader: &mut impl CheckedRunEvidenceReader, record: &RunRecord
 }
 
 pub(super) fn validate_evidence(reader: &mut impl CheckedRunEvidenceReader, transition: &CheckedRunTransition) -> Result<(), String> {
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let Some(next) = persisted_pending_handoff(&after, &transition.writer.owner)? else { return Ok(()); };
     let Some(proof) = next.replacement.as_ref() else { return Ok(()); };
     if persisted_pending_handoff(&before, &transition.writer.owner)?.as_ref() == Some(&next) { return Ok(()); }

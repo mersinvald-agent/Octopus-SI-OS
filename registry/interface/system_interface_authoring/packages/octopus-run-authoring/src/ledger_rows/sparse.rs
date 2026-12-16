@@ -132,8 +132,7 @@ pub(crate) fn indexed_calls(
         .lock()
         .map_err(|_| "writer proof lock poisoned")?;
     let mut proof = std::mem::take(&mut *cache);
-    if proof.file != Some(id) || proof.edges != edges || proof.limit != limit || proof.upper > upper
-    {
+    if proof.file != Some(id) || proof.edges != edges || proof.limit != limit {
         proof = Proof {
             file: Some(id),
             edges,
@@ -142,11 +141,36 @@ pub(crate) fn indexed_calls(
         };
     }
     let fp = blob_fingerprint(path);
-    if proof.end > end {
+    if proof.end > len || (upper >= proof.upper && proof.end > end) {
         return Err("writer prefix shrank".into());
     }
     if fp.is_none() || fp != proof.fingerprint {
         verify_blocks(&mut file, &proof)?;
+    }
+    // A shorter query is a slice of the certified prefix, not a reason to
+    // project the ledger from zero again. Recheck every selected row and pin.
+    if upper < proof.upper {
+        if end >= proof.end || tail.start_offset >= end || end - tail.start_offset > limit {
+            return Err("invalid historical writer boundary".into());
+        }
+        file.seek(std::io::SeekFrom::Start(tail.start_offset))
+            .map_err(|e| e.to_string())?;
+        let mut row = vec![
+            0;
+            usize::try_from(end - tail.start_offset)
+                .map_err(|_| "writer boundary overflow")?
+        ];
+        file.read_exact(&mut row).map_err(|e| e.to_string())?;
+        if row.last() != Some(&b'\n')
+            || row[..row.len() - 1].contains(&b'\n')
+            || octopus_ledger::decode_durable_movement_route(&row, tail.seq as usize)
+                .map_err(|e| e.to_string())?
+                .seq
+                .0
+                != upper - 1
+        {
+            return Err("historical writer boundary changed".into());
+        }
     }
     let mut hits: Vec<_> = proof.calls.iter().map(|c| c.0).collect();
     if upper > proof.upper {
@@ -197,10 +221,10 @@ pub(crate) fn indexed_calls(
             }
             Ok(())
         })?;
-    } else if end != proof.end {
+    } else if upper == proof.upper && end != proof.end {
         return Err("indexed writer boundary changed".into());
     }
-    for (i, r) in hits.iter().enumerate() {
+    for (i, r) in hits.iter().take_while(|r| r.seq < upper).enumerate() {
         let mut bytes = vec![
             0;
             usize::try_from(r.end_offset - r.start_offset)
@@ -229,12 +253,15 @@ pub(crate) fn indexed_calls(
             .rows
             .validate_writer_metadata(r.seq, &bytes, digest)?;
     }
-    proof.upper = upper;
-    proof.end = end;
+    if upper > proof.upper {
+        proof.upper = upper;
+        proof.end = end;
+    }
     proof.fingerprint = fp;
     let result = proof
         .calls
         .iter()
+        .take_while(|(r, _, _)| r.seq < upper)
         .map(|(r, _, call)| (r.seq, call.clone()))
         .collect();
     if fp.is_none() || fp != blob_fingerprint(path) {

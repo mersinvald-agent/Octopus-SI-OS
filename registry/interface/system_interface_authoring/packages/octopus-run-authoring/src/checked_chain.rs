@@ -1,4 +1,5 @@
 use super::*;
+use ledger_rows::replay::proof;
 
 pub struct CheckedRunEvidence<'a> {
     pub movements_path: &'a Path,
@@ -11,6 +12,8 @@ pub struct CheckedRunEvidence<'a> {
 
 pub trait CheckedRunEvidenceReader {
     fn max_payload_bytes(&self) -> u64;
+    // Optional copy of a derived image, never evidence. Hash checked by the caller.
+    fn derived_image(&self, _hash: &ContentHash) -> Option<Vec<u8>> { None }
     fn capability_payload_proof(
         &mut self,
         _provider: &InterfaceId,
@@ -81,6 +84,7 @@ pub struct FileCheckedRunReader<'a> {
     pub(crate) reader: std::io::BufReader<std::fs::File>,
     pub(crate) next_seq: u64,
     pub(crate) snapshot_bytes: u64,
+    pub(crate) prefix_hash: Option<blake3::Hasher>,
     pub(crate) last_row_hash: Option<ContentHash>,
     pub(crate) provider_context: Option<InterfaceLiftContext>,
 }
@@ -94,7 +98,7 @@ impl<'a> FileCheckedRunReader<'a> {
         let rows = ledger_rows::LedgerRows::shared(evidence.movements_path);
         let file = std::fs::File::open(&evidence.movements_path).map_err(|e| e.to_string())?;
         let ledger = ledger_rows::LedgerFile::of(&file)?;
-        let mut reader = Self { evidence, rows, ledger, reader: std::io::BufReader::new(file), next_seq: 0, snapshot_bytes: 0, last_row_hash: None, provider_context: None };
+        let mut reader = Self { evidence, rows, ledger, reader: std::io::BufReader::new(file), next_seq: 0, snapshot_bytes: 0, prefix_hash: None, last_row_hash: None, provider_context: None };
         if let Some(after_seq) = after_seq {
             if !reader.resume_indexed(after_seq)? && !reader.resume_spotlight(after_seq)? {
                 reader.project_through(after_seq)?;
@@ -222,7 +226,13 @@ impl<'a> FileCheckedRunReader<'a> {
             BoundedLedgerRow::Complete(row) => row,
             BoundedLedgerRow::Partial | BoundedLedgerRow::Eof => return Ok(None),
         };
-        let movement = self.rows.decode_with_grant_if(&row, seq, needs_grant)?;
+        let movement = if let Some(hash) = self.prefix_hash.as_mut() {
+            hash.update(&row);
+            let (projection, _) = self.rows.decoder.decode_projection(&row, seq as usize).map_err(|e| e.to_string())?;
+            if needs_grant(&projection) {
+                self.rows.decoder.decode(&row, seq as usize).map_err(|e| e.to_string())?
+            } else { projection }
+        } else { self.rows.decode_with_grant_if(&row, seq, needs_grant)? };
         if movement.seq.0 != seq { return Err("checked authoring evidence ledger has a sequence gap".into()); }
         self.note(seq, start, &row, &movement)?;
         self.next_seq = seq.checked_add(1).ok_or("checked authoring sequence overflow")?;
@@ -251,6 +261,10 @@ impl CheckedRunEvidenceReader for FileCheckedRunReader<'_> {
         )
     }
     fn max_payload_bytes(&self) -> u64 { self.evidence.max_payload_bytes }
+    fn derived_image(&self, hash: &ContentHash) -> Option<Vec<u8>> {
+        octopus_interfaces::read_artifact_carrier_file_bounded(
+            &self.evidence.blobs_dir.join(hash.to_hex()), self.evidence.max_payload_bytes).ok()
+    }
     fn source_context_snapshot(&mut self, record: &RunRecord, config: &RunAuthoringConfig, source: u64, rebase: &[ArtifactRef]) -> Result<(serde_json::Value, Vec<(ArtifactRef, u64)>), String> {
         source_withdrawal::source_snapshot_from_evidence(self.evidence, self.provider_context.as_ref(), record, config, source, rebase)
     }
@@ -367,6 +381,19 @@ pub(crate) fn checked_run_file_chain_with_reader(
     connection_config: Option<&RunAuthoringConfig>,
     selected_install: Option<&CheckedRunInstall>,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_chain_with_proof_config(reader, path, before, target, after_seq, first_seq, before_seq,
+        writers, selected_reads, connection_config, selected_install, connection_config)
+}
+
+// Source replay must not enable the observed-configuration bridge merely to
+// supply a cache namespace. The second config never participates in admission.
+pub(crate) fn checked_chain_with_proof_config(
+    reader: &mut impl CheckedRunEvidenceReader, path: &Path, before: &[u8], target: CheckedRunTarget<'_>,
+    after_seq: u64, first_seq: u64, before_seq: Option<u64>, writers: &[CheckedRunWriter],
+    selected_reads: &[ArtifactRef],
+    connection_config: Option<&RunAuthoringConfig>,
+    selected_install: Option<&CheckedRunInstall>, proof_config: Option<&RunAuthoringConfig>,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
     let _phase = crate::HandoffTimer::start("checked_run_file_chain_with_reader");
     if connection_config.is_some() && (before_seq.is_some() || !selected_reads.is_empty() || matches!(target, CheckedRunTarget::Observed { .. })) {
         return Err("observed configuration cannot bridge historical or selected-read evidence".into());
@@ -384,7 +411,9 @@ pub(crate) fn checked_run_file_chain_with_reader(
         }
     }
     validate_checked_run_writers(writers)?;
+    let scope = proof::ScopeKey::new(proof_config, path, reader.max_payload_bytes())?;
     struct Candidate {
+        key: Option<ContentHash>,
         writer: CheckedRunWriter,
         call: Movement,
         arguments: FileWriteCallArguments,
@@ -450,10 +479,21 @@ pub(crate) fn checked_run_file_chain_with_reader(
             let call: octopus_tool_handlers::ToolCallArtifact = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
             if call.tool != writer.tool { continue; }
             if call.label.as_deref().is_some_and(|label| label != writer.call_label) { return Err("checked run call label differs from its admitted manifest".into()); }
+            let mut key = None;
             let (arguments, ordered, before) = if call.arguments.get("ordered").is_some() {
                 let ordered: writer_run::OrderedArguments = serde_json::from_value(call.arguments).map_err(|e|e.to_string())?;
                 if !ordered.targets(path) { continue; }
-                let (before, arguments) = ordered.checked_call(writer,&snapshot,path,reader.max_payload_bytes())?;
+                let mut replay = None;
+                if let Some(scope) = &scope {
+                    let k = scope.call_key(writer, &movement, &payload, snapshot_hash)?;
+                    if scope.checked_call(k)? { replay = ordered.replay_patch(reader.max_payload_bytes())?; }
+                    key = Some(k);
+                }
+                let (before, arguments) = if let Some(pair) = replay { pair } else {
+                    let pair = ordered.checked_call(writer,&snapshot,path,reader.max_payload_bytes())?;
+                    if let (Some(scope), Some(k)) = (&scope, key) { scope.remember_call(k)?; }
+                    pair
+                };
                 (arguments,Some(ordered),before)
             } else {
                 if runtime.run != original.id {
@@ -470,7 +510,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
                 return Err("checked run write was not admitted under its exact writer and before snapshot".into());
             }
             let correlation = call.correlation_id.ok_or("checked run write has no immutable correlation")?;
-            if calls.len() >= 1024 || calls.insert((writer.owner.clone(), correlation), Candidate { writer: writer.clone(), call: movement, arguments, ordered, before }).is_some() {
+            if calls.len() >= 1024 || calls.insert((writer.owner.clone(), correlation), Candidate { key, writer: writer.clone(), call: movement, arguments, ordered, before }).is_some() {
                 return Err("checked authoring calls exceed their bound or repeat a correlation".into());
             }
         } else if let Some(writer) = result_writer {
@@ -484,9 +524,25 @@ pub(crate) fn checked_run_file_chain_with_reader(
             };
             if candidate.writer != *writer { return Err("checked run result came from a different declared writer".into()); }
             if let Some(ordered) = &candidate.ordered {
-                let effect = ordered.checked_result(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0)?;
+                let mut image = None;
+                let result_key = candidate.key.map(|k| proof::digest(&(k, &movement, snapshot_hash, ContentHash::of_bytes(&payload)))).transpose()?;
+                if let (Some(scope), Some(key)) = (&scope, result_key) {
+                    if let Some(hash) = scope.applied(key)? {
+                        image = reader.derived_image(&hash).filter(|bytes| ContentHash::of_bytes(bytes) == hash);
+                    }
+                }
+                let effect = if image.is_some() { writer_run::OrderedTargetEffect::Applied } else {
+                    let effect = ordered.checked_result_with_image(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0,&mut image)?;
+                    if let (Some(scope), Some(key), Some(bytes), writer_run::OrderedTargetEffect::Applied) = (&scope, result_key, &image, effect) {
+                        scope.remember_applied(key, bytes)?;
+                    }
+                    effect
+                };
                 if effect == writer_run::OrderedTargetEffect::Refused || writer_run::target_untouched(&result, effect) { continue; }
-                let prospective = apply_run_json_patch(&candidate.before,&candidate.arguments.patch,&candidate.arguments.expected_after_hash, candidate.arguments.json_format)?.into_bytes();
+                let prospective = match image {
+                    Some(bytes) => bytes,
+                    None => apply_run_json_patch(&candidate.before,&candidate.arguments.patch,&candidate.arguments.expected_after_hash, candidate.arguments.json_format)?.into_bytes(),
+                };
                 let mut transition = CheckedRunTransition {writer:candidate.writer,before:candidate.before,after:prospective,call:candidate.call,result:movement,capability_payload:None,foreign:false};
                 capability_amendment::capture_transition_payload(reader, &mut transition)?;
                 if matches!(effect, writer_run::OrderedTargetEffect::Uncertain | writer_run::OrderedTargetEffect::UncertainWriter) {
@@ -494,12 +550,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
                     uncertain.push(transition);
                     continue;
                 }
-                generated_artifacts::validate_generated_transition(reader,&transition)?;
-                input_artifacts::validate_input_transition(reader, &transition)?;
-                validate_verified_input_transition(reader,&transition)?;
-                input_revision::validate_rearm_evidence(reader, &transition, path)?;
-                source_withdrawal::validate_evidence(reader, &transition)?;
-                rejected_final::validate_evidence(reader, &transition)?;
+                proof::prove(scope.as_ref(), reader, &transition, path)?;
                 if transitions.len() >= 1024 { return Err("checked authoring transitions exceed their evidence bound".into()); }
                 transitions.push(transition);
                 continue;
@@ -529,12 +580,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
             let mut transition = CheckedRunTransition { writer: candidate.writer, before: candidate.before, after: prospective, call: candidate.call, result: movement, capability_payload: None, foreign: false };
             capability_amendment::capture_transition_payload(reader, &mut transition)?;
             if transitions.len() >= 1024 { return Err("checked authoring transitions exceed their evidence bound".into()); }
-            generated_artifacts::validate_generated_transition(reader,&transition)?;
-            input_artifacts::validate_input_transition(reader, &transition)?;
-            validate_verified_input_transition(reader, &transition)?;
-            input_revision::validate_rearm_evidence(reader, &transition, path)?;
-            source_withdrawal::validate_evidence(reader, &transition)?;
-            rejected_final::validate_evidence(reader, &transition)?;
+            proof::prove(scope.as_ref(), reader, &transition, path)?;
             transitions.push(transition);
         }
     }
@@ -993,16 +1039,33 @@ pub(crate) fn checked_selected_run_advance_state(
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_selected_run_advance_state_cached(&Default::default(), ctx, path, before, after, after_seq, config)
+}
+
+pub(crate) fn checked_selected_run_advance_state_cached(
+    cache: &ledger_rows::replay::Cache,
+    ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
+    config: &RunAuthoringConfig,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
     if preserves_provider_evidence(before, after, &config.provider_interface)? {
         return Ok(Vec::new());
     }
-    checked_provider_run_advance_state(ctx, path, before, after, after_seq, config)
+    checked_provider_run_advance_state_cached(cache, ctx, path, before, after, after_seq, config)
 }
 
 pub(crate) fn checked_provider_run_advance_state(
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_provider_run_advance_state_cached(&Default::default(), ctx, path, before, after, after_seq, config)
+}
+
+pub(crate) fn checked_provider_run_advance_state_cached(
+    cache: &ledger_rows::replay::Cache,
+    ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
+    config: &RunAuthoringConfig,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    let _scope = cache.enter();
     let mut writers = config.checkpoints.iter().filter_map(|cp| cp.owner_authoring.clone()).collect::<Vec<_>>();
     let provider_writer = CheckedRunWriter {
         owner:config.provider_interface.clone(),source:config.authoring_source_interface.clone(),
@@ -1020,16 +1083,21 @@ pub(crate) fn checked_provider_run_advance_state(
     let scan_start = reader.next_seq;
     let chain = checked_run_file_chain_with_reader(&mut reader, path, before, CheckedRunTarget::Snapshot(after), first, scan_start,
         None, &writers, &[], Some(config), None)?;
+    let _phase = crate::HandoffTimer::start("validate_transitions");
+    let scope = proof::ScopeKey::new(Some(config), path, limits.max_payload_bytes)?.ok_or("missing replay scope")?;
     for transition in &chain {
-        let original = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
-        let next = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
-        if !transition.foreign
-            && payload_artifact_bindings(&original, &config.provider_interface)? != payload_artifact_bindings(&next, &config.provider_interface)?
-            && !(transition.writer == provider_writer && input_revision::is_payload_revision(&original, &next, &config.provider_interface)?) {
-            return Err("checked owner advance changed the exact payload selection".into());
-        }
-        if transition.writer == provider_writer { validate_checked_provider_transition(transition)?; }
-        else { validate_checked_owner_transition(transition)?; }
+        scope.selection(transition, || {
+            let original = cache.parsed(&transition.before)?;
+            let next = cache.parsed(&transition.after)?;
+            if !transition.foreign
+                && payload_artifact_bindings(&original, &config.provider_interface)? != payload_artifact_bindings(&next, &config.provider_interface)?
+                && !(transition.writer == provider_writer && input_revision::is_payload_revision(&original, &next, &config.provider_interface)?) {
+                return Err("checked owner advance changed the exact payload selection".into());
+            }
+            if transition.writer == provider_writer { cache.validate_provider(transition)?; }
+            else { validate_checked_owner_transition(transition)?; }
+            Ok(())
+        })?;
     }
     Ok(chain)
 }
@@ -1184,8 +1252,8 @@ pub fn validate_unchanged_admitted_checkpoint(before: &[u8], after: &[u8], check
 
 pub fn validate_checked_provider_transition(transition: &CheckedRunTransition) -> Result<(), String> {
     if transition.foreign { return foreign_edit::validate(&transition.before, &transition.after); }
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     if before.ee != after.ee { return Err("a run's own writer cannot change its placement".into()); }
     let provider = &transition.writer.owner;
     if result_inputs::definition_transition(transition)? { return Ok(()); }
@@ -1393,8 +1461,8 @@ pub(crate) fn validate_verified_input_transition(reader: &mut impl CheckedRunEvi
         return validate_verified_input_transition(reader, &base);
     }
     result_inputs::validate_checked(reader, transition)?;
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let read = |record: &RunRecord| -> Result<Option<BoundRunAuthoringTopology>, String> {
         record.interface_state.get(&transition.writer.owner).and_then(|state| state.get(RUN_AUTHORING_BINDING))
             .map(|value|serde_json::from_value(value.clone()).map_err(|e|e.to_string())).transpose()
@@ -1441,8 +1509,8 @@ pub(crate) fn validate_verified_input_transition(reader: &mut impl CheckedRunEvi
 
 pub fn validate_checked_owner_transition(transition: &CheckedRunTransition) -> Result<(), String> {
     if transition.foreign { return foreign_edit::validate(&transition.before, &transition.after); }
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     if before.ee != after.ee {
         return Err("a run's own writer cannot change its placement".into());
     }

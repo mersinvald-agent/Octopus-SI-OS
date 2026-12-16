@@ -927,7 +927,7 @@ pub(super) fn validate_rearm_evidence(
     transition: &CheckedRunTransition,
     path: &Path,
 ) -> Result<(), String> {
-    let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
     if !before
         .interface_state
         .get(&transition.writer.owner)
@@ -935,7 +935,7 @@ pub(super) fn validate_rearm_evidence(
     {
         return Ok(());
     }
-    let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let old = topology(&before, &transition.writer.owner)?;
     let next = topology(&after, &transition.writer.owner)?;
     if is_revision(&old, &next) && !active_returns(&before, &replacements(&old, &next)?).is_empty() {

@@ -2338,7 +2338,10 @@ pub async fn prepare_interface_activation_reconciler(
         reconciler.attach_movement_wakes(wakes);
         frontier
     });
+    let boot_timer = std::time::Instant::now();
     reconciler.restore_sleep(frontier)?;
+    let restored = reconciler.cold_sleep.len();
+    let restore_ms = boot_timer.elapsed().as_millis() as u64;
     let _initial_lift_count = match reconciler.reconcile_once().await {
         Ok(count) => count,
         Err(error) => {
@@ -2346,6 +2349,8 @@ pub async fn prepare_interface_activation_reconciler(
             return Err(error.into());
         }
     };
+    tracing::info!(restored, retained=reconciler.cold_sleep.len(), initial_lifts=_initial_lift_count,
+        restore_ms, elapsed_ms=boot_timer.elapsed().as_millis() as u64, "life boot reconciliation");
     let preflight_failures = reconciler
         .failures
         .borrow()
@@ -3084,6 +3089,47 @@ mod interface_life_switch_tests {
         )
         .await;
         lives.stop(reconciler).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_seal_accepts_an_append_but_not_a_rewritten_prefix() {
+        use octopus_ledger::{Endpoint, Lamport, Movement, MovementKind, Seq, TraceId};
+        use std::io::Write;
+        let lives = ShLives::new();
+        std::fs::create_dir_all(lives.home.join("state")).unwrap();
+        let log = lives.durable.join("movements.jsonl");
+        let row = |seq, to| Movement { seq: Seq(seq), lamport: Lamport(seq+1), recorded_at_unix_ms: 0,
+            trace: TraceId("boot".into()), kind: MovementKind::InterfaceOutbound,
+            from: Endpoint::Interface("sender".into()), to: Endpoint::Interface(InterfaceId::new(to)),
+            artifact: None, invocation_metadata: None };
+        let row0 = row(0,"cold0");
+        let old = serde_json::to_string(&row0).unwrap() + "\n";
+        std::fs::write(&log, &old).unwrap();
+        let mut first = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        for n in 0..553 {
+            first.cold_sleep.insert(format!("cold{n}").as_str().into(),
+                cold_sleep::SleepPoint { through: 1, fingerprint: ContentHash::of_bytes(b"fixture") });
+        }
+
+        first.cold_sleep.insert("future".into(),
+            cold_sleep::SleepPoint { through: 2, fingerprint: ContentHash::of_bytes(b"future") });
+        first.boot_routes = Some(cold_sleep::BootRoutes::fixture(&lives.durable, 1));
+        first.remember_sleep().unwrap();
+        let cache = lives.home.join("state/life-clean-stop.json");
+        let saved = std::fs::read(&cache).unwrap();
+        let row1 = row(1,"cold1");
+        writeln!(std::fs::OpenOptions::new().append(true).open(&log).unwrap(), "{}", serde_json::to_string(&row1).unwrap()).unwrap();
+        let mut next = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        next.restore_sleep(Some(BootMovementFrontier::from_movements(&[row0, row1.clone()]))).unwrap();
+        assert_eq!(next.cold_sleep.len(), 552);
+        assert!(!next.cold_sleep.contains_key(&InterfaceId::new("future")));
+        assert!(!next.cold_sleep.contains_key(&InterfaceId::new("cold1")));
+        std::fs::write(cache, saved).unwrap();
+        std::fs::write(log, format!("{}\n{}\n", serde_json::to_string(&row(0,"cold9")).unwrap(), serde_json::to_string(&row1).unwrap())).unwrap();
+        let mut changed = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        changed.restore_sleep(Some(BootMovementFrontier::from_movements(&[row(0,"cold9"), row1]))).unwrap();
+        assert!(changed.cold_sleep.is_empty());
     }
 
     #[cfg(unix)]
