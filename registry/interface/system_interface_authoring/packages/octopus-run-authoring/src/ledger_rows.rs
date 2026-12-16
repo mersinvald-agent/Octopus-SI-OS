@@ -1,3 +1,5 @@
+mod sparse;
+pub(crate) use sparse::indexed_calls;
 use super::*;
 use std::sync::OnceLock;
 
@@ -238,6 +240,7 @@ struct RowState {
 type Grants = (HashMap<ContentHash, (BlobFingerprint, Arc<octopus_ledger::GrantProjection>)>, std::collections::VecDeque<ContentHash>);
 
 pub(crate) struct LedgerRows {
+    sparse: Mutex<sparse::Proof>,
     pub(crate) decoder: DurableMovementDecoder,
     metadata_dir: PathBuf,
     grants: Mutex<Grants>,
@@ -250,6 +253,7 @@ impl LedgerRows {
         let metadata_dir = movements_path.parent().filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new(".")).join("metadata");
         Arc::new(Self {
+            sparse: Mutex::default(),
             decoder: DurableMovementDecoder::for_log(movements_path), metadata_dir,
             writer_metadata: Mutex::new(HashMap::new()),
             grants: Mutex::new(Grants::default()), state: Mutex::new(RowState::default()),

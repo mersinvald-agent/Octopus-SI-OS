@@ -1,5 +1,8 @@
+mod common;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    common::install_handoff_diagnostics();
     let result = match octopus_provider_codex::doctor_requested() {
         Ok(true) => octopus_provider_codex::doctor_opencodex_interface(),
         Ok(false) => {

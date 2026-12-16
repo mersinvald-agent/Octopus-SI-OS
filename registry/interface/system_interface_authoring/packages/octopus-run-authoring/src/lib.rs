@@ -39,7 +39,7 @@ impl Drop for HandoffTimer {
     fn drop(&mut self) {
         let elapsed = self.1.elapsed();
         if elapsed >= Duration::from_millis(200) {
-            tracing::warn!(phase = self.0, elapsed_ms = elapsed.as_millis() as u64, "slow provider handoff");
+            tracing::warn!(target: "octopus_run_authoring::handoff", phase = self.0, elapsed_ms = elapsed.as_millis() as u64, "slow provider handoff");
         }
     }
 }

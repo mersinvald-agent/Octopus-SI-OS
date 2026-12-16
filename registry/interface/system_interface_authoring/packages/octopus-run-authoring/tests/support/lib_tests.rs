@@ -6668,3 +6668,60 @@ fn selected_retained_delivery_cost() {
     };
     println!("retained delivery: {count} rows in {} ms", started.elapsed().as_millis());
 }
+
+    #[test]
+    fn sparse_index_cannot_hide_detached_writers_or_reuse_changed_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movements.jsonl");
+        let db = dir.path().join("ledger-index.sqlite");
+        let writer = CheckedRunWriter {
+            owner: "provider".into(), source: "writer".into(), door: "door".into(),
+            tool: "write".into(), call_label: "tool.call".into(), result_label: "write.result".into(),
+        };
+        let mut rows = vec![ledger_row(0), ledger_row(1), ledger_row(2)];
+        for n in [1, 2] {
+            rows[n].kind = MovementKind::InterfaceOutbound;
+            rows[n].from = Endpoint::Interface(writer.source.clone());
+            rows[n].to = Endpoint::Interface(writer.door.clone());
+        }
+        let mut bytes = Vec::new();
+        let mut ranges = Vec::new();
+        for row in &rows {
+            let start = bytes.len() as u64;
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+            ranges.push((start, bytes.len() as u64));
+        }
+        let end = bytes.len() as u64;
+        let mut bad = rows.clone();
+        bad[1].from = Endpoint::Interface("hidden".into());
+        LedgerSqliteIndex::open(&db).unwrap().ingest_from(&SnapshotMovementLog {
+            rows: bad, durable_end_offset: end, row_ranges: ranges.clone(),
+        }).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut evidence = CheckedRunEvidence {
+            movements_path: &path, ledger_index_path: &db, blobs_dir: dir.path(),
+            max_control_frame_bytes: 4096, max_manifest_bytes: 4096, max_payload_bytes: 4096,
+        };
+        let probe = |ev: &CheckedRunEvidence<'_>, upper| {
+            let reader = FileCheckedRunReader::open(ev, None).unwrap();
+            ledger_rows::indexed_calls(&reader, std::slice::from_ref(&writer), upper)
+                .map(|calls| calls.map(|calls| calls.into_iter().map(|(seq, _)| seq).collect::<Vec<_>>()))
+        };
+        assert!(probe(&evidence, 3).is_err());
+        let valid = dir.path().join("good.sqlite");
+        let cut = ranges[1].1 as usize;
+        LedgerSqliteIndex::open(&valid).unwrap().ingest_from(&SnapshotMovementLog {
+            rows, durable_end_offset: end, row_ranges: ranges,
+        }).unwrap();
+        evidence.ledger_index_path = &valid;
+        std::fs::write(&path, &bytes[..cut]).unwrap();
+        assert_eq!(probe(&evidence, 2).unwrap(), None); // SQLite is ahead
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(probe(&evidence, 2).unwrap(), Some(vec![1]));
+        assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
+        assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
+        bytes[0] = b'!';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(probe(&evidence, 3).is_err());
+    }

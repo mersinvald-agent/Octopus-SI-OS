@@ -869,8 +869,32 @@ pub(crate) fn observed_run_evidence_start(
         if index.progress().is_ok_and(|progress| progress.watermark >= upper) {
             if let Ok(Some(rows)) = index.movement_rows_touching_run(record.id.as_str(), 0, upper) {
                 let mut earliest = None;
+                // One descriptor for the whole observation, not a SQLite reopen
+                // (and decoding the previous row) for every historical hit.
+                let (mut file, _, length) = ledger_rows::LedgerFile::open(evidence.movements_path)?;
+                let decoder = DurableMovementDecoder::for_log(evidence.movements_path);
+                let mut bytes = Vec::new();
+                let mut next = length;
                 for indexed in rows.iter().rev() {
-                    let row = generated_artifacts::read_movement(evidence, indexed.seq)?;
+                    let size = indexed.end_offset.checked_sub(indexed.start_offset)
+                        .filter(|n| *n > 0 && *n <= evidence.max_control_frame_bytes)
+                        .ok_or("invalid run observation size")?;
+                    if indexed.end_offset > next || indexed.seq >= upper {
+                        return Err("overlapping run observations".into());
+                    }
+                    next = indexed.start_offset;
+                    file.seek(std::io::SeekFrom::Start(next.saturating_sub(1))).map_err(|e| e.to_string())?;
+                    if next != 0 {
+                        let mut boundary = [0];
+                        file.read_exact(&mut boundary).map_err(|e| e.to_string())?;
+                        if boundary != [b'\n'] { return Err("unaligned run observation".into()); }
+                    }
+                    bytes.resize(usize::try_from(size).map_err(|_| "run observation overflow")?, 0);
+                    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                    let line = bytes.strip_suffix(b"\n").ok_or("incomplete run observation")?;
+                    if line.contains(&b'\n') { return Err("multiple rows in run observation".into()); }
+                    let row = decoder.decode(line, indexed.seq as usize).map_err(|e| e.to_string())?;
+                    if row.seq.0 != indexed.seq { return Err("run observation sequence mismatch".into()); }
                     match snapshot(&row) {
                         Some(current) if current == hash => earliest = Some(row.seq.0),
                         Some(_) if earliest.is_some() => break,
@@ -934,10 +958,15 @@ pub(crate) fn concurrent_writer_evidence_start(
     let upper = first.checked_add(1).ok_or("checked writer evidence interval overflow")?;
     let mut reader = FileCheckedRunReader::open(evidence, None)?;
     // Detached writers pin their own run, so a target-run filter would hide branches.
-    let mut prefix = ledger_rows::outbound_prefix(evidence, upper)?;
-    let candidates = prefix.writer_sequences(writers)?;
-    for seq in candidates {
-        let row = prefix.verified_writer(seq)?;
+    let calls = if let Some(calls) = ledger_rows::indexed_calls(&reader, writers, upper)? {
+        calls
+    } else {
+        let mut prefix = ledger_rows::outbound_prefix(evidence, upper)?;
+        if prefix.available < upper { return Err("checked writer evidence interval is incomplete".into()); }
+        prefix.writer_sequences(writers)?.into_iter().map(|seq|
+            prefix.verified_writer(seq).map(|row| (seq, row))).collect::<Result<Vec<_>, _>>()?
+    };
+    for (seq, row) in calls {
         let writer = writers.iter().find(|writer| row.writes_through(writer)).ok_or("indexed writer call lost its declared writer")?;
         if let Some(artifact) = row.artifact.as_ref() {
             if ledger_rows::writer_call_excluded(evidence, artifact, writer, &before_hash)? { continue; }
@@ -946,7 +975,6 @@ pub(crate) fn concurrent_writer_evidence_start(
             return seq.checked_sub(1).ok_or("observed writer call has no earlier evidence boundary".into());
         }
     }
-    if prefix.available < upper { return Err("checked writer evidence interval is incomplete".into()); }
     Ok(first)
 }
 
