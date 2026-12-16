@@ -4,6 +4,7 @@ pub(crate) async fn codex_life(
     ctx: InterfaceLiftContext,
     expectation: ProviderLifeExpectation,
 ) -> Result<(), String> {
+    let timer = octopus_run_authoring::HandoffTimer::start("life_open");
     crate::handler::bind_emitted_payload_limit(ctx.required_host_io_limits()?.max_payload_bytes)?;
     let descriptor = load_own_descriptor(&ctx)?;
     let connection_mode = validate_provider_descriptor_contract(&descriptor, expectation)?;
@@ -66,11 +67,15 @@ pub(crate) async fn codex_life(
     let active_controls = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
     let control_gates = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
     let interrupted_effects = InterruptedEffectArbiter::new(ctx.clone());
+    drop(timer);
+    let timer = octopus_run_authoring::HandoffTimer::start("boot_catch_up");
     let mut deferred_turns = load_deferred_provider_turns(&ctx, &descriptor)?;
     // Keep the local cold scan inside the lifecycle's bounded waking phase.
     // Later handoff recovery may await writer lives, so it follows readiness.
     handoff_session.prepare_recovery()?;
+    drop(timer);
     ctx.signal_ready().await?;
+    let timer = octopus_run_authoring::HandoffTimer::start("boot_consumed");
     restore_consumed_provider_inputs(
         &ctx,
         &descriptor,
@@ -80,8 +85,11 @@ pub(crate) async fn codex_life(
         reader.next_seq(),
     )
     .await?;
+    drop(timer);
+    let timer = octopus_run_authoring::HandoffTimer::start("boot_completed");
     let committed_awaited_results = Box::pin(restore_completed_provider_sources(&ctx, &descriptor, &handoff_session,
         &runtime_auth, &mut driver, &active_controls, &interrupted_effects, reader.next_seq())).await?;
+    drop(timer);
     let mut control_task =
         tokio_util::task::AbortOnDropHandle::new(tokio::spawn(Box::pin(control_reader_life(
             ctx.clone(), descriptor.clone(), handoff_session.clone(), active_controls.clone(),

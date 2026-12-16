@@ -1,3 +1,4 @@
+pub(crate) mod replay;
 mod sparse;
 pub(crate) use sparse::indexed_calls;
 use super::*;

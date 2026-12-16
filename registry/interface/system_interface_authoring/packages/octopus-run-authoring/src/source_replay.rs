@@ -60,6 +60,7 @@ impl ProviderOutputHandoff {
             .filter_map(|checkpoint| checkpoint.owner_authoring.clone()).collect::<Vec<_>>();
         writers.push(provider_writer.clone());
         let writers = declared_writer_closure(&original, writers)?;
+        let _scope = self.session.replay.enter();
         let evidence = CheckedRunEvidence {
             movements_path: &self.ctx.movements_path,
             ledger_index_path: &self.ctx.ledger_index_path,
@@ -72,8 +73,8 @@ impl ProviderOutputHandoff {
             let start = concurrent_writer_evidence_start(&evidence, &self.run_path, &original, &before, sequence, &writers)?;
             let mut reader = FileCheckedRunReader::open(&evidence, Some(start))?.with_provider_context(&self.ctx);
             let scan_start = reader.next_sequence();
-            let chain = checked_run_file_chain_with_reader(&mut reader, &self.run_path, &before,
-                CheckedRunTarget::Snapshot(current_bytes), start, scan_start, None, &writers, &[], None, None)?;
+            let chain = checked_chain::checked_chain_with_proof_config(&mut reader, &self.run_path, &before,
+                CheckedRunTarget::Snapshot(current_bytes), start, scan_start, None, &writers, &[], None, None, Some(&self.config))?;
             let mut previous = persisted_pending_handoff(&original, &self.config.provider_interface)?;
             let mut sources = BTreeMap::new();
             if let Some(prior) = &previous {
@@ -84,11 +85,11 @@ impl ProviderOutputHandoff {
             }
             for transition in &chain {
                 if transition.writer == provider_writer {
-                    validate_checked_provider_transition(transition)?;
+                    self.session.replay.validate_provider(transition)?;
                 } else {
                     validate_checked_owner_transition(transition)?;
                 }
-                let record = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+                let record = self.session.replay.parsed(&transition.after)?;
                 let next = persisted_pending_handoff(&record, &self.config.provider_interface)?;
                 if previous == next { continue; }
                 let next = next.ok_or("completed input chain lost its pending handoff")?;
@@ -195,6 +196,7 @@ impl ProviderOutputHandoff {
             .filter_map(|checkpoint| checkpoint.owner_authoring.clone()).collect::<Vec<_>>();
         writers.push(provider_writer.clone());
         let writers = declared_writer_closure(&original, writers)?;
+        let _scope = self.session.replay.enter();
         let limits = self.ctx.required_host_io_limits()?;
         let evidence = CheckedRunEvidence {
             movements_path: &self.ctx.movements_path,
@@ -208,8 +210,8 @@ impl ProviderOutputHandoff {
             let start = concurrent_writer_evidence_start(&evidence, &self.run_path, &original, &before, self.source_movement_seq, &writers)?;
             let mut reader = FileCheckedRunReader::open(&evidence, Some(start))?.with_provider_context(&self.ctx);
             let scan_start = reader.next_sequence();
-            checked_run_file_chain_with_reader(&mut reader, &self.run_path, &before,
-                CheckedRunTarget::Snapshot(current), start, scan_start, None, &writers, &[], None, None)
+            checked_chain::checked_chain_with_proof_config(&mut reader, &self.run_path, &before,
+                CheckedRunTarget::Snapshot(current), start, scan_start, None, &writers, &[], None, None, Some(&self.config))
         }).map_err(String::from)?;
         if chain.is_empty() {
             return Err("overtaken provider source has no checked authoring chain".into());
@@ -220,11 +222,11 @@ impl ProviderOutputHandoff {
         let mut earlier_sources = BTreeMap::new();
         for transition in &chain {
             if transition.writer == provider_writer {
-                validate_checked_provider_transition(transition)?;
+                self.session.replay.validate_provider(transition)?;
             } else {
                 validate_checked_owner_transition(transition)?;
             }
-            let record = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+            let record = self.session.replay.parsed(&transition.after)?;
             let next = persisted_pending_handoff(&record, &self.config.provider_interface)?
                 .ok_or("checked source replay lost its pending handoff")?;
             if let Some(previous) = previous.as_ref() {

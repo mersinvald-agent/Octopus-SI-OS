@@ -1,4 +1,5 @@
 mod result_transit;
+mod checkpoint;
 pub(super) use result_transit::checked_standing_result_advance;
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -1033,6 +1034,18 @@ impl OrderedArguments {
         self.writes.get(1).is_some_and(|entry| same_write_path(entry.path(), path))
     }
 
+    // Only for an exact call payload already proven in this session. Recreate
+    // arguments from the admitted bytes, never from a cached patch or record.
+    pub(super) fn replay_patch(&self, maximum: u64) -> Result<Option<(Vec<u8>, FileWriteCallArguments)>, String> {
+        let Some(OrderedEntry::Patch(entry)) = self.writes.get(1) else { return Ok(None); };
+        let before = entry.expected_before_content.decode(&entry.expected_before_hash, &mut DecodeBudget::new(maximum)?)?;
+        Ok(Some((before.into_bytes(), FileWriteCallArguments {
+            path: entry.path.clone(), patch: entry.patch.clone(),
+            expected_before_hash: entry.expected_before_hash.clone(), expected_after_hash: entry.expected_after_hash.clone(),
+            json_format: entry.json_format,
+        })))
+    }
+
     pub fn checked_call(
         &self,
         writer: &CheckedRunWriter,
@@ -1095,7 +1108,8 @@ impl OrderedArguments {
             expected_after_hash: edit.after_hash(),
             json_format: edit.json_format(),
         };
-        if apply_run_json_patch(&before, &arguments.patch, &arguments.expected_after_hash, arguments.json_format)?
+        if matches!(edit, OrderedEntry::Content(_))
+            && apply_run_json_patch(&before, &arguments.patch, &arguments.expected_after_hash, arguments.json_format)?
             != edit_content
         {
             return Err("ordered call target is not the exact canonical patched JSON".into());
@@ -1111,6 +1125,19 @@ impl OrderedArguments {
         result: &ToolResultArtifact,
         max_payload_bytes: u64,
         call_seq: u64,
+    ) -> Result<OrderedTargetEffect, String> {
+        self.checked_result_with_image(writer, metadata, snapshot, result, max_payload_bytes, call_seq, &mut None)
+    }
+
+    pub(super) fn checked_result_with_image(
+        &self,
+        writer: &CheckedRunWriter,
+        metadata: &InvocationMetadata,
+        snapshot: &[u8],
+        result: &ToolResultArtifact,
+        max_payload_bytes: u64,
+        call_seq: u64,
+        image: &mut Option<Vec<u8>>,
     ) -> Result<OrderedTargetEffect, String> {
         let [advance, edit] = self.writes.as_slice() else {
             return Err("ordered result lost its two exact writes".into());
@@ -1239,7 +1266,10 @@ impl OrderedArguments {
             };
         }
         match body.writes[1].outcome.as_str() {
-            "applied" if result.ok => Ok(OrderedTargetEffect::Applied),
+            "applied" if result.ok => {
+                *image = Some(decoded.into_iter().last().unwrap().1.into_bytes());
+                Ok(OrderedTargetEffect::Applied)
+            },
             "refused" if !result.ok && body.writes[1].error.is_some() => Ok(OrderedTargetEffect::Refused),
             "uncertain" if !result.ok && body.writes[1].error.is_some() => Ok(OrderedTargetEffect::Uncertain),
             _ => Err("ordered target write has no exact outcome".into()),
@@ -1283,7 +1313,7 @@ pub(super) fn untouched_refusal(result: &ToolResultArtifact) -> Option<String> {
         .map(|error| format!("{}: {}", error.code, error.message))).flatten())
 }
 
-#[derive(Clone)]
+#[derive(Clone,Serialize,Deserialize)]
 struct UnresolvedTarget {
     seq: u64,
     args: OrderedArguments,
@@ -1292,7 +1322,7 @@ struct UnresolvedTarget {
     writer_advanced: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone,Serialize,Deserialize)]
 pub(super) struct WriterHistory {
     binding: WriterRunBinding,
     next_seq: u64,
@@ -1342,7 +1372,18 @@ fn with_history<T>(
     config: &RunAuthoringConfig,
     select: impl FnOnce(&WriterHistory) -> T,
 ) -> Result<T, String> {
+    fold_history(ctx,cache,config,select,None)
+}
+
+fn fold_history<T>(
+    ctx: &InterfaceLiftContext,
+    cache: &Mutex<BTreeMap<RunId, WriterHistory>>,
+    config: &RunAuthoringConfig,
+    select: impl FnOnce(&WriterHistory) -> T,
+    mut capture: Option<&mut checkpoint::Capture>,
+) -> Result<T, String> {
     let binding = config.writer_run.as_ref().ok_or("writer Run not selected")?;
+    let _phase = crate::HandoffTimer::start("writer_history");
     let mut cache = cache.lock().map_err(|_| "writer evidence cache poisoned")?;
     let mut current = match cache.remove(&binding.run) {
         Some(saved) => saved,
@@ -1408,9 +1449,17 @@ fn with_history<T>(
     }
     let mut last_start = None;
     let declared = writer(config)?;
-    let mut indexed = reader.indexed_outbound_edges(&[
-        (&declared.source, &declared.door), (&declared.door, &declared.owner),
-    ])?;
+    let mut indexed = if let Some(cap) = &capture {
+        reader.prefix_hash = Some(cap.hasher.clone());
+        None
+    } else {
+        reader.indexed_outbound_edges(&[
+            (&declared.source, &declared.door), (&declared.door, &declared.owner),
+        ])?
+    };
+    // Synchronous session-local parse sharing for the detached writer fold.
+    let parsed = ledger_rows::replay::Cache::default();
+    let _scope = parsed.enter();
     let target_path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
         .map_err(|e| e.to_string())?
         .join(format!("{}.json", config.run));
@@ -1458,6 +1507,7 @@ fn with_history<T>(
         if runtime.run != binding.run {
             continue;
         }
+        if let Some(cap) = &mut capture { cap.edge(seq, start, &movement)?; }
         current.row_hashes.insert(seq, reader.last_row_hash.ok_or("writer row lost its checked bytes")?);
         if current.row_hashes.len() > 4096 { current.row_hashes.pop_first(); }
         let reference = movement
@@ -1490,6 +1540,7 @@ fn with_history<T>(
             let (before, _) = args.checked_call(&declared, &snapshot, &target_path, limits.max_payload_bytes)?;
             if current.unresolved.is_some() {
                 let observed = ContentHash::of_bytes(&before).to_hex();
+                if capture.is_some() { return Err("uncertain writer needs full live resolution".into()); }
                 resolve_target_attempt(&mut current, &mut reader, &declared, &target_path, &config.provider_interface, limits.max_payload_bytes, &observed, Some(&snapshot))?;
             }
             if snapshot != current.current && !preserves_writer_execution(&current.current, &snapshot, &config.provider_interface)? {
@@ -1557,7 +1608,9 @@ fn with_history<T>(
             {
                 return Err("writer result correlation or label differs".into());
             }
-            let effect = args.checked_result(&declared, metadata, &snapshot, &result, limits.max_payload_bytes, call.seq.0)?;
+            let mut image = None;
+            let effect = args.checked_result_with_image(&declared, metadata, &snapshot, &result,
+                limits.max_payload_bytes, call.seq.0, &mut image)?;
             current.receipts.insert(seq, result_transit::stamp(&movement)?);
             if current.receipts.len() > 2048 { current.receipts.pop_first(); }
             current.result_calls.insert(movement.seq.0, call.artifact.clone().ok_or("writer call has no retained artifact")?);
@@ -1573,11 +1626,19 @@ fn with_history<T>(
             if matches!(effect, OrderedTargetEffect::Uncertain | OrderedTargetEffect::UncertainWriter) {
                 current.unresolved = Some(attempt);
             } else {
-                settle_target_attempt(&mut current, &mut reader, &declared, &target_path, limits.max_payload_bytes, attempt, effect, true)?;
+                if let Some(cap) = &mut capture {
+                    let call_seq = attempt.call.seq.0;
+                    let mut trace = ledger_rows::replay::proof::Trace { inner: &mut reader, reads: Some(Vec::new()) };
+                    settle_target_attempt(&mut current, &mut trace, &declared, &target_path, limits.max_payload_bytes, attempt, effect, true, image)?;
+                    cap.extend(trace, call_seq, seq, current.result_links.contains_key(&call_seq));
+                } else {
+                    settle_target_attempt(&mut current, &mut reader, &declared, &target_path, limits.max_payload_bytes, attempt, effect, true, image)?;
+                }
             }
         }
     }
     if current.unresolved.is_some() {
+        if capture.is_some() { return Err("unresolved writer needs full live resolution".into()); }
         let observed = ContentHash::of_bytes(&std::fs::read(&target_path).map_err(|e| e.to_string())?).to_hex();
         resolve_target_attempt(&mut current, &mut reader, &declared, &target_path, &config.provider_interface, limits.max_payload_bytes, &observed, None)?;
     }
@@ -1597,6 +1658,7 @@ fn with_history<T>(
             ContentHash::of_bytes(&row),
         ));
     }
+    if let Some(cap) = capture { cap.hasher = reader.prefix_hash.take().ok_or("missing writer checkpoint prefix")?; }
     let selected = select(&current);
     cache.insert(binding.run.clone(), current);
     Ok(selected)
@@ -1611,6 +1673,7 @@ fn settle_target_attempt(
     attempt: UnresolvedTarget,
     effect: OrderedTargetEffect,
     definite: bool,
+    image: Option<Vec<u8>>,
 ) -> Result<(), String> {
     let UnresolvedTarget { seq, args, call, result, .. } = attempt;
     let call_seq = call.seq.0;
@@ -1624,20 +1687,19 @@ fn settle_target_attempt(
         let mut transition = CheckedRunTransition {
             writer: declared.clone(),
             before: args.writes[1].before(maximum)?.into_bytes(),
-            after: args.writes[1].content(maximum)?.into_bytes(),
+            // Ordered receipt verification already reconstructed the target.
+            // Indeterminate readback has no such image and uses the full path.
+            after: match image {
+                Some(bytes) if ContentHash::of_bytes(&bytes).to_hex() == hash => bytes,
+                Some(_) => return Err("writer postimage differs from exact receipt".into()),
+                None => args.writes[1].content(maximum)?.into_bytes(),
+            },
             call,
             result,
             capability_payload: None,
             foreign: false,
         };
-        capability_amendment::capture_transition_payload(reader, &mut transition)?;
-        validate_checked_owner_transition(&transition)?;
-        generated_artifacts::validate_generated_transition(reader, &transition)?;
-        validate_verified_input_transition(reader, &transition)?;
-        input_revision::validate_rearm_evidence(reader, &transition, target_path)?;
-        // The extra proof is optional for an ordinary writer receipt. If it is
-        // unavailable, result transit must run the full selected-chain checker.
-        if let Some(link) = definite.then(|| result_transit::plain_link(reader, &transition, &hash).ok().flatten()).flatten() {
+        if let Some(link) = check_settlement(reader, &mut transition, target_path, &hash, definite)? {
             current.result_links.insert(call_seq, link);
             if current.result_links.len() > 2048 { current.result_links.pop_first(); }
         }
@@ -1648,6 +1710,19 @@ fn settle_target_attempt(
         return Err("writer repeated an already resolved target attempt".into());
     }
     Ok(())
+}
+
+fn check_settlement(
+    reader: &mut impl CheckedRunEvidenceReader, transition: &mut CheckedRunTransition,
+    target_path: &Path, hash: &str, definite: bool,
+) -> Result<Option<result_transit::Link>, String> {
+    capability_amendment::capture_transition_payload(reader, transition)?;
+    validate_checked_owner_transition(transition)?;
+    generated_artifacts::validate_generated_transition(reader, transition)?;
+    validate_verified_input_transition(reader, transition)?;
+    input_revision::validate_rearm_evidence(reader, transition, target_path)?;
+    // An unavailable optional link always falls back to the full chain.
+    Ok(definite.then(|| result_transit::plain_link(reader, transition, hash).ok().flatten()).flatten())
 }
 
 fn resolve_target_attempt(
@@ -1676,7 +1751,7 @@ fn resolve_target_attempt(
         }
     }
     if observed == after {
-        return settle_target_attempt(current, reader, declared, target_path, maximum, attempt, OrderedTargetEffect::Applied, false);
+        return settle_target_attempt(current, reader, declared, target_path, maximum, attempt, OrderedTargetEffect::Applied, false, None);
     }
     if observed != before {
         return Err("ordered target effect remains uncertain; its target moved to content neither attempt state proves".into());

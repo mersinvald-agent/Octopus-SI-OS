@@ -15,11 +15,9 @@ impl ProviderOutputHandoff {
             if let Some(sequence) = requested {
                 candidates.insert(sequence, None);
             } else {
-                let mut seeds = vec![current_record.clone()];
-                for transition in observed_chain {
-                    seeds.push(RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?);
-                    seeds.push(RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?);
-                }
+                let rows = &self.session.replay;
+                let seeds = std::iter::once(Ok(Arc::new(current_record.clone())))
+                    .chain(observed_chain.iter().flat_map(|t| [&t.before, &t.after]).map(|bytes| rows.parsed(bytes)));
                 let has_source = {
                     let mut index = self.session.index()?;
                     index.catch_up()?;
@@ -29,11 +27,12 @@ impl ProviderOutputHandoff {
                             && rows.iter().any(|row| row.seq == self.source_movement_seq)
                     })
                 };
-                if has_source {
+                let source_record = if has_source {
                     let (_, source) = self.session.index()?.exact_provider_source_outbound(&self.config.run, &self.config.provider_interface, self.source_movement_seq)?;
-                    seeds.push(indexed_source_run_record(&self.ctx, &source, self.source_movement_seq)?);
-                }
-                for record in seeds {
+                    Some(Ok(Arc::new(indexed_source_run_record(&self.ctx, &source, self.source_movement_seq)?)))
+                } else { None };
+                for record in seeds.chain(source_record) {
+                    let record = record?;
                     if record.id != current_record.id {
                         return Err("failed context history changed run scope".into());
                     }
@@ -82,7 +81,7 @@ impl ProviderOutputHandoff {
                     return Err("failed context source has no exact pinned input contract".into());
                 }
                 if !templates[0].include_context { continue; }
-                let chain = checked_provider_run_advance_state(
+                let chain = checked_provider_run_advance_state_cached(&self.session.replay,
                     &self.ctx, &self.run_path, &before, current, sequence, &config,
                 )?;
                 let mut terminal = None;
@@ -229,6 +228,8 @@ impl ProviderOutputHandoff {
         chain: &[CheckedRunTransition],
         current: &[u8],
     ) -> Result<ContextPublications, String> {
+        let _phase = crate::HandoffTimer::start("context_publications");
+        let _scope = self.session.replay.enter();
         let mut publications = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let profile = RunAuthoringProfile {
@@ -236,9 +237,9 @@ impl ProviderOutputHandoff {
             file_write_label: self.config.file_write_label.clone(),
             file_write_result_label: self.config.file_write_result_label.clone(),
         };
+        let rows = &self.session.replay;
         for transition in chain {
-            let authored = RunRecord::from_bytes(&transition.after)
-                .map_err(|error| error.to_string())?;
+            let authored = rows.parsed(&transition.after)?;
             let Some(persisted) = persisted_pending_handoff(&authored, &self.config.provider_interface)? else {
                 continue;
             };

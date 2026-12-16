@@ -34,9 +34,9 @@ pub fn read_bindings(record: &RunRecord, owner: &InterfaceId, context: Vec<Artif
 }
 
 pub fn validate_input_transition(reader: &mut impl CheckedRunEvidenceReader, transition: &CheckedRunTransition) -> Result<(), String> {
-    let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let sources = selections(&after, &transition.writer.owner)?;
-    let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
     let prior = selections(&before, &transition.writer.owner)?;
     if !sources.starts_with(&prior) || sources.len() > prior.len() + 1 {
         return Err("input artifact bindings must retain their exact admitted prefix".into());
@@ -115,7 +115,7 @@ fn validate_source(reader: &mut impl CheckedRunEvidenceReader, transition: &Chec
     }
     let owner = &transition.writer.owner;
     checked_source(reader, after, owner, source)?;
-    let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
     let templates = before.interface_state.iter().filter_map(|(provider, state)| state.get(RUN_AUTHORING_BINDING).map(|value| (provider, value)))
         .map(|(provider, value)| serde_json::from_value::<BoundRunAuthoringTopology>(value.clone()).map(|topology| (provider, topology)).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;

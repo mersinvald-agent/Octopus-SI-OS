@@ -421,8 +421,8 @@ fn definition_transition_between(
 ) -> Result<bool, String> {
     let original = before;
     let replacement = after;
-    let before = RunRecord::from_bytes(before).map_err(|error| error.to_string())?;
-    let after = RunRecord::from_bytes(after).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(before)?;
+    let after = crate::ledger_rows::replay::record(after)?;
     let Some(value) = before
         .interface_state
         .get(&writer.owner)
@@ -1153,8 +1153,8 @@ pub(super) fn validate_checked(
     if definition_transition(transition)? {
         return Ok(());
     }
-    let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let Some(value) = before
         .interface_state
         .get(&transition.writer.owner)
@@ -1291,47 +1291,27 @@ fn validate_snapshot_publication(
             content: ContentHash::from_hex(&item.artifact_content_hash)
                 .ok_or("result continuation snapshot has no exact pending content")?,
         };
-        let mut payload = reader.pending_output_payload(
+        let payload = reader.pending_output_payload(
             &config.provider_interface,
             &source,
             &item.manifest_relative_path,
         )?;
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
-        if value.get(SESSION_CONTEXT_FIELD).is_none() {
+        let Some(mut coverage) = crate::ledger_rows::replay::coverage(&payload, &config.provider_interface)? else {
             continue;
-        }
+        };
         snapshot_found = true;
         let mut included = BTreeSet::new();
         let mut seen = BTreeSet::from([artifact_ref_key(&source)]);
         loop {
-            let snapshot: SessionContextSnapshot = serde_json::from_value(
-                value
-                    .get(SESSION_CONTEXT_FIELD)
-                    .ok_or("result continuation snapshot parent has no context")?
-                    .clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            validate_session_snapshot(
-                &snapshot,
-                "result continuation",
-                &config.provider_interface,
-            )?;
-            included.extend(
-                snapshot
-                    .artifacts
-                    .iter()
-                    .map(|entry| entry.source_artifact.id.clone()),
-            );
-            let Some(parent) = snapshot.parent else {
-                break;
-            };
-            if !seen.insert(artifact_ref_key(&parent)) {
+            included.extend(coverage.included.iter().cloned());
+            let Some(parent) = coverage.parent.as_ref() else { break; };
+            if !seen.insert(artifact_ref_key(parent)) {
                 return Err("result continuation snapshot has cyclic parents".into());
             }
             included.insert(parent.id.clone());
-            payload = reader.artifact(&parent)?.1;
-            value = serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
+            let payload = reader.artifact(parent)?.1;
+            coverage = crate::ledger_rows::replay::coverage(&payload, &config.provider_interface)?
+                .ok_or("result continuation snapshot parent has no context")?;
         }
         if displaced.iter().any(|id| !included.contains(id)) {
             return Err(

@@ -194,6 +194,7 @@ struct OneShotProgressIdentity {
 
 #[derive(Clone)]
 pub struct ProviderHandoffSession {
+    replay: Arc<ledger_rows::replay::Cache>,
     interface: InterfaceId,
     movements_path: PathBuf,
     evidence: Arc<Mutex<ProviderLedgerEvidenceIndex>>,

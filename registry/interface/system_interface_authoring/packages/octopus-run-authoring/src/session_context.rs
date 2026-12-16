@@ -538,55 +538,37 @@ pub fn resolve_session_snapshot_chain(
     session_snapshot_labels: &BTreeSet<String>,
     provider: &InterfaceId,
 ) -> Result<Vec<SessionContextArtifact>, String> {
+    let carrier = decode_session_snapshot_carrier(
+        head, head_payload, None, session_snapshot_labels, provider,
+    )?;
+    let mut seen = BTreeSet::from([artifact_ref_key(head)]);
+    let mut parent = carrier.snapshot.parent;
     let mut reverse = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut current_artifact = head.clone();
-    let mut current_payload = std::borrow::Cow::Borrowed(head_payload);
-    let mut current_label = None;
-    let mut current_movement_seq = head_movement_seq;
-    loop {
-        let key = artifact_ref_key(&current_artifact);
-        if !seen.insert(key) {
-            return Err(format!(
-                "session snapshot '{}' contains a parent cycle",
-                head.id.as_str()
-            ));
+    while let Some(artifact) = parent {
+        if !seen.insert(artifact_ref_key(&artifact)) {
+            return Err(format!("session snapshot '{}' contains a parent cycle", head.id.as_str()));
         }
-        let carrier = decode_session_snapshot_carrier(
-            &current_artifact,
-            &current_payload,
-            current_label.as_deref(),
-            session_snapshot_labels,
-            provider,
+        let (manifest, payload) = read_pinned_artifact_from_cache(blobs_dir, limits, &artifact)?;
+        let delta = ledger_rows::replay::ancestor(
+            &artifact, &payload, &manifest.label, session_snapshot_labels, provider,
         )?;
-        let parent = carrier.snapshot.parent.clone();
-        reverse.push((current_artifact.clone(), current_movement_seq, carrier));
-        let Some(parent) = parent else {
-            break;
-        };
-        let (manifest, payload) = read_pinned_artifact_from_cache(blobs_dir, limits, &parent)?;
-        current_artifact = parent;
-        current_payload = std::borrow::Cow::Owned(payload);
-        current_label = Some(manifest.label);
-        current_movement_seq = None;
+        parent = delta.parent.clone();
+        reverse.push(delta);
     }
-    reverse.reverse();
     let mut resolved = ResolvedSessionContext {
         provider_interface: provider.clone(),
         artifacts: Vec::new(),
     };
-    let head_index = reverse.len().saturating_sub(1);
-    for (index, (artifact, source_movement_seq, carrier)) in reverse.into_iter().enumerate() {
-        resolved.artifacts.extend(carrier.snapshot.artifacts);
-        if index == head_index {
-            resolved.artifacts.push(SessionContextArtifact {
-                label: carrier.label,
-                payload: carrier.payload.into(),
-                source_artifact: artifact,
-                source_movement_seq,
-            });
-        }
+    for delta in reverse.into_iter().rev() {
+        resolved.artifacts.extend(delta.artifacts.iter().cloned());
     }
+    resolved.artifacts.extend(carrier.snapshot.artifacts);
+    resolved.artifacts.push(SessionContextArtifact {
+        label: carrier.label,
+        payload: carrier.payload.into(),
+        source_artifact: head.clone(),
+        source_movement_seq: head_movement_seq,
+    });
     validate_resolved_session_context(&resolved, head.id.as_str(), provider)?;
     Ok(resolved.artifacts)
 }

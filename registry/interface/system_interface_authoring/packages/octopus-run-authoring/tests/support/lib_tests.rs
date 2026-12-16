@@ -2084,7 +2084,7 @@
         let session = ProviderHandoffSession {
             interface: InterfaceId::new("world_provider_test"),
             movements_path: movements_path.canonicalize().unwrap(),
-            writer_history: Arc::new(Mutex::new(BTreeMap::new())),
+            replay: Arc::default(), writer_history: Arc::new(Mutex::new(BTreeMap::new())),
             writer_call_generations: Arc::new(Mutex::new(writer_run::WriterCallIndex::default())),
             evidence: Arc::new(Mutex::new(ProviderLedgerEvidenceIndex::new(
                 InterfaceId::new("world_provider_test"),
@@ -6721,6 +6721,7 @@ fn selected_retained_delivery_cost() {
         assert_eq!(probe(&evidence, 2).unwrap(), Some(vec![1]));
         assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
         assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
+        assert_eq!(probe(&evidence, 2).unwrap(), Some(vec![1]));
         bytes[0] = b'!';
         std::fs::write(&path, &bytes).unwrap();
         assert!(probe(&evidence, 3).is_err());
