@@ -1,0 +1,392 @@
+use super::*;
+use crate::ledger_rows::replay::proof::{Read as Dependency, Trace};
+
+// The verifier revision is part of the external pin policy. A digest in the
+// checkpoint directory (or computed from the candidate) is NOT a trust root.
+const VERSION: u32 = 1;
+const MAX: usize = 64 << 20;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u32,
+    scope: ContentHash,
+    prefix: String,
+    dependencies: Dependencies,
+    state: WriterHistory,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Dependencies {
+    // Authoritative byte positions recorded during a *sequential* fold.
+    edges: Vec<(u64, u64, ContentHash)>,
+    reads: Vec<Dependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recheck: Vec<(u64, u64, bool)>,
+}
+
+pub(super) struct Capture {
+    pub(super) hasher: blake3::Hasher,
+    dependencies: Dependencies,
+}
+
+impl Capture {
+    pub(super) fn edge(&mut self, seq: u64, offset: u64, m: &Movement) -> Result<(), String> {
+        self.dependencies
+            .edges
+            .push((seq, offset, result_transit::stamp(m)?));
+        Ok(())
+    }
+    pub(super) fn extend(&mut self, trace: Trace<'_>, call: u64, result: u64, link: bool) {
+        if let Some(reads) = trace.reads {
+            self.dependencies.reads.extend(reads);
+        } else {
+            self.dependencies.recheck.push((call, result, link));
+        }
+    }
+}
+
+fn pin(bytes: &[u8]) -> String {
+    let mut h = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v1");
+    blake3::Hasher::finalize(h.update(bytes))
+        .to_hex()
+        .to_string()
+}
+
+fn prefix(path: &Path, end: u64) -> Result<blake3::Hasher, String> {
+    let mut h = blake3::Hasher::new();
+    let mut f = std::io::Read::take(std::fs::File::open(path).map_err(|e| e.to_string())?, end);
+    let n = std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
+    if n != end {
+        return Err("writer checkpoint prefix truncated".into());
+    }
+    Ok(h)
+}
+
+fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Result<ContentHash, String> {
+    let l = ctx.required_host_io_limits()?;
+    let root = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
+        .map_err(|e| e.to_string())?;
+    ledger_rows::replay::proof::digest(&(
+        c,
+        &ctx.interface,
+        root,
+        l.max_payload_bytes,
+        l.max_manifest_bytes,
+        l.max_control_frame_bytes,
+    ))
+}
+
+fn verify_dependencies(
+    c: &RunAuthoringConfig,
+    ctx: &InterfaceLiftContext,
+    d: &Dependencies,
+    end: u64,
+) -> Result<(), String> {
+    let l = ctx.required_host_io_limits()?;
+    let evidence = CheckedRunEvidence {
+        movements_path: &ctx.movements_path,
+        ledger_index_path: &ctx.ledger_index_path,
+        blobs_dir: &ctx.blobs_dir,
+        max_manifest_bytes: l.max_manifest_bytes,
+        max_payload_bytes: l.max_payload_bytes,
+        max_control_frame_bytes: l.max_control_frame_bytes,
+    };
+    let mut reader = FileCheckedRunReader::open(&evidence, None)?.with_provider_context(ctx);
+    for &(seq, pos, stamp) in &d.edges {
+        reader
+            .reader
+            .seek(std::io::SeekFrom::Start(pos))
+            .map_err(|e| e.to_string())?;
+        let BoundedLedgerRow::Complete(row) =
+            read_bounded_ledger_row(&mut reader.reader, l.max_control_frame_bytes)?
+        else {
+            return Err("writer checkpoint missing edge".into());
+        };
+        if reader.reader.stream_position().map_err(|e| e.to_string())? > end {
+            return Err("writer checkpoint edge past prefix".into());
+        }
+        // Force hydration of grant and binding sidecars, not just the route.
+        let m = reader
+            .rows
+            .decoder
+            .decode(&row, seq as usize)
+            .map_err(|e| e.to_string())?;
+        if m.seq.0 != seq || result_transit::stamp(&m)? != stamp {
+            return Err("writer checkpoint admitted edge changed".into());
+        }
+        reader.artifact(
+            m.artifact
+                .as_ref()
+                .ok_or("writer checkpoint artifact missing")?,
+        )?;
+        let hash = m
+            .runtime()
+            .and_then(|r| r.run_record_hash.as_deref())
+            .and_then(ContentHash::from_hex)
+            .ok_or("writer checkpoint snapshot missing")?;
+        reader.snapshot_bytes = 0;
+        if ContentHash::of_bytes(&reader.snapshot(&hash)?) != hash {
+            return Err("writer checkpoint snapshot changed".into());
+        }
+    }
+    // Never reopen SQLite per dependency. A hint supplies a byte position
+    // only. Check the fully hydrated movement against the authenticated read;
+    // missing/stale hints fall back to the original checked reader.
+    let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
+    let mut checked = BTreeSet::new();
+    for dep in &d.reads {
+        if !checked.insert(ledger_rows::replay::proof::digest(dep)?) {
+            continue;
+        }
+        if let Dependency::Row(seq, expected) = dep {
+            let matched = (|| {
+                let row = index.as_ref()?.movement_row_range(*seq).ok()??;
+                if row.seq != *seq || row.start_offset >= row.end_offset || row.end_offset > end {
+                    return None;
+                }
+                reader
+                    .reader
+                    .seek(std::io::SeekFrom::Start(row.start_offset))
+                    .ok()?;
+                let BoundedLedgerRow::Complete(bytes) =
+                    read_bounded_ledger_row(&mut reader.reader, l.max_control_frame_bytes).ok()?
+                else {
+                    return None;
+                };
+                if reader.reader.stream_position().ok()? != row.end_offset {
+                    return None;
+                }
+                let m = reader.rows.decoder.decode(&bytes, *seq as usize).ok()?;
+                (m.seq.0 == *seq && ledger_rows::replay::proof::digest(&Some(m)).ok()? == *expected)
+                    .then_some(())
+            })();
+            if matched.is_some() {
+                continue;
+            }
+        }
+        reader.snapshot_bytes = 0;
+        dep.check(&mut reader)?;
+    }
+    // Dynamic reads (including rearm readiness) cannot be summarized by
+    // content pins. Recreate exactly those transitions from authenticated calls.
+    let path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
+        .map_err(|e| e.to_string())?
+        .join(format!("{}.json", c.run));
+    for &(cs, rs, linked) in &d.recheck {
+        reader.snapshot_bytes = 0;
+        let load = |seq| -> Result<Movement, String> {
+            let m = generated_artifacts::read_movement(&evidence, seq)?;
+            let i = d
+                .edges
+                .binary_search_by_key(&seq, |v| v.0)
+                .map_err(|_| "checkpoint missing dynamic edge")?;
+            if result_transit::stamp(&m)? != d.edges[i].2 {
+                return Err("dynamic writer evidence changed".into());
+            }
+            Ok(m)
+        };
+        let call = load(cs)?;
+        let result = load(rs)?;
+        let (_, bytes) =
+            reader.artifact(call.artifact.as_ref().ok_or("checkpoint call absent")?)?;
+        let body: octopus_tool_handlers::ToolCallArtifact =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let args: OrderedArguments =
+            serde_json::from_value(body.arguments).map_err(|e| e.to_string())?;
+        let target = args.writes.get(1).ok_or("checkpoint lost its target")?;
+        let mut t = CheckedRunTransition {
+            writer: writer(c)?,
+            before: target.before(l.max_payload_bytes)?.into_bytes(),
+            after: target.content(l.max_payload_bytes)?.into_bytes(),
+            call,
+            result,
+            capability_payload: None,
+            foreign: false,
+        };
+        if check_settlement(&mut reader, &mut t, &path, &target.after_hash(), linked)?.is_some()
+            != linked
+        {
+            return Err("checkpoint lost dynamic link proof".into());
+        }
+    }
+    Ok(())
+}
+
+fn restore(
+    ctx: &InterfaceLiftContext,
+    c: &RunAuthoringConfig,
+    bytes: &[u8],
+    trusted: &str,
+) -> Result<(WriterHistory, Capture), String> {
+    if bytes.len() > MAX || pin(bytes) != trusted {
+        return Err("writer checkpoint does not match the independently trusted pin".into());
+    }
+    let e: Envelope = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if e.version != VERSION
+        || e.scope != scope(ctx, c)?
+        || e.state.pending.is_some()
+        || e.state.unresolved.is_some()
+    {
+        return Err("writer checkpoint incompatible with current declaration".into());
+    }
+    let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
+    let hasher = prefix(&ctx.movements_path, end)?;
+    if blake3::Hasher::finalize(&hasher).to_hex().as_str() != e.prefix {
+        return Err("writer checkpoint prefix changed".into());
+    }
+    verify_dependencies(c, ctx, &e.dependencies, end)?;
+    Ok((
+        e.state,
+        Capture {
+            hasher,
+            dependencies: e.dependencies,
+        },
+    ))
+}
+
+impl ProviderHandoffSession {
+    /// Explicit offline/bootstrap boundary. Supply only a pin obtained from an
+    /// independent trusted owner for this verifier version and writer, never a
+    /// checksum adjacent to the candidate. None performs a full canonical fold.
+    /// The returned bytes contain private history and must remain private.
+    /// No state is installed on error. Only use before serving this writer.
+    pub fn bootstrap_writer_history(
+        &self,
+        ctx: &InterfaceLiftContext,
+        c: &RunAuthoringConfig,
+        prior: Option<(&[u8], &str)>,
+    ) -> Result<(Vec<u8>, String), String> {
+        let _timer = crate::HandoffTimer::start("bootstrap_writer_history");
+        if self.interface != ctx.interface
+            || ctx.interface != c.provider_interface
+            || self.movements_path
+                != octopus_file_storage::canonicalize(&ctx.movements_path)
+                    .map_err(|e| e.to_string())?
+        {
+            return Err("writer checkpoint session mismatch".into());
+        }
+        let run = c
+            .writer_run
+            .as_ref()
+            .ok_or("missing detached writer")?
+            .run
+            .clone();
+        let mut states = BTreeMap::new();
+        let mut capture = if let Some((bytes, digest)) = prior {
+            let (state, cap) = restore(ctx, c, bytes, digest)?;
+            states.insert(run.clone(), state);
+            cap
+        } else {
+            Capture {
+                hasher: blake3::Hasher::new(),
+                dependencies: Dependencies::default(),
+            }
+        };
+        let cache = Mutex::new(states);
+        fold_history(ctx, &cache, c, |_| (), Some(&mut capture))?;
+        let state = cache
+            .into_inner()
+            .map_err(|_| "writer checkpoint poisoned")?
+            .remove(&run)
+            .ok_or("missing folded writer")?;
+        if state.pending.is_some() || state.unresolved.is_some() {
+            return Err("writer checkpoint requires closed receipts".into());
+        }
+        let (_, end, _) = state.cursor.ok_or("writer checkpoint lacks evidence")?;
+        let root = blake3::Hasher::finalize(&capture.hasher);
+        if blake3::Hasher::finalize(&prefix(&ctx.movements_path, end)?) != root {
+            return Err("writer checkpoint unstable ledger".into());
+        }
+        let envelope = Envelope {
+            version: VERSION,
+            scope: scope(ctx, c)?,
+            prefix: root.to_hex().to_string(),
+            dependencies: capture.dependencies,
+            state,
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX {
+            return Err("writer checkpoint over budget".into());
+        }
+        let digest = pin(&bytes);
+        let mut destination = self
+            .writer_history
+            .lock()
+            .map_err(|_| "writer history poisoned")?;
+        if destination.contains_key(&run) {
+            return Err("cannot replace active writer history".into());
+        }
+        destination.insert(run, envelope.state);
+        Ok((bytes, digest))
+    }
+}
+
+// Experimental: the supervisor opens a fresh handle for each slot per process.
+// Never queue while holding a run mutex, nor keep a slot during a peer/RPC wait.
+#[cfg(unix)]
+fn try_slot(slots: &[std::fs::File]) -> Result<Option<Slot<'_>>, String> {
+    if !(2..=4).contains(&slots.len()) {
+        return Err("expected two to four recovery slots".into());
+    }
+    for file in slots {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(Slot(file))),
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+    }
+    Ok(None)
+}
+#[cfg(unix)]
+struct Slot<'a>(&'a std::fs::File);
+#[cfg(unix)]
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
+impl ProviderHandoffSession {
+    /// Nonblocking admission for offline cold proof only. None means defer
+    /// and let the scheduler continue serving active turns and peer returns.
+    /// Supply independently opened, supervisor-owned local slot files.
+    pub fn try_cold_writer_history(
+        &self,
+        ctx: &InterfaceLiftContext,
+        c: &RunAuthoringConfig,
+        slots: &[std::fs::File],
+    ) -> Result<Option<(Vec<u8>, String)>, String> {
+        let Some(_lease) = try_slot(slots)? else {
+            return Ok(None);
+        };
+        self.bootstrap_writer_history(ctx, c, None).map(Some)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn two_cold_peers_never_wait_for_a_slot_while_holding_their_own() {
+    let path = tempfile::tempdir().unwrap();
+    let open = || {
+        (0..2)
+            .map(|i| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(path.path().join(i.to_string()))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (a, b, retry) = (open(), open(), open());
+    let first = try_slot(&a).unwrap().unwrap();
+    let second = try_slot(&b).unwrap().unwrap();
+    // Simultaneous A->B and B->A must both return to the event loop.
+    assert!(try_slot(&open()).unwrap().is_none());
+    assert!(try_slot(&retry).unwrap().is_none());
+    drop(first);
+    assert!(try_slot(&retry).unwrap().is_some());
+    drop(second);
+}

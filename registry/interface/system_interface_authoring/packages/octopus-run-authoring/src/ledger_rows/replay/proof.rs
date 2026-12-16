@@ -117,20 +117,33 @@ impl ScopeKey {
     }
 }
 
-enum Read {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum Read {
     Artifact(ArtifactRef, ContentHash),
     Snapshot(ContentHash, ContentHash),
     Row(u64, ContentHash),
+    Pending(InterfaceId, ArtifactRef, PathBuf, ContentHash),
+    Capability(
+        InterfaceId,
+        capability_amendment::EffectPayloadRef,
+        ContentHash,
+    ),
 }
 
 fn artifact_digest(v: &(InterfaceArtifactManifest, Vec<u8>)) -> Result<ContentHash, String> {
     digest(&(&v.0, ContentHash::of_bytes(&v.1)))
 }
 impl Read {
-    fn check(&self, r: &mut dyn CheckedRunEvidenceReader) -> Result<(), String> {
+    pub(crate) fn check(&self, r: &mut dyn CheckedRunEvidenceReader) -> Result<(), String> {
         let valid = match self {
             Self::Artifact(a, d) => artifact_digest(&r.artifact(a)?)? == *d,
             Self::Snapshot(h, d) => ContentHash::of_bytes(&r.snapshot(h)?) == *d,
+            Self::Pending(p, a, path, d) => {
+                ContentHash::of_bytes(&r.pending_output_payload(p, a, path)?) == *d
+            }
+            Self::Capability(p, a, d) => {
+                ContentHash::of_bytes(&r.capability_payload_proof(p, a)?) == *d
+            }
             Self::Row(s, d) => digest(&r.admitted_movement(*s)?)? == *d,
         };
         if !valid {
@@ -140,9 +153,9 @@ impl Read {
     }
 }
 
-struct Trace<'a> {
-    inner: &'a mut dyn CheckedRunEvidenceReader,
-    reads: Option<Vec<Read>>,
+pub(crate) struct Trace<'a> {
+    pub(crate) inner: &'a mut dyn CheckedRunEvidenceReader,
+    pub(crate) reads: Option<Vec<Read>>,
 }
 impl Trace<'_> {
     fn note(&mut self, r: Read) {
@@ -197,7 +210,13 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         p: &InterfaceId,
         r: &capability_amendment::EffectPayloadRef,
     ) -> Result<Vec<u8>, String> {
-        self.dynamic().capability_payload_proof(p, r)
+        let value = self.inner.capability_payload_proof(p, r)?;
+        self.note(Read::Capability(
+            p.clone(),
+            r.clone(),
+            ContentHash::of_bytes(&value),
+        ));
+        Ok(value)
     }
     fn pending_output_payload(
         &mut self,
@@ -205,7 +224,17 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         a: &ArtifactRef,
         r: &Path,
     ) -> Result<Vec<u8>, String> {
-        self.dynamic().pending_output_payload(p, a, r)
+        let value = self.inner.pending_output_payload(p, a, r)?;
+        if r.as_os_str().len() > 1024 || a.id.as_str().len() > 256 {
+            self.reads = None;
+        }
+        self.note(Read::Pending(
+            p.clone(),
+            a.clone(),
+            r.to_owned(),
+            ContentHash::of_bytes(&value),
+        ));
+        Ok(value)
     }
     fn source_context_snapshot(
         &mut self,

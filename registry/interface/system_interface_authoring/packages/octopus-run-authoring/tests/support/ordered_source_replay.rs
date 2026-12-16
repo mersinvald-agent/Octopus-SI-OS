@@ -392,9 +392,36 @@ async fn exercise_interrupted_source_order(
         let manifest: InterfaceArtifactManifest = serde_json::from_slice(&std::fs::read(
             attached.ctx.blobs_dir.join(pinned.content.to_hex())).unwrap()).unwrap();
         let path = attached.ctx.blobs_dir.join(manifest.payload_content_hash.unwrap());
+        let bootstrap = |cp:Option<(&[u8], &str)>| {
+            ProviderHandoffSession::new(&attached.ctx).unwrap()
+                .bootstrap_writer_history(&attached.ctx,&attached.config,cp)
+        };
+        let sealed = detached.then(|| bootstrap(None).unwrap());
+        let restore = || {
+            let (bytes,pin) = sealed.as_ref().unwrap();
+            bootstrap(Some((bytes,pin)))
+        };
+        if let Some((bytes,pin)) = &sealed {
+            let (_,again)=restore().unwrap();
+            assert_eq!(&again,pin);
+            let mut corrupt=bytes.clone();
+            corrupt[0]^=1;
+            assert!(bootstrap(Some((&corrupt,pin))).is_err());
+            assert!(bootstrap(Some((bytes,"obsolete"))).is_err());
+            let mut changed=attached.config.clone();
+            changed.provider_interface="wrong_owner".into();
+            assert!(ProviderHandoffSession::new(&attached.ctx).unwrap()
+                .bootstrap_writer_history(&attached.ctx,&changed,Some((bytes,pin))).is_err());
+            let snapshot=attached.ctx.blobs_dir.join(proof[proof.len()-2].runtime().unwrap().run_record_hash.as_ref().unwrap());
+            let saved=std::fs::read(&snapshot).unwrap();
+            std::fs::write(&snapshot,b"tampered snapshot").unwrap();
+            assert!(restore().is_err());
+            std::fs::write(&snapshot,saved).unwrap();
+        }
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path,b"tampered").unwrap();
         assert!(replay().is_err());
+        if detached { assert!(restore().is_err()); }
         std::fs::write(path,original).unwrap();
         let write = |v:&[Movement]| std::fs::write(&attached.ctx.movements_path,
             v.iter().map(|row|format!("{}\n",serde_json::to_string(row).unwrap())).collect::<String>()).unwrap();
@@ -406,10 +433,25 @@ async fn exercise_interrupted_source_order(
         }
         write(&branch);
         assert!(replay().is_err());
+        if detached { assert!(restore().is_err()); }
         write(&proof[..proof.len()-1]);
         assert!(replay().is_err());
+        if detached { assert!(restore().is_err()); }
         write(&proof);
         assert_eq!(replay().unwrap().len(),1);
+        if detached {
+            let mut altered=proof.clone();
+            altered[0].recorded_at_unix_ms^=1;
+            write(&altered);
+            assert!(restore().is_err());
+            write(&proof);
+            let mut extended=proof.clone();
+            extended.push(ledger_row(proof.len() as u64));
+            write(&extended);
+            let (_,advanced)=restore().unwrap();
+            assert_ne!(advanced,sealed.as_ref().unwrap().1);
+            write(&proof);
+        }
         drop(_scope);
 
         let next = RunRecord::from_bytes(&chain[0].after).unwrap();
