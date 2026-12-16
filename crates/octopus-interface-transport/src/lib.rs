@@ -1303,109 +1303,150 @@ impl InterfaceActivationReconciler {
         }
     }
 
-    pub async fn run(mut self) {
+    pub async fn run(self) -> Result<(), String> {
+        self.run_with_watcher(interface_watcher).await
+    }
+
+    async fn run_with_watcher<W>(
+        mut self,
+        make_watcher: impl FnMut(&InterfaceWatchRoots) -> Result<(W, InterfaceWatchEvents), String>,
+    ) -> Result<(), String> {
         self.live = true;
         #[cfg(unix)]
         self.defer_sleep_checkpoint();
-        let mut roots = match self.watch_roots() {
-            Ok(roots) => roots,
-            Err(error) => {
-                self.stop_all_lives().await;
-                tracing::error!(error = %error, "interface life watch roots are unavailable");
-                return;
+        let result = self.watch_lives(make_watcher).await;
+        self.stop_all_lives().await;
+        result
+    }
+
+    async fn watch_lives<W>(
+        &mut self,
+        mut make_watcher: impl FnMut(&InterfaceWatchRoots) -> Result<(W, InterfaceWatchEvents), String>,
+    ) -> Result<(), String> {
+        const REBUILD_DELAYS_MS: [u64; 5] = [100, 200, 400, 800, 1600];
+        const WATCH_STABLE_FOR: Duration = Duration::from_secs(10);
+
+        let mut retries = 0;
+        let mut failure = None;
+        'install: loop {
+            if self.root_cancel.is_cancelled() {
+                return Ok(());
             }
-        };
-        let (mut watcher, mut events) = match interface_watcher(&roots) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                self.stop_all_lives().await;
-                tracing::error!(error = %error, "interface life filesystem watcher failed to start");
-                return;
+            let rebuilding = if let Some(error) = failure.take() {
+                eprintln!("interface life filesystem watcher failed: {error}");
+                tracing::error!(%error, "interface life filesystem watcher failed");
+                let Some(delay) = REBUILD_DELAYS_MS.get(retries) else {
+                    return Err(format!(
+                        "interface life filesystem watcher recovery exhausted after {retries} retries: {error}"
+                    ));
+                };
+                retries += 1;
+                eprintln!(
+                    "rebuilding interface life filesystem watcher (retry {retries}) in {delay} ms"
+                );
+                tokio::select! {
+                    _ = self.root_cancel.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(*delay)) => {}
+                }
+                true
+            } else {
+                false
+            };
+
+            let (roots, _watcher, mut events) = match self.watch_roots().and_then(|roots| {
+                let (watcher, events) = make_watcher(&roots)?;
+                Ok((roots, watcher, events))
+            }) {
+                Ok(watch) => watch,
+                Err(error) => {
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            if rebuilding {
+                eprintln!(
+                    "interface life filesystem watcher rebuilt; rescanning interface activations"
+                );
+                tracing::info!(
+                    "interface life filesystem watcher rebuilt; rescanning interface activations"
+                );
             }
-        };
-        if let Err(error) = self.reconcile_once().await {
-            tracing::warn!(
-                error = %error,
-                "interface life reconciliation failed closed after filesystem watch activation"
-            );
-        }
-        loop {
-            tokio::select! {
-                _ = self.root_cancel.cancelled() => break,
-                change = events.recv() => {
-                    let reconcile = match change {
-                        Some(Ok(reconcile)) => reconcile,
-                        Some(Err(error)) => {
-                            tracing::error!(error = %error, "interface life filesystem watcher failed");
-                            break;
+            // Reconcile after installing watches to cover writes made before they were attached.
+            if let Err(error) = self.reconcile_once().await {
+                tracing::warn!(
+                    %error,
+                    "interface life reconciliation failed closed after filesystem watch activation"
+                );
+            }
+            let healthy_since = tokio::time::Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = self.root_cancel.cancelled() => return Ok(()),
+                    change = events.recv() => {
+                        if healthy_since.elapsed() >= WATCH_STABLE_FOR {
+                            retries = 0;
                         }
-                        None => {
-                            tracing::error!("interface life filesystem watcher channel closed");
-                            break;
-                        }
-                    };
-                    let reconcile_result = match reconcile {
-                        WatchReconcile::None => continue,
-                        WatchReconcile::RunRecordsOnly => self.reconcile_run_records_change().await,
-                        WatchReconcile::Full => self.reconcile_interface_lives(None).await,
-                    };
-                    if let Err(error) = reconcile_result {
-                        tracing::warn!(
-                            error = %error,
-                            "interface life reconciliation failed closed; lifted lives were stopped"
-                        );
-                    }
-                    match self.watch_roots() {
-                        Ok(next_roots) if next_roots != roots => {
-                            match interface_watcher(&next_roots) {
-                                Ok((next_watcher, next_events)) => {
-                                    watcher = next_watcher;
-                                    events = next_events;
-                                    roots = next_roots;
-                                    if let Err(error) = self.reconcile_once().await {
-                                        tracing::warn!(
-                                            error = %error,
-                                            "interface life reconciliation failed closed after watch-root change"
-                                        );
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::error!(error = %error, "interface life filesystem watcher failed to follow changed roots");
-                                    break;
-                                }
+                        let reconcile_result = match change {
+                            Some(Ok(WatchReconcile::None)) => continue,
+                            Some(Ok(WatchReconcile::RunRecordsOnly)) => self.reconcile_run_records_change().await,
+                            Some(Ok(WatchReconcile::Full)) => self.reconcile_interface_lives(None).await,
+                            Some(Ok(WatchReconcile::Rewatch)) => continue 'install,
+                            Some(Ok(WatchReconcile::Rescan)) => {
+                                failure = Some("backend reported lost events; rescan required".to_string());
+                                continue 'install;
                             }
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
+                            Some(Err(error)) => {
+                                failure = Some(error.to_string());
+                                continue 'install;
+                            }
+                            None => {
+                                failure = Some("event channel closed unexpectedly".to_string());
+                                continue 'install;
+                            }
+                        };
+                        if let Err(error) = reconcile_result {
                             tracing::warn!(
-                                error = %error,
-                                "interface life watch-root refresh failed closed; existing host-directory watch remains active"
+                                %error,
+                                "interface life reconciliation failed closed; lifted lives were stopped"
                             );
                         }
+                        match self.watch_roots() {
+                            Ok(next_roots) if next_roots != roots => continue 'install,
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "interface life watch-root refresh failed closed; existing host-directory watch remains active"
+                                );
+                            }
+                        }
                     }
-                }
-                event = self.life_exit_rx.recv() => {
-                    let Some(event) = event else {
-                        tracing::error!("interface life completion channel closed");
-                        break;
-                    };
-                    self.handle_life_event(event).await;
-                }
-                wake = async { self.movement_wakes.as_mut().expect("guarded movement wakes").recv().await },
-                    if self.movement_wakes.is_some() =>
-                {
-                    match wake {
-                        Some((interface, seq)) => self.movement_reached(interface, seq).await,
-                        None => {
-                            tracing::error!("interface movement wake channel closed");
-                            break;
+                    event = self.life_exit_rx.recv() => {
+                        let Some(event) = event else {
+                            return self.closed_life_channel("interface life completion channel");
+                        };
+                        self.handle_life_event(event).await;
+                    }
+                    wake = async { self.movement_wakes.as_mut().expect("guarded movement wakes").recv().await },
+                        if self.movement_wakes.is_some() =>
+                    {
+                        match wake {
+                            Some((interface, seq)) => self.movement_reached(interface, seq).await,
+                            None => return self.closed_life_channel("interface movement wake channel"),
                         }
                     }
                 }
             }
         }
-        drop(watcher);
-        self.stop_all_lives().await;
+    }
+
+    fn closed_life_channel(&self, name: &str) -> Result<(), String> {
+        if self.root_cancel.is_cancelled() {
+            Ok(())
+        } else {
+            Err(format!("{name} closed unexpectedly"))
+        }
     }
 
     fn watch_roots(&self) -> Result<InterfaceWatchRoots, String> {
@@ -1863,21 +1904,29 @@ fn scan_activation_lives(
     scan
 }
 
+struct InterfaceWatcher(Option<notify::RecommendedWatcher>);
+
+impl Drop for InterfaceWatcher {
+    fn drop(&mut self) {
+        // notify's inotify destructor assumes the backend thread is still reachable.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take()))).is_err() {
+            eprintln!("interface life filesystem watcher backend panicked during teardown");
+            tracing::error!("interface life filesystem watcher backend panicked during teardown");
+        }
+    }
+}
+
 fn interface_watcher(
     roots: &InterfaceWatchRoots,
-) -> Result<
-    (
-        notify::RecommendedWatcher,
-        InterfaceWatchEvents,
-    ),
-    String,
-> {
+) -> Result<(InterfaceWatcher, InterfaceWatchEvents), String> {
     let (tx, rx) = interface_watch_channel();
     let watched_roots = roots.clone();
-    let mut watcher = notify::recommended_watcher(move |event| {
+    let backend = notify::recommended_watcher(move |event| {
         enqueue_interface_watch_event(&tx, event, &watched_roots);
     })
     .map_err(|error| format!("filesystem watcher cannot be created: {error}"))?;
+    let mut guard = InterfaceWatcher(Some(backend));
+    let watcher = guard.0.as_mut().expect("watcher is installed");
     watcher
         .watch(&roots.interface_registry, RecursiveMode::Recursive)
         .map_err(|error| {
@@ -1904,15 +1953,55 @@ fn interface_watcher(
         })?;
     if let Some(private_interfaces) = &roots.private_interfaces {
         watcher
-            .watch(private_interfaces, RecursiveMode::Recursive)
+            .watch(private_interfaces, RecursiveMode::NonRecursive)
             .map_err(|error| {
                 format!(
                     "interface private root '{}' cannot be watched: {error}",
                     private_interfaces.display()
                 )
             })?;
+        watch_private_interface_children(watcher, private_interfaces).map_err(|error| {
+            format!(
+                "interface private directories under '{}' cannot be watched: {error}",
+                private_interfaces.display()
+            )
+        })?;
     }
-    Ok((watcher, rx))
+    Ok((guard, rx))
+}
+
+fn watch_private_interface_children(watcher: &mut impl Watcher, root: &Path) -> notify::Result<()> {
+    use std::io::ErrorKind::NotFound;
+
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = match entry {
+            Err(error) if error.kind() == NotFound => continue,
+            entry => entry?,
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                paths.push(notify::PathOp::watch_non_recursive(entry.path()))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    while !paths.is_empty() {
+        match watcher.update_paths(paths) {
+            Ok(()) => break,
+            Err(error)
+                if error.origin.is_some()
+                    && (matches!(&error.source.kind, notify::ErrorKind::PathNotFound)
+                        || matches!(&error.source.kind, notify::ErrorKind::Io(io) if io.kind() == NotFound)) =>
+            {
+                paths = error.remaining;
+            }
+            Err(error) => return Err(error.source),
+        }
+    }
+    Ok(())
 }
 
 type PendingReconcile = Arc<std::sync::Mutex<notify::Result<WatchReconcile>>>;
@@ -1954,11 +2043,15 @@ enum WatchReconcile {
     None,
     RunRecordsOnly,
     Full,
+    Rewatch,
+    Rescan,
 }
 
 impl WatchReconcile {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
+            (Self::Rescan, _) | (_, Self::Rescan) => Self::Rescan,
+            (Self::Rewatch, _) | (_, Self::Rewatch) => Self::Rewatch,
             (Self::Full, _) | (_, Self::Full) => Self::Full,
             (Self::RunRecordsOnly, _) | (_, Self::RunRecordsOnly) => Self::RunRecordsOnly,
             (Self::None, Self::None) => Self::None,
@@ -1978,10 +2071,11 @@ fn classify_interface_watch_event(
     event: &notify::Event,
     roots: &InterfaceWatchRoots,
 ) -> WatchReconcile {
+    use notify::EventKind;
+    use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
     if event.need_rescan() {
-        return WatchReconcile::Full;
+        return WatchReconcile::Rescan;
     }
-    use notify::event::{AccessKind, AccessMode};
     if matches!(
         event.kind,
         notify::EventKind::Access(
@@ -1990,23 +2084,37 @@ fn classify_interface_watch_event(
     ) {
         return WatchReconcile::None;
     }
+    let topology_change = matches!(
+        event.kind,
+        EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+            | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+            | EventKind::Modify(ModifyKind::Name(_))
+    );
     let mut scope = WatchReconcile::None;
     for path in &event.paths {
+        if topology_change
+            && (path == &roots.run_records
+                || path == &roots.interface_registry
+                || path == &roots.host_directory
+                || roots
+                    .private_interfaces
+                    .as_ref()
+                    .is_some_and(|root| path == root || path.parent() == Some(root.as_path())))
+        {
+            return WatchReconcile::Rewatch;
+        }
         if path.starts_with(&roots.interface_registry)
             || path.parent() == Some(roots.host_directory.as_path())
         {
-            return WatchReconcile::Full;
+            scope = WatchReconcile::Full;
         }
         if let Some(private_interfaces) = &roots.private_interfaces
-            && let Ok(relative) = path.strip_prefix(private_interfaces)
+            && path
+                .file_name()
+                .is_some_and(|name| name == "environment.json")
+            && path.parent().and_then(Path::parent) == Some(private_interfaces.as_path())
         {
-            let parts = relative.components().collect::<Vec<_>>();
-            if parts.len() == 2
-                && parts[1].as_os_str() == "environment.json"
-                && matches!(parts[0], std::path::Component::Normal(_))
-            {
-                return WatchReconcile::Full;
-            }
+            scope = WatchReconcile::Full;
         }
         if path.starts_with(&roots.run_records) {
             scope = scope.merge(WatchReconcile::RunRecordsOnly);
@@ -2463,6 +2571,54 @@ mod interface_life_switch_tests {
         ));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn private_environment_watches_cover_existing_and_new_interfaces_without_recursion() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = watch_roots(&temp.path().canonicalize().unwrap());
+        let private = roots.private_interfaces.as_ref().unwrap();
+        let existing = private.join("existing");
+        let added = private.join("added");
+        std::fs::create_dir_all(existing.join("state/generations/invocations")).unwrap();
+        std::fs::create_dir_all(&roots.interface_registry).unwrap();
+        std::fs::create_dir_all(&roots.run_records).unwrap();
+
+        async fn next(events: &mut InterfaceWatchEvents) -> WatchReconcile {
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        }
+        let (watcher, mut events) = interface_watcher(&roots).unwrap();
+        std::fs::write(existing.join("environment.json"), "{}").unwrap();
+        assert_eq!(next(&mut events).await, WatchReconcile::Full);
+
+        std::fs::create_dir_all(added.join("state/generations/invocations")).unwrap();
+        assert_eq!(next(&mut events).await, WatchReconcile::Rewatch);
+        drop(watcher);
+        let (watcher, mut events) = interface_watcher(&roots).unwrap();
+        let watches = watcher
+            .0
+            .as_ref()
+            .unwrap()
+            .watched_paths()
+            .unwrap()
+            .into_iter()
+            .filter(|watch| watch.path.starts_with(private))
+            .map(|watch| {
+                assert_eq!(watch.recursive_mode, RecursiveMode::NonRecursive);
+                watch.path
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            watches,
+            BTreeSet::from([private.clone(), existing, added.clone()])
+        );
+        std::fs::write(added.join("environment.json"), "{}").unwrap();
+        assert_eq!(next(&mut events).await, WatchReconcile::Full);
+    }
+
     #[tokio::test]
     async fn descriptor_run_and_private_environment_changes_enter_the_reconciliation_queue() {
         let root = Path::new("/octopus-home");
@@ -2487,7 +2643,10 @@ mod interface_life_switch_tests {
         assert_eq!(rx.recv().await.unwrap().unwrap(), WatchReconcile::RunRecordsOnly);
         enqueue_interface_watch_event(&tx, Err(notify::Error::generic("lost watch")), &roots);
         enqueue_interface_watch_event(&tx, Ok(watch_event(relevant[0].clone())), &roots);
-        assert!(rx.recv().await.unwrap().is_err(), "a later write cannot mask a fatal watch error");
+        assert!(
+            rx.recv().await.unwrap().is_err(),
+            "a later write cannot mask a watch error"
+        );
     }
 
     #[tokio::test]
@@ -2726,7 +2885,7 @@ mod interface_life_switch_tests {
         assert_eq!(arrival.interface.as_str(), "test_flaky");
         assert_eq!(arrival.artifact.read_payload_bytes().unwrap(), br#"{"text":"lifted again"}"#);
         cancel.cancel();
-        reconciler_task.await.unwrap();
+        reconciler_task.await.unwrap().unwrap();
     }
 
     struct ShLives {
@@ -2831,6 +2990,87 @@ mod interface_life_switch_tests {
             self.cancel.cancel();
             reconciler.stop_all_lives().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activation_watcher_recovers_and_rescans_without_restarting_running_lives() {
+        let lives = ShLives::new();
+        let ready_loop = r#"printf '%s\n' "$1"; while IFS= read -r line; do :; done"#;
+        let marker = lives.var_dir("new_life").join("started");
+        lives.life("existing_life", ready_loop, &[ready_frame()], &[]);
+        lives.life(
+            "new_life",
+            &format!("echo started > '{}'; {ready_loop}", marker.display()),
+            &[ready_frame()],
+            &[&marker],
+        );
+        lives.bind("run_existing", &["existing_life"]);
+        let mut reconciler = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        reconciler.reconcile_once().await.unwrap();
+        reconciler
+            .await_initial_readiness(1, 0, None)
+            .await
+            .unwrap();
+        let original = reconciler.lifted[&InterfaceId::new("existing_life")]
+            .cancel
+            .clone();
+        let mut installs = 0;
+        let run = reconciler.run_with_watcher(|roots| {
+            installs += 1;
+            let (tx, rx) = interface_watch_channel();
+            if installs == 1 {
+                enqueue_interface_watch_event(
+                    &tx,
+                    Err(notify::Error::generic("injected watcher error")),
+                    roots,
+                );
+            } else {
+                // There is intentionally no watch event for this write.
+                lives.bind("run_new", &["new_life"]);
+            }
+            Ok((tx, rx))
+        });
+        let check = async {
+            let observed = tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let original_still_running = !original.is_cancelled();
+            lives.cancel.cancel();
+            observed.expect("rebuild must discover the new run even without a watch event");
+            assert!(original_still_running);
+        };
+        let (result, ()) = tokio::join!(run, check);
+        result.unwrap();
+        assert_eq!(installs, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn activation_watcher_returns_error_after_recovery_is_exhausted() {
+        let lives = ShLives::new();
+        let reconciler = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        let mut installs = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            reconciler.run_with_watcher(|_| {
+                installs += 1;
+                let (_, rx) = interface_watch_channel();
+                Ok(((), rx))
+            }),
+        )
+        .await
+        .expect("watcher recovery must be bounded");
+        let error = result.unwrap_err();
+        assert!(error.contains("recovery exhausted"), "{error}");
+        assert!(
+            error.contains("event channel closed unexpectedly"),
+            "{error}"
+        );
+        assert!(installs > 1);
     }
 
     fn ready_frame() -> serde_json::Value {
@@ -2988,7 +3228,7 @@ mod interface_life_switch_tests {
         .await
         .unwrap();
         cancel.cancel();
-        serving.await.unwrap();
+        serving.await.unwrap().unwrap();
         let cache = lives.home.join("state/life-clean-stop.json");
         assert!(cache.is_file());
         let mut r = lives.reconciler(tokio::sync::mpsc::channel(4).0);
@@ -3168,7 +3408,7 @@ mod interface_life_switch_tests {
             while wake.pending.lock().unwrap().contains_key(&probe) { tokio::task::yield_now().await; }
         }).await.unwrap();
         cancel.cancel();
-        serving.await.unwrap();
+        serving.await.unwrap().unwrap();
         install("cold_c", ":;"); // configuration changes before the next start
         let mut next = lives.reconciler(tokio::sync::mpsc::channel(4).0);
         next.restore_sleep(Some(BootMovementFrontier::from_movements(&rows))).unwrap();
@@ -3714,6 +3954,6 @@ mod interface_life_switch_tests {
             !failures.contains_key(&InterfaceId::new("test_shell"))
         })).await.expect("successful readiness clears the observed life failure").unwrap();
         cancel.cancel();
-        reconciler_task.await.unwrap();
+        reconciler_task.await.unwrap().unwrap();
     }
 }

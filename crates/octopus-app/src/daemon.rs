@@ -553,14 +553,25 @@ async fn next_admission(
     arrivals: &mut tokio::sync::mpsc::Receiver<Arrival>,
     emissions: &mut tokio::sync::mpsc::Receiver<SystemInterfaceEmission>,
     in_flight: usize,
-) -> Option<Admission> {
+    cancel: &CancellationToken,
+) -> std::io::Result<Option<Admission>> {
     if in_flight >= MAX_INFLIGHT_ADMISSIONS {
         return std::future::pending().await;
     }
-    tokio::select! {
-        arrival = arrivals.recv() => arrival.map(Admission::Arrival),
-        emission = emissions.recv() => emission.map(Admission::Emission),
+    let (admission, channel) = tokio::select! {
+        arrival = arrivals.recv() => (arrival.map(Admission::Arrival), "activation arrival"),
+        emission = emissions.recv() => (emission.map(Admission::Emission), "system emission"),
+    };
+    if admission.is_none() && !cancel.is_cancelled() {
+        let error = std::io::Error::other(format!("daemon {channel} channel closed unexpectedly"));
+        eprintln!("{error}");
+        return Err(error);
     }
+    Ok(admission)
+}
+
+fn admission_task_error(error: tokio::task::JoinError) -> std::io::Error {
+    std::io::Error::other(format!("daemon admission task failed: {error}"))
 }
 
 async fn run_admission_loop(
@@ -581,7 +592,7 @@ async fn run_admission_loop(
         tokio::select! {
             Some(completed) = inflight.join_next(), if !inflight.is_empty() => {
                 if let Err(error) = completed {
-                    break Err(error);
+                    break Err(admission_task_error(error));
                 }
             }
             _ = cancel.cancelled() => break Ok(()),
@@ -618,22 +629,23 @@ async fn run_admission_loop(
                 Some(paths) => relay.extend(paths),
                 None => run_changes_open = false,
             },
-            next = next_admission(&mut arrivals, &mut emissions, in_flight) => match next {
-                Some(Admission::Arrival(arrival)) => {
+            next = next_admission(&mut arrivals, &mut emissions, in_flight, &cancel) => match next {
+                Ok(Some(Admission::Arrival(arrival))) => {
                     inflight.spawn_local(admit_arrival_concurrently(
                         embedded.clone(),
                         writer.clone(),
                         arrival,
                     ));
                 }
-                Some(Admission::Emission(emission)) => {
+                Ok(Some(Admission::Emission(emission))) => {
                     inflight.spawn_local(admit_emission_concurrently(
                         embedded.clone(),
                         writer.clone(),
                         emission,
                     ));
                 }
-                None => break Ok(()),
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
             },
         }
     };
@@ -644,13 +656,11 @@ async fn run_admission_loop(
     while let Some(completed) = inflight.join_next().await {
         if let Err(error) = completed {
             if !error.is_cancelled() && result.is_ok() {
-                result = Err(error);
+                result = Err(admission_task_error(error));
             }
         }
     }
-    result.map_err(|error| {
-        std::io::Error::other(format!("daemon admission task failed: {error}")).into()
-    })
+    result.map_err(Into::into)
 }
 
 async fn catch_up_changed_relay_bindings(
@@ -1072,11 +1082,31 @@ mod tests {
         let (tx, mut arrivals) = tokio::sync::mpsc::channel(1);
         let (_tx, mut emissions) = tokio::sync::mpsc::channel(1);
         tx.send(Arrival::fire_and_forget(artifact)).await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10),
-            next_admission(&mut arrivals, &mut emissions, MAX_INFLIGHT_ADMISSIONS)).await.is_err());
+        let cancel = CancellationToken::new();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                next_admission(
+                    &mut arrivals,
+                    &mut emissions,
+                    MAX_INFLIGHT_ADMISSIONS,
+                    &cancel
+                )
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(arrivals.len(), 1);
-        assert!(matches!(next_admission(&mut arrivals, &mut emissions, MAX_INFLIGHT_ADMISSIONS - 1).await,
-            Some(Admission::Arrival(_))));
+        assert!(matches!(
+            next_admission(
+                &mut arrivals,
+                &mut emissions,
+                MAX_INFLIGHT_ADMISSIONS - 1,
+                &cancel
+            )
+            .await,
+            Ok(Some(Admission::Arrival(_)))
+        ));
     }
 
     #[tokio::test]
@@ -1524,22 +1554,25 @@ mod tests {
                     caught_up.expect("repairing run JSON must catch up the relay without restarting or resending");
                 }).await;
             } else {
-                tokio::task::LocalSet::new().run_until(run_daemon_on_dirs(
-                    root,
-                    repository_registry_root(),
-                    state.join("interface-artifacts"),
-                    state.join("runs"),
-                    state.join("ee_instances"),
-                    blobs.clone(),
-                    arrival_rx,
-                    emission_rx,
-                    CancellationToken::new(),
-                    None,
-                    None,
-                    None,
-                ))
-                .await
-                .unwrap();
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                tokio::task::LocalSet::new()
+                    .run_until(run_daemon_on_dirs(
+                        root,
+                        repository_registry_root(),
+                        state.join("interface-artifacts"),
+                        state.join("runs"),
+                        state.join("ee_instances"),
+                        blobs.clone(),
+                        arrival_rx,
+                        emission_rx,
+                        cancel,
+                        None,
+                        None,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
             }
             let rows = DurableLog::open(root.join("movements.jsonl"))
                 .unwrap()
@@ -2023,42 +2056,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_daemon_shuts_down_on_closed_intake() {
-        let dir = tempfile::tempdir().expect("temp durable root");
-        let durable_root = dir.path().to_path_buf();
-
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async move {
-                let (tx, rx) = tokio::sync::mpsc::channel::<Arrival>(8);
-                let cancel = CancellationToken::new();
-                let root_for_daemon = durable_root.clone();
-                let blobs = durable_test_blobs(&durable_root);
-                let blobs_for_daemon = blobs.clone();
-                let artifact_root = durable_root.join("interface-artifacts");
-
-                let movements_path = durable_root.join("movements.jsonl");
-                literal_daemon_terminal_run_record_fixture(&durable_root, "c1");
-                let mut daemon = spawn_test_daemon(root_for_daemon, blobs_for_daemon, rx, cancel);
-                daemon.expect_ready().await;
-                tx.send(Arrival::fire_and_forget(flash_team_submit(
-                    &blobs,
-                    &artifact_root,
-                    "ONLY",
-                )))
-                .await
-                .expect("send the only arrival");
-                let _ = wait_for_ledger_growth(&movements_path, 0).await;
-                drop(tx);
-                daemon.emissions.take();
-                let result =
-                    tokio::time::timeout(std::time::Duration::from_secs(20), daemon.handle)
-                        .await
-                        .expect(
-                            "a closed intake must shut the daemon down cleanly within the timeout",
-                        )
-                        .expect("the daemon task must not panic");
-                result.expect("run_daemon must return Ok(()) when the intake closes");
+    async fn daemon_intake_closure_requires_cancellation_for_success() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (cancelled, close_arrivals) in
+                    [(false, true), (false, false), (true, true), (true, false)]
+                {
+                    let dir = tempfile::tempdir().unwrap();
+                    let durable_root = dir.path().to_path_buf();
+                    let blobs = durable_test_blobs(&durable_root);
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let mut tx = Some(tx);
+                    let cancel = CancellationToken::new();
+                    let mut daemon = spawn_test_daemon(durable_root, blobs, rx, cancel.clone());
+                    daemon.expect_ready().await;
+                    if cancelled {
+                        cancel.cancel();
+                    }
+                    let closed_channel = if close_arrivals {
+                        drop(tx.take());
+                        "activation arrival"
+                    } else {
+                        drop(daemon.emissions.take());
+                        "system emission"
+                    };
+                    let result =
+                        tokio::time::timeout(std::time::Duration::from_secs(20), daemon.handle)
+                            .await
+                            .expect("daemon must stop once intake closes")
+                            .expect("daemon task must not panic");
+                    if cancelled {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err(),
+                            format!("daemon {closed_channel} channel closed unexpectedly")
+                        );
+                    }
+                }
             })
             .await;
     }

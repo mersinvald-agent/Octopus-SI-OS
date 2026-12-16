@@ -799,26 +799,15 @@ async fn up(restart: Arc<std::sync::atomic::AtomicBool>) -> Result<(), Box<dyn s
                 );
             }
             let activation_reconciler = interface_activation_reconciler.reconciler;
-            let activation_reconciler_task = tokio::task::spawn_local(activation_reconciler.run());
+            let mut activation_reconciler_task = tokio::task::spawn_local(activation_reconciler.run());
 
             if cancel.is_cancelled() {
-                let daemon_result = daemon_task.await;
-                let activation_result = activation_reconciler_task.await;
+                let (daemon_result, activation_result) =
+                    tokio::join!(daemon_task, activation_reconciler_task);
                 activation_arrival_forwarder_task.abort();
-                if let Err(error) = activation_result {
-                    return Err(std::io::Error::other(format!(
-                        "interface lifecycle cleanup task failed: {error}"
-                    ))
-                    .into());
-                }
-                return match daemon_result {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error.into()),
-                    Err(error) => Err(std::io::Error::other(format!(
-                        "daemon task failed during interface cleanup: {error}"
-                    ))
-                    .into()),
-                };
+                return runtime_task_result("interface activation reconciler", activation_result, true)
+                    .and(runtime_task_result("daemon", daemon_result, true))
+                    .map_err(Into::into);
             }
 
             if let Err(error) = runtime_instance.set_phase("ready") {
@@ -841,26 +830,46 @@ async fn up(restart: Arc<std::sync::atomic::AtomicBool>) -> Result<(), Box<dyn s
                     durable_root.display()
                 ),
             );
-            let result: Result<(), Box<dyn std::error::Error>> = match daemon_task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error.into()),
-                Err(error) => {
-                    Err(std::io::Error::other(format!("daemon task failed: {error}")).into())
+            let result = tokio::select! {
+                daemon_result = &mut daemon_task => {
+                    let daemon_result = runtime_task_result("daemon", daemon_result, cancel.is_cancelled());
+                    cancel_after_daemon.cancel();
+                    runtime_task_result("interface activation reconciler", activation_reconciler_task.await, true)
+                        .and(daemon_result)
+                }
+                activation_result = &mut activation_reconciler_task => {
+                    let activation_result = runtime_task_result(
+                        "interface activation reconciler", activation_result, cancel.is_cancelled(),
+                    );
+                    cancel_after_daemon.cancel();
+                    activation_result.and(runtime_task_result("daemon", daemon_task.await, true))
                 }
             };
-            cancel_after_daemon.cancel();
-            if let Err(error) = activation_reconciler_task.await {
-                activation_arrival_forwarder_task.abort();
-                return Err(std::io::Error::other(format!(
-                    "interface lifecycle cleanup task failed: {error}"
-                ))
-                .into());
-            }
             activation_arrival_forwarder_task.abort();
-            result
+            if let Err(error) = &result {
+                eprintln!("runtime stopped: {error}");
+            }
+            result.map_err(Into::into)
         })
         .await?;
     Ok(())
+}
+
+fn runtime_task_result(
+    task: &str,
+    result: Result<Result<(), String>, tokio::task::JoinError>,
+    shutdown_requested: bool,
+) -> std::io::Result<()> {
+    match result {
+        Ok(Ok(())) if shutdown_requested => Ok(()),
+        Ok(Ok(())) => Err(std::io::Error::other(format!(
+            "{task} stopped unexpectedly"
+        ))),
+        Ok(Err(error)) => Err(std::io::Error::other(format!("{task} failed: {error}"))),
+        Err(error) => Err(std::io::Error::other(format!(
+            "{task} task failed: {error}"
+        ))),
+    }
 }
 
 fn report_daemon_boot_event(boot: &mut boot_report::BootReport, event: daemon::DaemonBootEvent) {
