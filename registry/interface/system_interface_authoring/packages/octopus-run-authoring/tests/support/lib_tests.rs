@@ -6721,6 +6721,7 @@ fn selected_retained_delivery_cost() {
         assert_eq!(probe(&evidence, 2).unwrap(), Some(vec![1]));
         assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
         assert_eq!(probe(&evidence, 3).unwrap(), Some(vec![1, 2]));
+        assert_eq!(probe(&evidence, 2).unwrap(), Some(vec![1]));
         bytes[0] = b'!';
         std::fs::write(&path, &bytes).unwrap();
         assert!(probe(&evidence, 3).is_err());

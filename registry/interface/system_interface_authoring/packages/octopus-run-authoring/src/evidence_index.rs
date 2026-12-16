@@ -290,10 +290,11 @@ impl ProviderLedgerEvidenceIndex {
             watermark: progress.watermark,
             durable_end_offset: progress.durable_end_offset,
         };
-        if bounds.read(file, &indexed_rows, false, |_| Ok(()))?.is_none() {
+        let mut pins = Vec::with_capacity(indexed_rows.len());
+        if bounds.read(file, &indexed_rows, false, &mut pins, |_| Ok(()))?.is_none() {
             return Ok(false);
         }
-        if bounds.read(file, &indexed_rows, true, |movement| self.note(&movement))?.is_none() {
+        if bounds.read(file, &indexed_rows, true, &mut pins, |movement| self.note(&movement))?.is_none() {
             return Err("provider ledger spotlight rows changed while they were indexed".into());
         }
         self.byte_offset = progress.durable_end_offset;
@@ -1182,6 +1183,7 @@ impl SpotlightBounds {
         file: &mut std::fs::File,
         rows: &[octopus_ledger_index::IndexedMovementRowRange],
         materialize_grants: bool,
+        pins: &mut Vec<ContentHash>,
         mut visit: impl FnMut(Movement) -> Result<(), String>,
     ) -> Result<Option<()>, String> {
         if rows.is_empty() {
@@ -1190,7 +1192,7 @@ impl SpotlightBounds {
         let mut previous_seq = None;
         let mut previous_end = self.byte_offset;
         let mut row = Vec::new();
-        for indexed in rows {
+        for (position, indexed) in rows.iter().enumerate() {
             if indexed.seq < self.next_seq
                 || indexed.seq >= self.watermark
                 || indexed.start_offset < self.byte_offset
@@ -1213,13 +1215,21 @@ impl SpotlightBounds {
             if file.read_exact(&mut row).is_err() || row.last() != Some(&b'\n') {
                 return Ok(None);
             }
-            let Ok(movement) = self.ledger.decode_with_grant_if(&row, indexed.seq, |_| materialize_grants) else { return Ok(None); };
-            if movement.seq.0 != indexed.seq {
-                return Ok(None);
+            let hash = ContentHash::of_bytes(&row);
+            if materialize_grants {
+                if pins.get(position) != Some(&hash) { return Ok(None); }
+                let movement = self.ledger.decode_with_grant_if(&row, indexed.seq, |_| true)?;
+                if movement.seq.0 != indexed.seq { return Ok(None); }
+                visit(movement)?;
+            } else {
+                let Ok(route) = octopus_ledger::decode_durable_movement_route(&row, indexed.seq as usize) else {
+                    return Ok(None);
+                };
+                if route.seq.0 != indexed.seq { return Ok(None); }
+                pins.push(hash);
             }
             previous_seq = Some(indexed.seq);
             previous_end = indexed.end_offset;
-            visit(movement)?;
         }
         Ok(Some(()))
     }
