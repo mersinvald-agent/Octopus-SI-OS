@@ -267,6 +267,8 @@ pub struct InterfaceActivationReconciler {
     sleep_journal: cold_sleep::SleepJournal,
     latest_movements: BTreeMap<InterfaceId, u64>,
     live: bool,
+    #[cfg(test)]
+    lift_override: Option<InterfaceLiftFn>,
 }
 
 struct CachedResolvedInterfaceLife {
@@ -439,6 +441,8 @@ impl InterfaceActivationReconciler {
             sleep_journal: Default::default(),
             latest_movements: BTreeMap::new(),
             live: false,
+            #[cfg(test)]
+            lift_override: None,
         }
     }
 
@@ -734,6 +738,8 @@ impl InterfaceActivationReconciler {
             );
             let life: InterfaceLiftFn =
                 Arc::new(move |ctx| interface_life::spawn_process_life(ctx, config.clone()));
+            #[cfg(test)]
+            let life = self.lift_override.clone().unwrap_or(life);
             let lift_id = self.next_lift_id;
             self.next_lift_id = self
                 .next_lift_id
@@ -2996,22 +3002,28 @@ mod interface_life_switch_tests {
     #[tokio::test]
     async fn activation_watcher_recovers_and_rescans_without_restarting_running_lives() {
         let lives = ShLives::new();
-        let ready_loop = r#"printf '%s\n' "$1"; while IFS= read -r line; do :; done"#;
-        let marker = lives.var_dir("new_life").join("started");
-        lives.life("existing_life", ready_loop, &[ready_frame()], &[]);
-        lives.life(
-            "new_life",
-            &format!("echo started > '{}'; {ready_loop}", marker.display()),
-            &[ready_frame()],
-            &[&marker],
-        );
+        lives.life("existing_life", ":", &[], &[]);
+        lives.life("new_life", ":", &[], &[]);
         lives.bind("run_existing", &["existing_life"]);
         let mut reconciler = lives.reconciler(tokio::sync::mpsc::channel(4).0);
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        reconciler.lift_override = Some(Arc::new(move |ctx| {
+            let started = started.clone();
+            Box::pin(async move {
+                ctx.signal_ready().await?;
+                started
+                    .send(ctx.interface.clone())
+                    .map_err(|e| e.to_string())?;
+                ctx.cancel.cancelled().await;
+                Ok(())
+            })
+        }));
         reconciler.reconcile_once().await.unwrap();
         reconciler
             .await_initial_readiness(1, 0, None)
             .await
             .unwrap();
+        assert_eq!(starts.try_recv().unwrap(), InterfaceId::new("existing_life"));
         let original = reconciler.lifted[&InterfaceId::new("existing_life")]
             .cancel
             .clone();
@@ -3032,15 +3044,13 @@ mod interface_life_switch_tests {
             Ok((tx, rx))
         });
         let check = async {
-            let observed = tokio::time::timeout(Duration::from_secs(5), async {
-                while !marker.exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await;
+            let observed = tokio::time::timeout(Duration::from_secs(5), starts.recv()).await;
             let original_still_running = !original.is_cancelled();
             lives.cancel.cancel();
-            observed.expect("rebuild must discover the new run even without a watch event");
+            assert_eq!(
+                observed.expect("rebuild must discover the new run even without a watch event"),
+                Some(InterfaceId::new("new_life"))
+            );
             assert!(original_still_running);
         };
         let (result, ()) = tokio::join!(run, check);
