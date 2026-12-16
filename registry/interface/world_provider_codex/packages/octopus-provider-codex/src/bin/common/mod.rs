@@ -37,6 +37,12 @@ impl Visit for Timing {
                     | "admit_dispatch"
                     | "context_publications"
                     | "writer_history"
+                    | "bootstrap_writer_history"
+                    | "checkpoint_edges"
+                    | "checkpoint_hydrate"
+                    | "checkpoint_payload_snapshot"
+                    | "checkpoint_pinned_dependencies"
+                    | "checkpoint_dynamic_settlements"
                     | "validate_transitions"
             )
         {

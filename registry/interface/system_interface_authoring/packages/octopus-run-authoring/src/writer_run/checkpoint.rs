@@ -92,6 +92,9 @@ fn verify_dependencies(
         max_control_frame_bytes: l.max_control_frame_bytes,
     };
     let mut reader = FileCheckedRunReader::open(&evidence, None)?.with_provider_context(ctx);
+    let mut hydration = std::time::Duration::ZERO;
+    let mut payloads = std::time::Duration::ZERO;
+    let edges = crate::HandoffTimer::start("checkpoint_edges");
     for &(seq, pos, stamp) in &d.edges {
         reader
             .reader
@@ -105,6 +108,7 @@ fn verify_dependencies(
         if reader.reader.stream_position().map_err(|e| e.to_string())? > end {
             return Err("writer checkpoint edge past prefix".into());
         }
+        let phase = std::time::Instant::now();
         // Force hydration of grant and binding sidecars, not just the route.
         let m = reader
             .rows
@@ -114,6 +118,8 @@ fn verify_dependencies(
         if m.seq.0 != seq || result_transit::stamp(&m)? != stamp {
             return Err("writer checkpoint admitted edge changed".into());
         }
+        hydration += phase.elapsed();
+        let phase = std::time::Instant::now();
         reader.artifact(
             m.artifact
                 .as_ref()
@@ -128,7 +134,18 @@ fn verify_dependencies(
         if ContentHash::of_bytes(&reader.snapshot(&hash)?) != hash {
             return Err("writer checkpoint snapshot changed".into());
         }
+        payloads += phase.elapsed();
     }
+    drop(edges);
+    for (phase, elapsed) in [
+        ("checkpoint_hydrate", hydration),
+        ("checkpoint_payload_snapshot", payloads),
+    ] {
+        if elapsed.as_millis() >= 200 {
+            tracing::warn!(target:"octopus_run_authoring::handoff", phase = phase, elapsed_ms = elapsed.as_millis() as u64, "slow provider handoff");
+        }
+    }
+    let phase = crate::HandoffTimer::start("checkpoint_pinned_dependencies");
     // Never reopen SQLite per dependency. A hint supplies a byte position
     // only. Check the fully hydrated movement against the authenticated read;
     // missing/stale hints fall back to the original checked reader.
@@ -167,6 +184,10 @@ fn verify_dependencies(
         reader.snapshot_bytes = 0;
         dep.check(&mut reader)?;
     }
+    drop(phase);
+    let _timer = crate::HandoffTimer::start("checkpoint_dynamic_settlements");
+    let parsed = ledger_rows::replay::Cache::default();
+    let _scope = parsed.enter();
     // Dynamic reads (including rearm readiness) cannot be summarized by
     // content pins. Recreate exactly those transitions from authenticated calls.
     let path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
@@ -174,13 +195,33 @@ fn verify_dependencies(
         .join(format!("{}.json", c.run));
     for &(cs, rs, linked) in &d.recheck {
         reader.snapshot_bytes = 0;
-        let load = |seq| -> Result<Movement, String> {
-            let m = generated_artifacts::read_movement(&evidence, seq)?;
+        let mut load = |seq| -> Result<Movement, String> {
             let i = d
                 .edges
                 .binary_search_by_key(&seq, |v| v.0)
                 .map_err(|_| "checkpoint missing dynamic edge")?;
-            if result_transit::stamp(&m)? != d.edges[i].2 {
+            // The external pin commits to the exact offset. Rehydrate at that
+            // offset and compare against the original stamp; never seek via
+            // an unverified index or rescan the prefix for each recheck.
+            let (_, pos, stamp) = d.edges[i];
+            reader
+                .reader
+                .seek(std::io::SeekFrom::Start(pos))
+                .map_err(|e| e.to_string())?;
+            let BoundedLedgerRow::Complete(row) =
+                read_bounded_ledger_row(&mut reader.reader, l.max_control_frame_bytes)?
+            else {
+                return Err("checkpoint dynamic edge missing".into());
+            };
+            if reader.reader.stream_position().map_err(|e| e.to_string())? > end {
+                return Err("checkpoint dynamic edge past prefix".into());
+            }
+            let m = reader
+                .rows
+                .decoder
+                .decode(&row, seq as usize)
+                .map_err(|e| e.to_string())?;
+            if m.seq.0 != seq || result_transit::stamp(&m)? != stamp {
                 return Err("dynamic writer evidence changed".into());
             }
             Ok(m)
@@ -389,4 +430,67 @@ fn two_cold_peers_never_wait_for_a_slot_while_holding_their_own() {
     drop(first);
     assert!(try_slot(&retry).unwrap().is_some());
     drop(second);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cold_slot_process_peer() {
+    let Some(root) = std::env::var_os("OCTOPUS_TEST_RECOVERY_SLOTS") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let slots = (0..2)
+        .map(|n| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(n.to_string()))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    // While the parent holds both leases the peer must still answer.
+    assert!(try_slot(&slots).unwrap().is_none());
+    std::fs::write(root.join("answered"), b"busy").unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cold_slots_do_not_block_peer_process_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open = || {
+        (0..2)
+            .map(|n| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(tmp.path().join(n.to_string()))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = open();
+    let b = open();
+    let first = try_slot(&a).unwrap().unwrap();
+    let second = try_slot(&b).unwrap().unwrap();
+    let mut peer = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "writer_run::checkpoint::cold_slot_process_peer"])
+        .env("OCTOPUS_TEST_RECOVERY_SLOTS", tmp.path())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = peer.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = peer.kill();
+            let _ = peer.wait();
+            panic!("peer blocked while the caller held both leases");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(tmp.path().join("answered")).unwrap(), b"busy");
+    drop((first, second));
+    assert!(try_slot(&open()).unwrap().is_some());
 }
