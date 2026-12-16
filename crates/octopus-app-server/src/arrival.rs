@@ -898,6 +898,57 @@ impl<'a> InterfaceArtifactArrivalFromInterface<'a> {
         self
     }
 
+    fn select_sibling_routes(
+        &self, pinned: &PinnedInterfaceArtifactPayload, targets: &mut Vec<InterfaceArrivalTarget>,
+    ) {
+        let Some(embedded) = self.embedded else { return; };
+        if targets.len() < 2 { return; }
+        let mut groups = BTreeMap::new();
+        for (index, target) in targets.iter().enumerate() {
+            groups.entry((&target.run, target.run_record.hash)).or_insert_with(Vec::new).push(index);
+        }
+        let mut skip = BTreeSet::new();
+        let payload = std::cell::OnceCell::new();
+        for indices in groups.values().filter(|v| v.len() > 1) {
+            let snapshot = &targets[indices[0]].run_record;
+            let Ok(record) = octopus_run_record::RunRecord::from_bytes(&snapshot.bytes) else { continue; };
+            let mut siblings = BTreeMap::new();
+            for &index in indices {
+                let Some(cp) = record.checkpoint(&targets[index].checkpoint) else { continue; };
+                let [required] = cp.required_verified_artifacts.as_slice() else { continue; };
+                if required.artifact_label != pinned.artifact_label { continue; }
+                siblings.entry((&required.verifier, &required.mark)).or_insert_with(Vec::new)
+                    .push((index, &required.params));
+            }
+            for ((verifier, _), members) in siblings {
+                if members.len() < 2 { continue; }
+                let Some(rule) = embedded.membership_route(verifier.as_str()) else { continue; };
+                if rule.label != pinned.artifact_label { continue; }
+                let Some(value) = payload.get_or_init(|| serde_json::from_slice::<serde_json::Value>(&pinned.payload_bytes).ok()) else { continue; };
+                if !value[&rule.object].is_object() { continue; }
+                let Some(key) = value[&rule.selector].as_str().filter(|s| !s.is_empty()) else { continue; };
+                let mut matched = false;
+                let mut excluded = Vec::new();
+                for (index, params) in members {
+                    if !params.as_object().is_some_and(|p| p.len() == 1) { continue; }
+                    let Some(ids) = params[&rule.allowed].as_array().filter(|v| !v.is_empty()) else { continue; };
+                    let mut names = BTreeSet::new();
+                    if !ids.iter().all(|id| id.as_str().is_some_and(|s| !s.is_empty() && names.insert(s))) {
+                        continue;
+                    }
+                    if names.contains(key) { matched = true; } else { excluded.push(index); }
+                }
+                if matched { skip.extend(excluded); }
+            }
+        }
+        let mut index = 0;
+        targets.retain(|_| {
+            let keep = !skip.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+
     fn record_delivery_refusal(
         &mut self,
         error: ArrivalError,
@@ -1229,6 +1280,8 @@ impl<'a> InterfaceArtifactArrivalFromInterface<'a> {
             }
         };
 
+        let mut targets = targets;
+        self.select_sibling_routes(&pinned, &mut targets);
         let edges = targets
             .into_iter()
             .map(|target| PendingArrivalEdge {

@@ -1247,3 +1247,70 @@ async fn retained_fanout_recovers_only_original_unfinished_edges_after_restart()
     assert!(log.read_from(Seq(before as u64)).iter().any(|row| row.kind == MovementKind::InterfaceArrival
         && row.runtime().unwrap().checkpoint.as_str() == "first_1"));
 }
+
+#[tokio::test]
+async fn five_room_retained_selection_and_denial() {
+    use octopus_app_server::admit_retained_interface_artifact_arrival;
+    use octopus_ledger::ArtifactDelivery;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let blobs: SharedBlobs = Arc::new(std::sync::Mutex::new(InMemoryBlobs::new()));
+    let embedded = support::build_test_spine(SpineRootConfig {
+        registry_root: registry_root(),
+        run: RunId::new("run_room_filter"),
+        blobs: blobs.clone(),
+        interface_artifact_root: root.to_owned(),
+        run_records_root: root.join("runs"),
+        ee_instances_root: root.join("ee_instances"),
+    }).await.unwrap();
+    let rooms = ["system_workspace_env", "system_coder_env", "system_exec_env", "system_browser", "system_code_mode"];
+    let checkpoints: Vec<_> = rooms.iter().enumerate().map(|(i, room)| json!({
+        "id":format!("cp{i}"),"run":"run_room_filter","trace":format!("trace:room:{i}"),"epoch":0,
+        "interface_binding":support::all_binding("system_context"),
+        "outbound_interface_bindings":[support::all_binding(*room)],
+        "artifact_bindings":support::worker_role_artifact_bindings(&["system_worker_coder_max"]),
+        "required_verified_artifacts":[{"mark":"tool.call.allowed","artifact_label":"tool.call",
+            "verifier":"tool_call_allowed","params":{"tools":[format!("tool{i}")]}}]
+    })).collect();
+    write_run_record(root, &embedded.runtime, &json!({
+        "id":"run_room_filter","ee":"ee_existence","worker":"system_worker_coder_max",
+        "trace":"trace:room","status":"running","interface_state":{},
+        "checkpoints":checkpoints,"active_checkpoints":["cp0","cp1","cp2","cp3","cp4"]
+    }));
+    let mut log = LiveMovementLog::new(InMemoryLog::new());
+    let mut store = SharedBlobHandle::new(blobs);
+    for name in ["forbidden", "tool3"] {
+        let bytes = serde_json::to_vec(&json!({"tool":name,"arguments":{}})).unwrap();
+        let submit = captured_boundary_artifact(root.join("input"), "tool.call", &bytes);
+        let begin = log.len();
+        let start = std::time::Instant::now();
+        let delivery = admit_retained_interface_artifact_arrival(&embedded, &mut log, &mut store,
+            &submit, &"system_context".into(), name).await.unwrap();
+        let duration = start.elapsed();
+        let rows = log.read_from(Seq(begin as u64));
+        let failures = rows.iter().filter(|m| m.kind == MovementKind::VerificationFailed).count();
+        let marks = rows.iter().filter(|m| matches!(m.kind, MovementKind::MarkOutcomeAdmitted(_))).count();
+        let size: usize = rows.iter().map(|m| serde_json::to_vec(m).unwrap().len()+1).sum();
+        eprintln!("{name}: {duration:?}, {} movements, {size} inline bytes, {failures} failures, {marks} marks", rows.len());
+        if name == "forbidden" {
+            assert!(matches!(delivery, ArtifactDelivery::Complete {
+                verdict: octopus_ledger::DeliveryVerdict::Refused { .. }
+            }));
+            assert_eq!((failures, marks), (5, 0), "{rows:?}");
+            assert!(format!("{rows:?}").contains("tool_not_allowed"));
+        } else {
+            assert!(matches!(delivery, ArtifactDelivery::Complete {
+                verdict: octopus_ledger::DeliveryVerdict::Admitted { .. }
+            }));
+            assert_eq!((failures, marks), (0, 1), "{rows:?}");
+            assert!(rows.iter().any(|m| m.kind == MovementKind::InterfaceOutbound
+                && m.to == Endpoint::Interface(rooms[3].into())));
+        }
+        let end = log.len();
+        admit_retained_interface_artifact_arrival(&embedded, &mut log, &mut store,
+            &submit, &"system_context".into(), name).await.unwrap();
+        assert_eq!(log.len(), end);
+    }
+}

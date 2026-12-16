@@ -175,6 +175,22 @@ name.
 
 ## 5b. Filtering a route with a verifier
 
+A verifier package can declare a necessary string membership condition for
+new direct and retained arrivals in its descriptor's sole default parameter,
+`membership_route`. The declaration names the label, payload selector and
+required object field, allowed-list parameter, and BLAKE3 of the verifier
+script. An absent or stale declaration leaves ordinary verification in place.
+Checkpoint parameters cannot opt into this shortcut.
+
+Before recording a new fan-out, compare only single-requirement siblings in
+one run snapshot with the same mark and verifier. For well-shaped inputs and
+simple explicit lists, if a sibling matches, omit routes whose lists exclude
+the selector. All matches still require normal grant formation and verifier
+admission. Keep ambiguous routes and, if no sibling matches, keep every
+route so denied calls still produce their individual failure evidence.
+Never reselect an already recorded scope or change relay recovery.
+
+
 Verifiers stand on concrete checkpoints, not on bindings.
 
 "The operator always receives the reply; the tool room receives it only if it

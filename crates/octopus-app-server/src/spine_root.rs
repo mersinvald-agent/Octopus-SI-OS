@@ -1829,6 +1829,32 @@ struct RegistryVerifiedArtifactAdmission {
     verifier_cancellation: VerifierCancellation,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MembershipRoute {
+    pub label: String,
+    pub selector: String,
+    pub object: String,
+    pub allowed: String,
+    script_blake3: String,
+}
+
+impl EmbeddedRuntime {
+    pub(crate) fn membership_route(&self, verifier: &str) -> Option<MembershipRoute> {
+        let loaded = load_referenced_descriptor::<VerifierDescriptor>(&self.registry_root, verifier).ok()?;
+        let desc = loaded.descriptor;
+        if desc.default_params.as_object()?.len() != 1 { return None; }
+        let rule: MembershipRoute = serde_json::from_value(desc.default_params.get("membership_route")?.clone()).ok()?;
+        let dir = self.registry_root.join(VerifierDescriptor::KIND).join(verifier);
+        let script = dir.join(desc.script);
+        let metadata = std::fs::symlink_metadata(&script).ok()?;
+        if !std::fs::symlink_metadata(dir).ok()?.is_dir()
+            || !metadata.is_file() || metadata.len() > 1_048_576 { return None; }
+        let digest = octopus_descriptors::DescriptorHash::of_bytes(&std::fs::read(script).ok()?).to_hex();
+        (digest == rule.script_blake3).then_some(rule)
+    }
+}
+
 impl RegistryVerifiedArtifactAdmission {
     fn load_mark_descriptor(&self, mark: &MarkId) -> Result<MarkDescriptor, VerifiedArtifactError> {
         load_referenced_descriptor::<MarkDescriptor>(&self.registry_root, mark.as_str())

@@ -20,6 +20,8 @@ impl InterfaceArtifactArrivalFromInterface<'_> {
                     Err(RuntimeError::DescriptorDrift { reason: RefusedReason::NoBinding | RefusedReason::Policy, .. }) => Vec::new(),
                     Err(error) => return Err(error.into()),
                 };
+                let mut targets = targets;
+                self.select_sibling_routes(pinned, &mut targets);
                 for target in &targets { pin_run_record_snapshot(self.blobs, &target.run, &target.run_record)?; }
                 let mut index = self.dedup.lock().map_err(|_| ArrivalError::Malformed("arrival index is poisoned".into()))?;
                 index.catch_up(self.log).map_err(|error| ArrivalError::Malformed(error.to_string()))?;

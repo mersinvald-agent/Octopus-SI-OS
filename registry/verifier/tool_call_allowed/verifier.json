@@ -17,5 +17,13 @@
     "allow_network": false,
     "allow_local_ipc": false
   },
-  "default_params": {}
+  "default_params": {
+    "membership_route": {
+      "label": "tool.call",
+      "selector": "tool",
+      "object": "arguments",
+      "allowed": "tools",
+      "script_blake3": "4c71ab6ddac3698578e038a481988e3b3e52cb142be6989277c3f1f63ced5def"
+    }
+  }
 }
