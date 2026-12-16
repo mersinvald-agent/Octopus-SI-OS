@@ -21,6 +21,10 @@
   },
   "intake": {
     "event_label": "telegram.event",
+    "topic_routes": [],
+    "default_allowed_user_ids": [],
+    "topic_routes_env": "TELEGRAM_TOPIC_ROUTES",
+    "default_allowed_user_ids_env": "TELEGRAM_DEFAULT_ROUTE_USERS",
     "allowed_updates": [
       "message",
       "edited_message",
@@ -94,6 +98,8 @@
     "max_image_bytes_per_event": 16777216
   },
   "outbound": {
+    "allowed_chat_ids": [],
+    "allowed_chat_ids_env": "TELEGRAM_ALLOWED_OUTBOUND_CHATS",
     "max_message_chars": 4096,
     "max_caption_chars": 1024,
     "max_text_chars": 65536,

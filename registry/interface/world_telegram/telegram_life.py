@@ -22,6 +22,7 @@ from octopus_operation_catalog import load_catalog
 from octopus_operation_catalog import parse_request
 from telegram_contract import FILE_KINDS
 from telegram_contract import TOKEN_RE
+from telegram_contract import UNKNOWN_TOPIC
 from telegram_contract import access_from_environment
 from telegram_contract import authorize
 from telegram_contract import chat_of
@@ -33,12 +34,16 @@ from telegram_contract import media_items
 from telegram_contract import message_address
 from telegram_contract import message_body
 from telegram_contract import message_content
+from telegram_contract import message_fingerprint
+from telegram_contract import outbound_chat_key
 from telegram_contract import person
 from telegram_contract import reaction_names
 from telegram_contract import readable_text
 from telegram_contract import require_int
 from telegram_contract import require_keys
 from telegram_contract import require_object
+from telegram_contract import route_event
+from telegram_contract import routing_policy
 from telegram_contract import sender_id
 from telegram_contract import topic_of
 from telegram_contract import update_key
@@ -72,6 +77,10 @@ class OperationFailure(Exception):
         self.kind = kind
         self.error = error
         self.progress = list(progress)
+
+
+class OutboundChatNotAllowed(ValueError):
+    pass
 
 
 class RetryOutbound(Exception):
@@ -164,6 +173,7 @@ def safe_file_name(name, fallback):
 class Life:
     def __init__(self, config, access, bot, api):
         self.config = config
+        self.routing = routing_policy(config)
         self.access = access
         self.bot = bot
         self.api = api
@@ -174,10 +184,20 @@ class Life:
     def load_state(self):
         value = boundary.read_json_file(STATE_PATH, 67108864, "state")
         if value is None:
-            return {"schema_version": 1, "processed": [], "bot_messages": []}
-        value = require_keys(value, {"schema_version", "processed", "bot_messages"}, set(), "Telegram state")
+            return {"schema_version": 1, "processed": [], "bot_messages": [], "bot_message_topics": {}, "message_fingerprints": []}
+        value = require_keys(value, {"schema_version", "processed", "bot_messages"}, {"bot_message_topics", "message_fingerprints"}, "Telegram state")
         if value["schema_version"] != 1 or any(not isinstance(value[key], list) or any(not isinstance(item, str) for item in value[key]) for key in ("processed", "bot_messages")):
             raise ValueError("Telegram state is malformed")
+        topics = value.setdefault("bot_message_topics", {})
+        if not isinstance(topics, dict) or any(topic is not None and (not is_id(topic) or topic < 0) for topic in topics.values()):
+            raise ValueError("Telegram bot message topics are malformed")
+        fingerprints = value.setdefault("message_fingerprints", [])
+        if not isinstance(fingerprints, list) or any(
+            not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str)
+            or not isinstance(row[1], str) or not re.fullmatch(r"[0-9a-f]{64}", row[1])
+            for row in fingerprints
+        ):
+            raise ValueError("Telegram message fingerprints are malformed")
         return value
 
     def update_state(self, mutator):
@@ -186,6 +206,8 @@ class Life:
             mutator(state)
             state["processed"] = state["processed"][-self.config["intake"]["dedup_retention"] :]
             state["bot_messages"] = state["bot_messages"][-self.config["outbound"]["bot_message_retention"] :]
+            topics = state["bot_message_topics"]
+            state["bot_message_topics"] = {key: topics[key] for key in state["bot_messages"] if key in topics}
             boundary.atomic_json(STATE_PATH, state)
             return state
 
@@ -233,11 +255,16 @@ class Life:
                 boundary.stderr(f"Telegram pending update {name} is unreadable and stays for inspection: {error}", key=f"pending:{name}")
         return sorted(records, key=lambda record: (record["update_id"], record["key"]))
 
-    def finish(self, records):
+    def finish(self, records, fingerprints=()):
         keys = [record["key"] for record in records]
 
         def mark(state):
             state["processed"].extend(key for key in keys if key not in state["processed"])
+            cache = dict(state["message_fingerprints"])
+            for key, fingerprint in fingerprints:
+                cache.pop(key, None)
+                cache[key] = fingerprint
+            state["message_fingerprints"] = list(cache.items())[-self.config["intake"]["dedup_retention"] :]
 
         self.update_state(mark)
         for key in keys:
@@ -302,28 +329,60 @@ class Life:
         kind = update_kind(update)
         message = update.get(kind) if kind in {"message", "edited_message"} else None
         if isinstance(message, dict) and kind == "message" and isinstance(message.get("media_group_id"), str) and isinstance(message.get("chat"), dict):
-            return f"{message['chat'].get('id')}:{message['media_group_id']}"
+            return (message["chat"].get("id"), topic_of(message), sender_id(message), message["media_group_id"])
         return None
+
+    def resolve_topic(self, kind, body, chat):
+        message = body.get("message") if kind == "callback_query" else body
+        topic = topic_of(message) if isinstance(message, dict) else None
+        if chat and kind in {"callback_query", "message_reaction"}:
+            if kind == "message_reaction":
+                thread = body.get("message_thread_id")
+                topic = thread if is_id(thread) and thread > 0 else None
+            if topic is None and isinstance(message, dict) and is_id(message.get("message_id")):
+                key = f"{chat['id']}:{message['message_id']}"
+                unknown = UNKNOWN_TOPIC if kind == "message_reaction" or message.get("date") == 0 else None
+                topic = self.load_state()["bot_message_topics"].get(key, unknown)
+        return topic
 
     def chat_key(self, update):
         kind = update_kind(update)
-        chat = chat_of(update.get(kind)) if kind else None
-        return chat["id"] if chat else None
+        body = update.get(kind) if kind else None
+        chat = chat_of(body) if isinstance(body, dict) else None
+        return (chat["id"], self.resolve_topic(kind, body, chat)) if chat else None
 
     def process_unit(self, unit):
         update = unit[0]["update"]
         kind = update_kind(update)
+        if kind is None:
+            self.finish(unit)
+            return
+        body = update[kind]
+        chat = chat_of(body)
+        user = sender_id(body)
+        message = body.get("message") if kind == "callback_query" else body
+        topic = self.resolve_topic(kind, body, chat)
+        label = route_event(self.config["intake"], self.routing, chat["id"] if chat else None, topic, user)
+        if label is None:
+            self.finish(unit)
+            return
+        topic = None if topic is UNKNOWN_TOPIC else topic
+        fingerprints = []
         if kind in {"message", "edited_message"}:
             event, typing = self.message_event(unit, kind)
+            if event is not None:
+                fingerprints = [
+                    (f"{chat['id']}:{msg['message_id']}", message_fingerprint(msg, self.bot, self.config))
+                    for record in unit
+                    if is_id((msg := record["update"][kind]).get("message_id"))
+                ]
         elif kind == "callback_query":
-            event, typing = self.button_event(unit[0])
-        elif kind == "message_reaction":
-            event, typing = self.reaction_event(unit[0]), None
+            event, typing = self.button_event(unit[0], topic)
         else:
-            event, typing = None, None
+            event, typing = self.reaction_event(unit[0], topic), None
         if event is not None:
-            boundary.hand_json_idempotent(self.config["intake"]["event_label"], event, f"telegram-event-{event['event_key']}", self.config)
-        self.finish(unit)
+            boundary.hand_json_idempotent(label, event, f"telegram-event-{event['event_key']}", self.config)
+        self.finish(unit, fingerprints)
         if event is not None and typing is not None:
             self.typing_start(*typing)
 
@@ -353,6 +412,10 @@ class Life:
         addressed_by = next((address for address, _ in addressed if address is not None), None)
         if addressed_by is None:
             return self.refuse(unit[0]["update_id"], addressed[0][1], chat["id"], user_id), None
+        if kind == "edited_message":
+            previous = dict(self.load_state()["message_fingerprints"]).get(f"{chat['id']}:{first['message_id']}")
+            if previous is not None and previous == message_fingerprint(first, self.bot, self.config):
+                return self.refuse(unit[0]["update_id"], "message_edit_unchanged", chat["id"], user_id), None
         key = self.unit_key(unit)
         files, images = self.download_files(messages, key)
         primary = next((message for message in messages if message_body(message)[0]), first)
@@ -385,13 +448,8 @@ class Life:
                 event[field] = value
         return event, ((chat["id"], topic) if kind == "message" else None)
 
-    def button_event(self, record):
+    def button_event(self, record, topic):
         callback = record["update"]["callback_query"]
-        if self.config["intake"]["answer_callbacks"] and isinstance(callback.get("id"), str):
-            try:
-                self.api.call("answerCallbackQuery", {"callback_query_id": callback["id"]}, timeout=15)
-            except TelegramWireError as error:
-                boundary.stderr(f"Telegram button press {record['update_id']} could not be acknowledged: {error}", key=f"callback:{record['key']}")
         message = callback.get("message") if isinstance(callback.get("message"), dict) else {}
         chat = message.get("chat")
         user_id = sender_id(callback)
@@ -400,13 +458,17 @@ class Life:
         allowed, reason = authorize(self.config, self.access, chat["id"], user_id)
         if not allowed:
             return self.refuse(record["update_id"], reason, chat["id"], user_id), None
+        if self.config["intake"]["answer_callbacks"] and isinstance(callback.get("id"), str) and self.outbound_chat_allowed(chat["id"]):
+            try:
+                self.api.call("answerCallbackQuery", {"callback_query_id": callback["id"]}, timeout=15)
+            except TelegramWireError as error:
+                boundary.stderr(f"Telegram button press {record['update_id']} could not be acknowledged: {error}", key=f"callback:{record['key']}")
         button = {"data": callback["data"]}
         text = readable_text(*message_body(message)) if message.get("date") else ""
         limit = self.config["intake"]["reply_context_chars"]
         if text and limit:
             button["message_text"] = text if len(text) <= limit else text[:limit].rstrip() + "…"
         event = {"schema_version": 1, "event_key": record["key"], "event": "button", "addressed_by": "button", "chat": chat_view(chat), "message_id": message["message_id"], "button": button}
-        topic = topic_of(message)
         if topic is not None:
             event["topic_id"] = topic
         sender = person(callback.get("from"))
@@ -414,7 +476,7 @@ class Life:
             event["from"] = sender
         return event, (chat["id"], topic)
 
-    def reaction_event(self, record):
+    def reaction_event(self, record, topic):
         reaction = record["update"]["message_reaction"]
         chat = reaction.get("chat")
         user_id = sender_id(reaction)
@@ -432,6 +494,8 @@ class Life:
         if not change["added"] and not change["removed"]:
             return self.refuse(record["update_id"], "reaction_unchanged", chat["id"], user_id)
         event = {"schema_version": 1, "event_key": record["key"], "event": "reaction", "addressed_by": "reaction", "chat": chat_view(chat), "message_id": reaction["message_id"], "reaction": change}
+        if topic is not None:
+            event["topic_id"] = topic
         sender = person(reaction.get("user"))
         if sender is not None:
             event["from"] = sender
@@ -505,7 +569,7 @@ class Life:
 
     def typing_start(self, chat_id, topic_id):
         typing = self.config["outbound"]["typing"]
-        if typing["enabled"]:
+        if typing["enabled"] and self.outbound_chat_allowed(chat_id):
             with self.typing_lock:
                 self.typing[(chat_id, topic_id)] = {"next": 0.0, "deadline": time.monotonic() + typing["max_ms"] / 1000.0}
 
@@ -554,15 +618,18 @@ class Life:
             kind = "not_delivered" if error.category in NOT_SENT else "refused" if error.category in {"telegram_error", "unauthorized", "conflict", "boundary_rejected"} else "uncertain"
             raise OperationFailure(kind, error, progress) from None
 
-    def remember(self, message):
+    def remember(self, message, target_chat=None, target_topic=None):
         message = message if isinstance(message, dict) else {}
         chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
-        if is_id(chat.get("id")) and is_id(message.get("message_id")):
-            key = f"{chat['id']}:{message['message_id']}"
+        chat_id = chat.get("id", target_chat)
+        if is_id(chat_id) and is_id(message.get("message_id")):
+            key = f"{chat_id}:{message['message_id']}"
+            topic = topic_of(message) or target_topic
 
             def add(state):
                 if key not in state["bot_messages"]:
                     state["bot_messages"].append(key)
+                state["bot_message_topics"][key] = topic
 
             self.update_state(add)
         return message.get("message_id")
@@ -581,15 +648,25 @@ class Life:
             raise ValueError(f"Telegram {name} must fit one message of {limit} characters after formatting")
         return chunks[0]
 
+    def outbound_chat_allowed(self, chat):
+        allowed = self.routing["outbound_chats"]
+        return not allowed or (chat is not None and outbound_chat_key(chat, "Telegram chat") in allowed)
+
+    def check_outbound_chats(self, chat, args):
+        if not self.outbound_chat_allowed(chat) or ("from_chat_id" in args and not self.outbound_chat_allowed(args["from_chat_id"])):
+            raise OutboundChatNotAllowed("Telegram chat_id or from_chat_id is outside the outbound allowlist")
+
     def execute(self, handler, args):
         operation = handler["operation"]
         if operation == "bot_api":
+            self.check_outbound_chats(args.get("chat_id"), args)
             try:
                 return self.call_bot_api(handler, args)
             finally:
                 if not handler["read_only"] and "chat_id" in args:
                     self.typing_stop(args["chat_id"])
         chat = self.target(args)
+        self.check_outbound_chats(chat, args)
         try:
             return self.perform(operation, args, chat)
         finally:
@@ -599,7 +676,7 @@ class Life:
     def call_bot_api(self, handler, args):
         result = self.deliver(handler["method"], args, [], retry_safe=handler["read_only"])
         if isinstance(result, dict) and not handler["read_only"]:
-            self.remember(result)
+            self.remember(result, args.get("chat_id"), args.get("message_thread_id"))
         return {"method": handler["method"], "result": result}
 
     def perform(self, operation, args, chat):
@@ -619,7 +696,7 @@ class Life:
                     params["reply_markup"] = {"inline_keyboard": args["buttons"]}
                 if not args.get("link_preview", outbound["link_previews"]):
                     params["link_preview_options"] = {"is_disabled": True}
-                progress.append(self.remember(self.deliver("sendMessage", params, progress)))
+                progress.append(self.remember(self.deliver("sendMessage", params, progress), chat, args.get("topic_id")))
             return {"chat_id": chat, "message_ids": progress}
         if operation == "message.edit":
             params = {"chat_id": chat, "message_id": args["message_id"]}
@@ -664,7 +741,7 @@ class Life:
                 content = boundary.artifact_blob(args["blob_id"], self.config["media"]["max_upload_bytes"])
                 mime_type = mimetypes.guess_type(args["filename"])[0] or "application/octet-stream"
                 message = self.deliver(method, params, [], files={field: (args["filename"], mime_type, content)})
-            return {"chat_id": chat, "message_ids": [self.remember(message)], "kind": args["kind"]}
+            return {"chat_id": chat, "message_ids": [self.remember(message, chat, args.get("topic_id"))], "kind": args["kind"]}
         if operation == "chat.action":
             params = {"chat_id": chat, "action": args["action"]}
             if "topic_id" in args:
@@ -727,6 +804,8 @@ class Life:
             boundary.record_request(key, {"source_movement_seq": source_seq, "run": run, "operation": spec["id"], "correlation_id": correlation_id, "started_at_unix_ms": now_ms()})
         try:
             result = self.execute(handler, args)
+        except OutboundChatNotAllowed as error:
+            respond(error={"code": "outbound_chat_not_allowed", "message": str(error)})
         except ValueError as error:
             respond(error={"code": "rejected", "message": str(error)})
         except OperationFailure as failure:

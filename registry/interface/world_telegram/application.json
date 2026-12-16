@@ -5,7 +5,7 @@
   "description": "Message the tasks you connect to Telegram from your phone, and let them answer you there.",
   "category": "connector",
   "developer": "Octopus",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "icon": "message",
   "logo": "application-logo.png",
   "interfaces": [

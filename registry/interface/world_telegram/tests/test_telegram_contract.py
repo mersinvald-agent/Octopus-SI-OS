@@ -62,6 +62,85 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "public IPv4"):
             contract.validate_config(private)
 
+    def test_topic_route_priority_and_default_users(self):
+        intake = self.config["intake"]
+        intake["topic_routes"] = [
+            {"user_ids": [222], "event_label": "telegram.event.family"},
+            {"chat_id": -400, "user_ids": [222], "action": "ignore"},
+            {"chat_id": -400, "topic_id": 4, "event_label": "telegram.event.quant"},
+            {"chat_id": -400, "topic_id": 4, "user_ids": [222], "ignore": True},
+            {"chat_id": -400, "event_label": "telegram.event.general"},
+        ]
+        intake["default_allowed_user_ids"] = [111]
+        for rules in (intake["topic_routes"], list(reversed(intake["topic_routes"]))):
+            intake["topic_routes"] = rules
+            policy = contract.routing_policy(self.config, {})
+            for coordinates, expected in [
+                ((-400, 4, 222), None),
+                ((-400, 4, 111), "telegram.event.quant"),
+                ((-400, 7, 222), None),
+                ((-400, None, 111), "telegram.event.general"),
+                ((-401, 4, 222), "telegram.event.family"),
+                ((-401, 4, 111), "telegram.event"),
+                ((-401, 4, 333), None),
+                ((-401, 4, None), None),
+            ]:
+                with self.subTest(coordinates=coordinates):
+                    self.assertEqual(contract.route_event(intake, policy, *coordinates), expected)
+        intake["topic_routes"].append({"user_ids": [333], "event_label": "telegram.event"})
+        self.assertIsNone(contract.route_event(intake, contract.routing_policy(self.config, {}), 333, None, 333))
+
+    def test_route_environment_and_empty_compatibility(self):
+        intake = self.config["intake"]
+        for env in ({}, {"TELEGRAM_TOPIC_ROUTES": "[]"}):
+            policy = contract.routing_policy(self.config, env)
+            self.assertEqual(contract.route_event(intake, policy, -1, 10, 222), "telegram.event")
+        old_config = base_config()
+        for section, key in [("intake", "topic_routes_env"), ("intake", "default_allowed_user_ids_env"), ("outbound", "allowed_chat_ids_env")]:
+            del old_config[section][key]
+        contract.validate_config(old_config)
+        self.assertEqual(contract.route_event(old_config["intake"], contract.routing_policy(old_config), -1, 10, 222), "telegram.event")
+        intake["topic_routes"] = [{"chat_id": -1, "topic_id": 4, "action": "ignore"}]
+        env = {
+            "TELEGRAM_TOPIC_ROUTES": '[{"user_ids":[222],"event_label":"telegram.event.family"}]',
+            "TELEGRAM_DEFAULT_ROUTE_USERS": "111, 112",
+            "TELEGRAM_ALLOWED_OUTBOUND_CHATS": "111,-100,@Trusted_Channel",
+        }
+        policy = contract.routing_policy(self.config, env)
+        self.assertEqual(policy["default_users"], {111, 112})
+        self.assertEqual(policy["outbound_chats"], {111, -100, "@trusted_channel"})
+        self.assertIsNone(contract.route_event(intake, policy, -1, 4, 222))
+        self.assertEqual(contract.route_event(intake, policy, 222, None, 222), "telegram.event.family")
+        with mock.patch.dict(os.environ, env):
+            contract.validate_config(self.config)
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            contract.routing_policy(self.config, {"TELEGRAM_TOPIC_ROUTES": json.dumps(intake["topic_routes"])})
+
+    def test_route_contract_rejects_bad_or_ambiguous_rules(self):
+        intake = self.config["intake"]
+        for bad in [
+            {}, None, [{"chat_id": "-1", "ignore": True}],
+            [{"chat_id": True, "ignore": True}], [{"chat_id": -1, "topic_id": False, "ignore": True}],
+            [{"chat_id": -1, "event_label": ""}], [{"chat_id": -1, "event_label": "invalid/name"}],
+            [{"chat_id": -1, "ignore": 1}], [{"chat_id": -1, "action": "drop"}],
+            [{"chat_id": -1, "event_label": "telegram.event", "ignore": True}],
+            [{"chat_id": -1, "user_ids": [], "ignore": True}],
+            [{"user_ids": [True], "ignore": True}], [{"action": "ignore"}],
+            [{"user_ids": [111], "topic_id": 4, "action": "ignore"}],
+            [{"chat_id": -1, "ignore": True}, {"chat_id": -1, "topic_id": None, "action": "ignore"}],
+            [{"user_ids": [111, 222], "ignore": True}, {"user_ids": [222, 333], "action": "ignore"}],
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                intake["topic_routes"] = bad
+                contract.validate_config(self.config)
+        del intake["topic_routes"]
+        for value in ("", "[", "null", '[{"chat_id":-1,"chat_id":-2,"ignore":true}]'):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"TELEGRAM_TOPIC_ROUTES": value}), self.assertRaises(ValueError):
+                contract.validate_config(self.config)
+        for key, bad in [("TELEGRAM_DEFAULT_ROUTE_USERS", "@user"), ("TELEGRAM_ALLOWED_OUTBOUND_CHATS", "invalid")]:
+            with mock.patch.dict(os.environ, {key: bad}), self.assertRaises(ValueError):
+                contract.validate_config(self.config)
+
     def test_markdown_becomes_escaped_telegram_html(self):
         rendered = render.render_chunks("# Plan\n**bold** snake_case `a<b>&` [docs](https://example.com/?a=1&b=2) [x](javascript:alert(1))\n> quoted **line**\n- item\n```py\nif a < b:\n    pass\n```", "markdown", 4096)
         self.assertEqual(rendered, ['<b>Plan</b>\n<b>bold</b> snake_case <code>a&lt;b&gt;&amp;</code> <a href="https://example.com/?a=1&amp;b=2">docs</a> [x](javascript:alert(1))\n<blockquote>quoted <b>line</b></blockquote>\n• item\n<pre><code class="language-py">if a &lt; b:\n    pass</code></pre>'])
@@ -278,6 +357,140 @@ class LifeTests(unittest.TestCase):
             self.assertEqual(image["artifact"]["payload_content_hash"], octopus_content_hash(data))
         self.config["media"]["max_images_per_event"] = 1
         self.assertEqual(len(self.life.download_files([update["message"] for update in photos], "again")[1]), 1)
+
+    def configure_routes(self, rules=(), default_users=(), outbound=()):
+        self.config["intake"].update(topic_routes=list(rules), default_allowed_user_ids=list(default_users))
+        self.config["outbound"]["allowed_chat_ids"] = list(outbound)
+        self.life = self.module.Life(self.config, self.module.resolve_access(self.config), BOT, self.api)
+
+    def test_ignored_topic_does_not_emit_download_ack_or_type(self):
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        self.configure_routes([
+            {"chat_id": -400, "topic_id": 4, "action": "ignore"},
+            {"chat_id": -400, "topic_id": 5, "event_label": "telegram.event.quant"},
+        ])
+        first = message("@octo_bot feed", chat=chat, message_thread_id=4, is_topic_message=True,
+                        document={"file_id": "file", "file_unique_id": "unique"})
+        second = message("@octo_bot quant", chat=chat, message_id=6, message_thread_id=5, is_topic_message=True,
+                         entities=[{"type": "mention", "offset": 0, "length": 9}])
+        self.deliver(
+            {"update_id": 70, "message": first},
+            {"update_id": 71, "callback_query": {"id": "cb", "from": {"id": 111}, "message": first, "data": "ok"}},
+            {"update_id": 72, "message": second},
+        )
+        self.assertEqual([label for label, _ in self.handed], ["telegram.event.quant"])
+        self.assertEqual(set(self.life.typing), {(-400, 5)})
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.life.load_pending(), [])
+
+    def test_deferred_topic_does_not_block_other_topics_in_same_forum(self):
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        self.configure_routes(
+            rules=[
+                {"chat_id": -400, "topic_id": 19, "event_label": "telegram.event.agent_feed", "user_ids": [111]},
+            ],
+            default_users=[111],
+        )
+        failed = []
+
+        def flaky_hand(manifest_path, evidence=None):
+            manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            payload = json.loads(Path(manifest["payload_path"]).read_text(encoding="utf-8"))
+            if manifest["label"] == "telegram.event.agent_feed":
+                failed.append(payload["message_id"])
+                raise RuntimeError("policy.interface_binding_denied")
+            return self.hand(manifest_path, evidence)
+
+        u1 = {"update_id": 201, "message": message("@octo_bot /feed status", chat=chat, message_id=10, message_thread_id=19, is_topic_message=True,
+                                                    entities=[{"type": "mention", "offset": 0, "length": 9}])}
+        u2 = {"update_id": 202, "message": message("@octo_bot hello home", chat=chat, message_id=11, message_thread_id=4, is_topic_message=True,
+                                                    entities=[{"type": "mention", "offset": 0, "length": 9}])}
+        u3 = {"update_id": 203, "message": message("@octo_bot /feed help", chat=chat, message_id=12, message_thread_id=19, is_topic_message=True,
+                                                    entities=[{"type": "mention", "offset": 0, "length": 9}])}
+        self.assertEqual(self.life.persist_updates([u1, u2, u3]), 3)
+        with mock.patch.object(self.boundary, "hand_artifact", side_effect=flaky_hand):
+            self.life.process_pending()
+        self.assertEqual(failed, [10])
+        self.assertEqual([(label, payload["message_id"]) for label, payload in self.handed], [("telegram.event", 11)])
+        pending = {record["update_id"]: record["attempts"] for record in self.life.load_pending()}
+        self.assertEqual(pending, {201: 1, 203: 0})
+
+    def test_authorization_and_fallback_precede_callback_answer(self):
+        self.configure_routes(default_users=[111])
+        body = message("button")
+        self.deliver({"update_id": 80, "callback_query": {"id": "bad", "from": {"id": 222}, "message": body, "data": "ok"}})
+        self.assertEqual((self.api.calls, self.handed), ([], []))
+        self.life.access["users"].add(222)
+        self.deliver(
+            {"update_id": 81, "callback_query": {"id": "no-route", "from": {"id": 222}, "message": body, "data": "ok"}},
+            {"update_id": 82, "message": message("no route", sender=222)},
+            {"update_id": 83, "callback_query": {"id": "good", "from": {"id": 111}, "message": body, "data": "ok"}},
+        )
+        self.assertEqual(self.api.calls, [("answerCallbackQuery", {"callback_query_id": "good"})])
+        self.assertEqual([(label, event["event"]) for label, event in self.handed], [("telegram.event", "button")])
+
+    def test_reaction_recovers_topic_or_drops_unknown_old_forum_entry(self):
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        self.configure_routes([
+            {"chat_id": -400, "topic_id": 4, "ignore": True},
+            {"chat_id": -400, "topic_id": 5, "event_label": "telegram.event.quant"},
+        ])
+        self.life.remember({"chat": chat, "message_id": 501, "message_thread_id": 4})
+        self.life.remember({"message_id": 502}, -400, 5)
+        # Receipt from an older driver has ownership, but no topic.
+        self.life.update_state(lambda state: state["bot_messages"].append("-400:503"))
+        for message_id in (501, 502, 503):
+            self.deliver({"update_id": message_id, "message_reaction": {
+                "chat": chat, "message_id": message_id, "user": {"id": 111}, "old_reaction": [],
+                "new_reaction": [{"type": "emoji", "emoji": "👀"}],
+            }})
+        self.assertEqual([(label, event["topic_id"], event["message_id"]) for label, event in self.handed],
+                         [("telegram.event.quant", 5, 502)])
+        self.assertEqual(self.life.typing, {})
+
+    def test_unchanged_edit_is_dropped_but_changed_and_uncached_edits_pass(self):
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        original = message("@octo_bot status", chat=chat, message_thread_id=4, is_topic_message=True,
+                           entities=[{"type": "mention", "offset": 0, "length": 9}],
+                           document={"file_id": "old", "file_unique_id": "stable"})
+        same = dict(original, edit_date=100, document={"file_id": "rotated", "file_unique_id": "stable"})
+        changed = dict(same, edit_date=101, text="@octo_bot changed")
+        changed_media = dict(changed, edit_date=102, document={"file_id": "new", "file_unique_id": "different"})
+        self.config["media"]["download_enabled"] = False
+        with mock.patch.object(self.life, "refuse", wraps=self.life.refuse) as refuse:
+            self.deliver(
+                {"update_id": 91, "message": original},
+                {"update_id": 92, "edited_message": same},
+                {"update_id": 93, "edited_message": changed},
+                {"update_id": 94, "edited_message": changed_media},
+                {"update_id": 95, "edited_message": dict(changed_media, edit_date=103)},
+                {"update_id": 96, "edited_message": dict(same, message_id=42)},
+            )
+        self.assertEqual([call.args[1] for call in refuse.call_args_list], ["message_edit_unchanged"] * 2)
+        self.assertEqual([event["event"] for _, event in self.handed], ["message", "message_edited", "message_edited", "message_edited"])
+        self.assertEqual(self.handed[1][1]["message"]["text"], "@octo_bot changed")
+        self.assertEqual(self.handed[-1][1]["message_id"], 42)
+
+    def test_outbound_allowlist_guards_explicit_implicit_and_source_chats(self):
+        self.configure_routes(outbound=[111, -400, "@Trusted_Channel"])
+        for seq, op, args in [
+            (10, "send_message", {"chat_id": 222, "text": "blocked"}),
+            (11, "send_file", {"chat_id": 222, "file_id": "file"}),
+            (12, "get_chat", {"chat_id": "@unknown_channel"}),
+            (13, "forward_message", {"chat_id": 111, "from_chat_id": -401, "message_id": 5}),
+            (14, "copy_message", {"chat_id": -401, "from_chat_id": 111, "message_id": 5}),
+            (15, "send_chat_action", {"chat_id": 222}),
+        ]:
+            with self.subTest(operation=op):
+                _, result = self.request(seq, f"telegram.{op}", args)
+                self.assertEqual(result["error"]["code"], "outbound_chat_not_allowed")
+        self.life.access["home_chat"] = 222
+        self.assertEqual(self.request(16, "telegram.send_message", {"text": "blocked"})[1]["error"]["code"], "outbound_chat_not_allowed")
+        self.assertEqual(self.api.calls, [])
+        self.life.access["home_chat"] = -400
+        self.assertTrue(self.request(17, "telegram.send_message", {"text": "ok"})[1]["ok"])
+        self.assertTrue(self.request(18, "telegram.get_chat", {"chat_id": "@trusted_channel"})[1]["ok"])
+        self.assertTrue(self.request(19, "telegram.copy_message", {"chat_id": -400, "from_chat_id": 111, "message_id": 5})[1]["ok"])
 
     def request(self, seq, operation, arguments, correlation_id="call-1", label="telegram.operation.request"):
         body = {"operation": operation, "arguments": arguments, "correlation_id": correlation_id} if correlation_id else {"operation": operation, "arguments": arguments}

@@ -32,7 +32,10 @@
         "PATH",
         "TELEGRAM_ALLOWED_CHATS",
         "TELEGRAM_ALLOW_ALL_USERS",
-        "TELEGRAM_FREE_RESPONSE_CHATS"
+        "TELEGRAM_FREE_RESPONSE_CHATS",
+        "TELEGRAM_TOPIC_ROUTES",
+        "TELEGRAM_DEFAULT_ROUTE_USERS",
+        "TELEGRAM_ALLOWED_OUTBOUND_CHATS"
       ],
       "inherit_env_from_interface": [
         "/interface_driver_config/private_config/environment/bot_token_env",

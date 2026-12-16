@@ -2,7 +2,7 @@
   "schema": "octopus.local_package",
   "schema_version": 1,
   "id": "world_telegram",
-  "version": "3.0.0",
+  "version": "3.1.1",
   "product_kind": "application",
   "product_id": "world_telegram",
   "release_status": "optional",
@@ -17,7 +17,67 @@
     {
       "registry_kind": "interface",
       "owner": "world_telegram",
-      "primary": true
+      "primary": true,
+      "configuration": [
+        {
+          "path": "config.json",
+          "fields": [
+            {
+              "pointer": "/intake/topic_routes",
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "pointer": "/intake/default_allowed_user_ids",
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            },
+            {
+              "pointer": "/outbound/allowed_chat_ids",
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "path": "interface.json",
+          "fields": [
+            {
+              "pointer": "/interface_driver_config/private_config/environment/bot_token_env",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "pointer": "/interface_driver_config/private_config/environment/allowed_user_ids_env",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "pointer": "/interface_driver_config/private_config/environment/home_chat_env",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "registry_kind": "artifact",

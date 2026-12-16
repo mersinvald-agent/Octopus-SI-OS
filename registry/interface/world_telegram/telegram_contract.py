@@ -158,6 +158,128 @@ def _id_list(values, name, kind):
     return checked
 
 
+# Distinguish an unscoped selector from the exact General/no-topic selector.
+ANY_TOPIC = object()
+UNKNOWN_TOPIC = object()
+
+
+def require_artifact_label(value, name):
+    value = require_string(value, name, maximum=128)
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
+        raise ValueError(f"{name} must be an artifact label")
+    return value
+
+
+def env_name(config, key, name):
+    if key not in config:
+        return None
+    value = require_string(config[key], f"{name}.{key}")
+    if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", value):
+        raise ValueError(f"{name}.{key} must name an environment variable")
+    return value
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("topic route JSON contains a duplicate object key")
+        result[key] = value
+    return result
+
+
+def compile_topic_routes(intake, environ):
+    compiled = {}
+    sources = [("intake.topic_routes", intake.get("topic_routes", []))]
+    name = env_name(intake, "topic_routes_env", "intake")
+    if name is not None and name in environ:
+        try:
+            sources.append((name, json.loads(environ[name], object_pairs_hook=unique_json_object)))
+        except ValueError as error:
+            raise ValueError(f"{name} must contain valid topic routes JSON") from error
+    for source, rules in sources:
+        if not isinstance(rules, list):
+            raise ValueError(f"{source} must be an array")
+        for index, rule in enumerate(rules):
+            context = f"{source}[{index}]"
+            require_keys(rule, set(), {"chat_id", "topic_id", "user_ids", "event_label", "action", "ignore"}, context)
+            chat = rule.get("chat_id")
+            if chat is not None and not is_id(chat):
+                raise ValueError(f"{context}.chat_id must be a numeric Telegram chat id")
+            users = _id_list(rule["user_ids"], f"{context}.user_ids", "user") if "user_ids" in rule else [None]
+            if not users or (chat is None and users == [None]):
+                raise ValueError(f"{context} needs a chat_id or a nonempty user_ids list")
+            if chat is None and "topic_id" in rule:
+                raise ValueError(f"{context}.topic_id requires a chat_id")
+            topic = rule.get("topic_id", None if users == [None] else ANY_TOPIC)
+            if topic is not ANY_TOPIC and topic is not None:
+                require_user_id(topic, f"{context}.topic_id")
+            actions = set(rule) & {"event_label", "action", "ignore"}
+            if actions == {"event_label"}:
+                label = require_artifact_label(rule["event_label"], f"{context}.event_label")
+            elif (actions == {"action"} and rule["action"] == "ignore") or (actions == {"ignore"} and rule["ignore"] is True):
+                label = None
+            else:
+                raise ValueError(f"{context} needs exactly one event_label or ignore action")
+            for user in users:
+                selector = (chat, topic, user)
+                if selector in compiled:
+                    raise ValueError(f"{context} repeats a topic route selector")
+                compiled[selector] = label
+    return compiled
+
+
+def outbound_chat_key(value, name):
+    chat = require_chat_id(value, name)
+    return chat.casefold() if isinstance(chat, str) else chat
+
+
+def policy_list(section, key, name, environ, kind):
+    scope = f"{name}.{key}"
+    values = section.get(key, [])
+    if kind == "user":
+        checked = set(_id_list(values, scope, kind))
+    else:
+        if not isinstance(values, list):
+            raise ValueError(f"{scope} must be an array")
+        checked = {outbound_chat_key(value, scope) for value in values}
+        if len(checked) != len(values):
+            raise ValueError(f"{scope} contains duplicate chats")
+    variable = env_name(section, f"{key}_env", name)
+    raw = environ.get(variable, "") if variable is not None else ""
+    if not raw.strip():
+        return checked
+    if kind == "user":
+        return parse_ids(raw, variable, kind)
+    return {outbound_chat_key(value, variable) for value in re.split(r"[\s,]+", raw.strip())}
+
+
+def routing_policy(config, environ=None):
+    environ = os.environ if environ is None else environ
+    intake = config["intake"]
+    routes = compile_topic_routes(intake, environ)
+    return {
+        "routes": routes,
+        "topic_scoped_chats": {chat for chat, topic, _ in routes if topic is not ANY_TOPIC},
+        "default_users": policy_list(intake, "default_allowed_user_ids", "intake", environ, "user"),
+        "outbound_chats": policy_list(config["outbound"], "allowed_chat_ids", "outbound", environ, "chat"),
+    }
+
+
+def route_event(intake, policy, chat, topic, user):
+    if topic is UNKNOWN_TOPIC and chat in policy["topic_scoped_chats"]:
+        return None
+    routes = policy["routes"]
+    selectors = [(chat, topic, user), (chat, topic, None), (chat, ANY_TOPIC, user)]
+    if user is not None:
+        selectors.append((None, ANY_TOPIC, user))
+    default = intake["event_label"]
+    label = next((routes[key] for key in selectors if key in routes), default)
+    if label == default and policy["default_users"] and user not in policy["default_users"]:
+        return None
+    return label
+
+
 def validate_environment(value):
     environment = require_keys(value, set(ENVIRONMENT_KEYS), set(), "Telegram interface environment")
     names = [require_string(environment[key], f"Telegram interface environment.{key}") for key in ENVIRONMENT_KEYS]
@@ -195,10 +317,10 @@ def validate_config(config):
     intake = require_keys(
         config["intake"],
         {"event_label", "allowed_updates", "long_poll_timeout_s", "network_backoff_ms", "network_backoff_cap_ms", "conflict_backoff_ms", "conflict_backoff_cap_ms", "max_pending_events", "pending_retry_cap_ms", "pending_max_age_ms", "offset_max_idle_ms", "dedup_retention", "media_group_quiet_ms", "answer_callbacks", "reply_context_chars"},
-        set(),
+        {"topic_routes", "topic_routes_env", "default_allowed_user_ids", "default_allowed_user_ids_env"},
         "Telegram intake",
     )
-    require_string(intake["event_label"], "Telegram intake.event_label")
+    require_artifact_label(intake["event_label"], "Telegram intake.event_label")
     updates = require_string_list(intake["allowed_updates"], "Telegram intake.allowed_updates")
     unknown_updates = sorted(set(updates) - set(SUPPORTED_UPDATES))
     if unknown_updates:
@@ -259,7 +381,7 @@ def validate_config(config):
     outbound = require_keys(
         config["outbound"],
         {"max_message_chars", "max_caption_chars", "max_text_chars", "max_messages_per_operation", "max_manifest_bytes", "max_payload_bytes", "max_buttons", "link_previews", "unsent_retry_window_ms", "unsent_retry_backoff_cap_ms", "bot_message_retention", "typing"},
-        set(),
+        {"allowed_chat_ids", "allowed_chat_ids_env"},
         "Telegram outbound",
     )
     for key, low, high in (
@@ -280,6 +402,7 @@ def validate_config(config):
     require_bool(typing["enabled"], "Telegram outbound.typing.enabled")
     require_int(typing["refresh_ms"], "Telegram outbound.typing.refresh_ms", 1000, 5000)
     require_int(typing["max_ms"], "Telegram outbound.typing.max_ms", 1000, 600000)
+    routing_policy(config)
     return config
 
 
@@ -602,6 +725,17 @@ def message_content(message, bot, files, config):
     if isinstance(message.get("media_group_id"), str):
         content["media_group_id"] = message["media_group_id"]
     return content
+
+
+def message_fingerprint(message, bot, config):
+    text, entities = message_body(message)
+    media = [
+        (item["kind"], item["blob"].get("file_unique_id") or item["blob"]["file_id"])
+        for item in media_items(message, config["media"]["max_download_bytes"])
+    ]
+    content = [text, entities, media, message_content(message, bot, [], config)]
+    canonical = json.dumps(content, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 def reaction_names(reactions):
