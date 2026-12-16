@@ -1033,6 +1033,18 @@ impl OrderedArguments {
         self.writes.get(1).is_some_and(|entry| same_write_path(entry.path(), path))
     }
 
+    // Only for an exact call payload already proven in this session. Recreate
+    // arguments from the admitted bytes, never from a cached patch or record.
+    pub(super) fn replay_patch(&self, maximum: u64) -> Result<Option<(Vec<u8>, FileWriteCallArguments)>, String> {
+        let Some(OrderedEntry::Patch(entry)) = self.writes.get(1) else { return Ok(None); };
+        let before = entry.expected_before_content.decode(&entry.expected_before_hash, &mut DecodeBudget::new(maximum)?)?;
+        Ok(Some((before.into_bytes(), FileWriteCallArguments {
+            path: entry.path.clone(), patch: entry.patch.clone(),
+            expected_before_hash: entry.expected_before_hash.clone(), expected_after_hash: entry.expected_after_hash.clone(),
+            json_format: entry.json_format,
+        })))
+    }
+
     pub fn checked_call(
         &self,
         writer: &CheckedRunWriter,

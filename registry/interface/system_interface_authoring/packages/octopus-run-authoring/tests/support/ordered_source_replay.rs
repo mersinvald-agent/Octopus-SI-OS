@@ -372,6 +372,46 @@ async fn exercise_interrupted_source_order(
         let rows = ledger_rows::replay::Cache::default();
         rows.validate_provider(&chain[0]).unwrap();
         rows.validate_provider(&chain[0]).unwrap();
+        // The warm path must not use a successful prefix as evidence of
+        // current admission. Exercise both direct and detached writer pairs.
+        let _scope = rows.enter();
+        let start = proof[proof.len()-2].seq.0-1;
+        let writer = declared_provider_run_writer(&record, &attached.ctx.interface, &profile).unwrap();
+        let replay = || {
+            let mut reader = FileCheckedRunReader::open(&evidence, Some(start)).unwrap();
+            let first = reader.next_sequence();
+            checked_run_file_chain_with_reader(&mut reader, &attached.run_path, &before,
+                CheckedRunTarget::Snapshot(connected.content.as_bytes()), start, first,
+                None, std::slice::from_ref(&writer), &[], Some(&attached.config), None)
+        };
+        let after_hash = ContentHash::of_bytes(connected.content.as_bytes());
+        let image = attached.ctx.blobs_dir.join(after_hash.to_hex());
+        std::fs::write(&image, connected.content.as_bytes()).unwrap();
+        for _ in 0..2 { assert_eq!(replay().unwrap().len(),1); }
+        let pinned = proof[proof.len()-2].artifact.as_ref().unwrap();
+        let manifest: InterfaceArtifactManifest = serde_json::from_slice(&std::fs::read(
+            attached.ctx.blobs_dir.join(pinned.content.to_hex())).unwrap()).unwrap();
+        let path = attached.ctx.blobs_dir.join(manifest.payload_content_hash.unwrap());
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path,b"tampered").unwrap();
+        assert!(replay().is_err());
+        std::fs::write(path,original).unwrap();
+        let write = |v:&[Movement]| std::fs::write(&attached.ctx.movements_path,
+            v.iter().map(|row|format!("{}\n",serde_json::to_string(row).unwrap())).collect::<String>()).unwrap();
+        let mut branch = proof.clone();
+        for row in &proof[proof.len()-2..] {
+            let mut duplicate = row.clone();
+            duplicate.seq.0 = branch.len() as u64;
+            branch.push(duplicate);
+        }
+        write(&branch);
+        assert!(replay().is_err());
+        write(&proof[..proof.len()-1]);
+        assert!(replay().is_err());
+        write(&proof);
+        assert_eq!(replay().unwrap().len(),1);
+        drop(_scope);
+
         let next = RunRecord::from_bytes(&chain[0].after).unwrap();
         let config = attempt_config(&next,&attached.config).unwrap();
         let expected_roles = if detached { vec![role.id.clone()] } else { vec![role.id.clone(),scoped.id.clone()] };

@@ -1,4 +1,5 @@
 use super::*;
+use ledger_rows::replay::proof;
 
 pub struct CheckedRunEvidence<'a> {
     pub movements_path: &'a Path,
@@ -11,6 +12,8 @@ pub struct CheckedRunEvidence<'a> {
 
 pub trait CheckedRunEvidenceReader {
     fn max_payload_bytes(&self) -> u64;
+    // Optional copy of a derived image, never evidence. Hash checked by the caller.
+    fn derived_image(&self, _hash: &ContentHash) -> Option<Vec<u8>> { None }
     fn capability_payload_proof(
         &mut self,
         _provider: &InterfaceId,
@@ -251,6 +254,10 @@ impl CheckedRunEvidenceReader for FileCheckedRunReader<'_> {
         )
     }
     fn max_payload_bytes(&self) -> u64 { self.evidence.max_payload_bytes }
+    fn derived_image(&self, hash: &ContentHash) -> Option<Vec<u8>> {
+        octopus_interfaces::read_artifact_carrier_file_bounded(
+            &self.evidence.blobs_dir.join(hash.to_hex()), self.evidence.max_payload_bytes).ok()
+    }
     fn source_context_snapshot(&mut self, record: &RunRecord, config: &RunAuthoringConfig, source: u64, rebase: &[ArtifactRef]) -> Result<(serde_json::Value, Vec<(ArtifactRef, u64)>), String> {
         source_withdrawal::source_snapshot_from_evidence(self.evidence, self.provider_context.as_ref(), record, config, source, rebase)
     }
@@ -384,7 +391,9 @@ pub(crate) fn checked_run_file_chain_with_reader(
         }
     }
     validate_checked_run_writers(writers)?;
+    let scope = proof::ScopeKey::new(connection_config, path, reader.max_payload_bytes())?;
     struct Candidate {
+        key: Option<ContentHash>,
         writer: CheckedRunWriter,
         call: Movement,
         arguments: FileWriteCallArguments,
@@ -450,10 +459,21 @@ pub(crate) fn checked_run_file_chain_with_reader(
             let call: octopus_tool_handlers::ToolCallArtifact = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
             if call.tool != writer.tool { continue; }
             if call.label.as_deref().is_some_and(|label| label != writer.call_label) { return Err("checked run call label differs from its admitted manifest".into()); }
+            let mut key = None;
             let (arguments, ordered, before) = if call.arguments.get("ordered").is_some() {
                 let ordered: writer_run::OrderedArguments = serde_json::from_value(call.arguments).map_err(|e|e.to_string())?;
                 if !ordered.targets(path) { continue; }
-                let (before, arguments) = ordered.checked_call(writer,&snapshot,path,reader.max_payload_bytes())?;
+                let mut replay = None;
+                if let Some(scope) = &scope {
+                    let k = scope.call_key(writer, &movement, &payload, snapshot_hash)?;
+                    if scope.checked_call(k)? { replay = ordered.replay_patch(reader.max_payload_bytes())?; }
+                    key = Some(k);
+                }
+                let (before, arguments) = if let Some(pair) = replay { pair } else {
+                    let pair = ordered.checked_call(writer,&snapshot,path,reader.max_payload_bytes())?;
+                    if let (Some(scope), Some(k)) = (&scope, key) { scope.remember_call(k)?; }
+                    pair
+                };
                 (arguments,Some(ordered),before)
             } else {
                 if runtime.run != original.id {
@@ -470,7 +490,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
                 return Err("checked run write was not admitted under its exact writer and before snapshot".into());
             }
             let correlation = call.correlation_id.ok_or("checked run write has no immutable correlation")?;
-            if calls.len() >= 1024 || calls.insert((writer.owner.clone(), correlation), Candidate { writer: writer.clone(), call: movement, arguments, ordered, before }).is_some() {
+            if calls.len() >= 1024 || calls.insert((writer.owner.clone(), correlation), Candidate { key, writer: writer.clone(), call: movement, arguments, ordered, before }).is_some() {
                 return Err("checked authoring calls exceed their bound or repeat a correlation".into());
             }
         } else if let Some(writer) = result_writer {
@@ -485,7 +505,19 @@ pub(crate) fn checked_run_file_chain_with_reader(
             if candidate.writer != *writer { return Err("checked run result came from a different declared writer".into()); }
             if let Some(ordered) = &candidate.ordered {
                 let mut image = None;
-                let effect = ordered.checked_result_with_image(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0,&mut image)?;
+                let result_key = candidate.key.map(|k| proof::digest(&(k, &movement, snapshot_hash, ContentHash::of_bytes(&payload)))).transpose()?;
+                if let (Some(scope), Some(key)) = (&scope, result_key) {
+                    if let Some(hash) = scope.applied(key)? {
+                        image = reader.derived_image(&hash).filter(|bytes| ContentHash::of_bytes(bytes) == hash);
+                    }
+                }
+                let effect = if image.is_some() { writer_run::OrderedTargetEffect::Applied } else {
+                    let effect = ordered.checked_result_with_image(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0,&mut image)?;
+                    if let (Some(scope), Some(key), Some(bytes), writer_run::OrderedTargetEffect::Applied) = (&scope, result_key, &image, effect) {
+                        scope.remember_applied(key, bytes)?;
+                    }
+                    effect
+                };
                 if effect == writer_run::OrderedTargetEffect::Refused || writer_run::target_untouched(&result, effect) { continue; }
                 let prospective = match image {
                     Some(bytes) => bytes,
@@ -498,12 +530,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
                     uncertain.push(transition);
                     continue;
                 }
-                generated_artifacts::validate_generated_transition(reader,&transition)?;
-                input_artifacts::validate_input_transition(reader, &transition)?;
-                validate_verified_input_transition(reader,&transition)?;
-                input_revision::validate_rearm_evidence(reader, &transition, path)?;
-                source_withdrawal::validate_evidence(reader, &transition)?;
-                rejected_final::validate_evidence(reader, &transition)?;
+                proof::prove(scope.as_ref(), reader, &transition, path)?;
                 if transitions.len() >= 1024 { return Err("checked authoring transitions exceed their evidence bound".into()); }
                 transitions.push(transition);
                 continue;
@@ -533,12 +560,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
             let mut transition = CheckedRunTransition { writer: candidate.writer, before: candidate.before, after: prospective, call: candidate.call, result: movement, capability_payload: None, foreign: false };
             capability_amendment::capture_transition_payload(reader, &mut transition)?;
             if transitions.len() >= 1024 { return Err("checked authoring transitions exceed their evidence bound".into()); }
-            generated_artifacts::validate_generated_transition(reader,&transition)?;
-            input_artifacts::validate_input_transition(reader, &transition)?;
-            validate_verified_input_transition(reader, &transition)?;
-            input_revision::validate_rearm_evidence(reader, &transition, path)?;
-            source_withdrawal::validate_evidence(reader, &transition)?;
-            rejected_final::validate_evidence(reader, &transition)?;
+            proof::prove(scope.as_ref(), reader, &transition, path)?;
             transitions.push(transition);
         }
     }
@@ -1042,16 +1064,20 @@ pub(crate) fn checked_provider_run_advance_state_cached(
     let chain = checked_run_file_chain_with_reader(&mut reader, path, before, CheckedRunTarget::Snapshot(after), first, scan_start,
         None, &writers, &[], Some(config), None)?;
     let _phase = crate::HandoffTimer::start("validate_transitions");
+    let scope = proof::ScopeKey::new(Some(config), path, limits.max_payload_bytes)?.ok_or("missing replay scope")?;
     for transition in &chain {
-        let original = cache.parsed(&transition.before)?;
-        let next = cache.parsed(&transition.after)?;
-        if !transition.foreign
-            && payload_artifact_bindings(&original, &config.provider_interface)? != payload_artifact_bindings(&next, &config.provider_interface)?
-            && !(transition.writer == provider_writer && input_revision::is_payload_revision(&original, &next, &config.provider_interface)?) {
-            return Err("checked owner advance changed the exact payload selection".into());
-        }
-        if transition.writer == provider_writer { cache.validate_provider(transition)?; }
-        else { validate_checked_owner_transition(transition)?; }
+        scope.selection(transition, || {
+            let original = cache.parsed(&transition.before)?;
+            let next = cache.parsed(&transition.after)?;
+            if !transition.foreign
+                && payload_artifact_bindings(&original, &config.provider_interface)? != payload_artifact_bindings(&next, &config.provider_interface)?
+                && !(transition.writer == provider_writer && input_revision::is_payload_revision(&original, &next, &config.provider_interface)?) {
+                return Err("checked owner advance changed the exact payload selection".into());
+            }
+            if transition.writer == provider_writer { cache.validate_provider(transition)?; }
+            else { validate_checked_owner_transition(transition)?; }
+            Ok(())
+        })?;
     }
     Ok(chain)
 }

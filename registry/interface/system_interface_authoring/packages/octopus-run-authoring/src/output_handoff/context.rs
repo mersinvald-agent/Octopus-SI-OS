@@ -16,11 +16,8 @@ impl ProviderOutputHandoff {
                 candidates.insert(sequence, None);
             } else {
                 let rows = &self.session.replay;
-                let mut seeds = vec![Arc::new(current_record.clone())];
-                for transition in observed_chain {
-                    seeds.push(rows.parsed(&transition.before)?);
-                    seeds.push(rows.parsed(&transition.after)?);
-                }
+                let seeds = std::iter::once(Ok(Arc::new(current_record.clone())))
+                    .chain(observed_chain.iter().flat_map(|t| [&t.before, &t.after]).map(|bytes| rows.parsed(bytes)));
                 let has_source = {
                     let mut index = self.session.index()?;
                     index.catch_up()?;
@@ -30,11 +27,12 @@ impl ProviderOutputHandoff {
                             && rows.iter().any(|row| row.seq == self.source_movement_seq)
                     })
                 };
-                if has_source {
+                let source_record = if has_source {
                     let (_, source) = self.session.index()?.exact_provider_source_outbound(&self.config.run, &self.config.provider_interface, self.source_movement_seq)?;
-                    seeds.push(Arc::new(indexed_source_run_record(&self.ctx, &source, self.source_movement_seq)?));
-                }
-                for record in seeds {
+                    Some(Ok(Arc::new(indexed_source_run_record(&self.ctx, &source, self.source_movement_seq)?)))
+                } else { None };
+                for record in seeds.chain(source_record) {
+                    let record = record?;
                     if record.id != current_record.id {
                         return Err("failed context history changed run scope".into());
                     }

@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod proof;
 
 // Only pure computations over exact inputs. Never cache admission, evidence reads,
 // branch selection, or the current tip. All of those precede this lookup.
@@ -6,6 +7,7 @@ use super::*;
 pub(crate) struct Replay {
     parsed: std::collections::VecDeque<(ContentHash, usize, Arc<RunRecord>)>,
     bytes: usize,
+    proofs: proof::Proofs,
     snapshots: std::collections::VecDeque<(ContentHash, InterfaceId, Arc<Coverage>)>,
     valid: std::collections::VecDeque<(Key, CheckedRunWriter)>,
 }
@@ -31,19 +33,28 @@ impl Cache {
                 .lock()
                 .map_err(|_| "poisoned replay cache".to_string())
         };
-        if let Some((_, _, record)) = lock()?.parsed.iter().find(|r| r.0 == hash) {
-            return Ok(record.clone());
+        {
+            let mut cache = lock()?;
+            if let Some(i) = cache.parsed.iter().position(|r| r.0 == hash) {
+                let item = cache.parsed.remove(i).ok_or("invalid replay slot")?;
+                let record = item.2.clone();
+                cache.parsed.push_back(item);
+                return Ok(record);
+            }
         }
         let record = Arc::new(RunRecord::from_bytes(bytes).map_err(|e| e.to_string())?);
-        const LIMIT: usize = 64 * 1024 * 1024;
-        if bytes.len() <= LIMIT {
+        // The JSON DOM dominates storage. Charge an estimate, not raw bytes;
+        // the independent entry limit keeps long histories out of the LRU.
+        const LIMIT: usize = 32 * 1024 * 1024;
+        let cost = bytes.len().saturating_mul(12);
+        if cost <= LIMIT {
             let mut cache = lock()?;
-            while cache.bytes + bytes.len() > LIMIT || cache.parsed.len() >= 160 {
+            while cache.bytes + cost > LIMIT || cache.parsed.len() >= 4 {
                 let (_, size, _) = cache.parsed.pop_front().ok_or("invalid replay budget")?;
                 cache.bytes -= size;
             }
-            cache.bytes += bytes.len();
-            cache.parsed.push_back((hash, bytes.len(), record.clone()));
+            cache.bytes += cost;
+            cache.parsed.push_back((hash, cost, record.clone()));
         }
         Ok(record)
     }
