@@ -2647,3 +2647,20 @@
         std::fs::remove_file(&ctx.ledger_index_path).unwrap();
         assert!(replay_provider_source(&ctx, &RunId::new("run-a"), 1).is_err());
     }
+
+    #[test]
+    fn interrupted_request_absence_uses_request_not_response_and_requires_full_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &descriptor());
+        let file = artifact(temp.path(), "vendor.operation.request",
+            serde_json::json!({"correlation_id":"c1","operation":"react","arguments":{}}));
+        let row = movement(0, MovementKind::InterfaceArrival, Endpoint::Interface(ctx.interface.clone()),
+            Endpoint::Interface("worker".into()), cache_artifact(&ctx,&file));
+        write_movements(&ctx.movements_path, &[row]);
+        assert!(!absent_request(&ctx,None,"c1").unwrap());
+        assert!(absent_request(&ctx,None,"c2").unwrap());
+        let mut data = std::fs::read(&ctx.movements_path).unwrap();
+        data.extend_from_slice(b"{");
+        std::fs::write(&ctx.movements_path,data).unwrap();
+        assert!(!absent_request(&ctx,None,"c2").unwrap());
+    }

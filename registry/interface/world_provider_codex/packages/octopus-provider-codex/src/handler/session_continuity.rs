@@ -937,3 +937,62 @@ pub(crate) fn visible_foreign_provider_payload(value: &serde_json::Value) -> ser
     }
     visible
 }
+
+// Apply the same result-topology rule as Stop, but require negative request
+// evidence as well. Never synthesize a result or re-dispatch an effect.
+pub(crate) fn settle_unissued_calls(
+    state: &mut CodexContinuityState,
+    bytes: &[u8],
+    provider: &InterfaceId,
+    mut absent: impl FnMut(Option<&str>,&str) -> Result<bool,String>,
+) -> Result<(), InterfaceDriverError> {
+    if state.pending.is_none() || state.interrupted_pending.is_some() { return Ok(()); }
+    let record: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| InterfaceDriverError::Protocol(e.to_string()))?;
+    if state.provider_interface != *provider || record["id"].as_str() != Some(state.run.as_str()) {
+        return Err(InterfaceDriverError::FailedClosed("interrupted settlement changed run or provider".into()));
+    }
+    let mut candidate = state.clone();
+    settle_calls_without_result_row(&mut candidate,bytes,
+        record.get("interface_state").and_then(|v|v.get(provider.as_str())),provider)?;
+    let mut checked = state.clone();
+    for (key,call) in state.outstanding_calls().1 {
+        if candidate.outstanding_call(&key).is_some() { continue; }
+        let (label,correlation) = match &call.pending {
+            CodexPendingContinuity::DynamicTool {call_id,..} => (Some("tool.call"),call_id),
+            // output_label names the response, never the request.
+            CodexPendingContinuity::InterfaceOperation {call_id,..} => (None,call_id),
+            CodexPendingContinuity::Operator {..} => continue,
+        };
+        if absent(label,correlation).map_err(InterfaceDriverError::FailedClosed)? {
+            checked.settle_outstanding(&key);
+        }
+    }
+    *state=checked;
+    Ok(())
+}
+
+// Legacy interrupted error carriers are immutable. Reconcile only an exact
+// idle, same-generation head; retain the original on incomplete evidence.
+pub(crate) fn reconcile_idle_transport_error(
+    ctx: &octopus_interface_transport::InterfaceLiftContext,
+    run: &octopus_descriptors::RunId,
+    state: &mut CodexContinuityState,
+    entries: &[SessionContextArtifact],
+) -> Result<(),InterfaceDriverError> {
+    if state.pending.is_none() || state.interrupted_pending.is_some() || state.run != run.as_str() {return Ok(())}
+    let Some(head)=entries.iter().rev().find(|e|e.payload.get(CODEX_CONTINUITY_FIELD).is_some()) else {return Ok(())};
+    if head.label != TURN_ERROR_LABEL || head.source_movement_seq.is_none()
+        || head.payload.pointer("/additional_details/code").and_then(|v|v.as_str())!=Some("transport_turn_interrupted")
+        || parse_codex_continuity(&head.payload[CODEX_CONTINUITY_FIELD], &ctx.interface,run.as_str())? != *state {return Ok(())}
+    let path=ctx.root_slot("run_records_root").map_err(InterfaceDriverError::FailedClosed)?.join(format!("{}.json",run.as_str()));
+    let limit=ctx.required_host_io_limits().map_err(InterfaceDriverError::FailedClosed)?.max_payload_bytes;
+    let read=||octopus_run_authoring::read_current_run(&path,limit).map_err(|e|InterfaceDriverError::FailedClosed(e.to_string()));
+    let bytes=read()?;
+    let record:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|InterfaceDriverError::Protocol(e.to_string()))?;
+    if record["status"]!="idle" || read_codex_context_generation(&record,&ctx.interface)?!=state.context_generation {return Ok(())}
+    let mut settled=state.clone();
+    settle_unissued_calls(&mut settled,&bytes,&ctx.interface,|label,id|crate::life::absent_request(ctx,label,id))?;
+    if read()?==bytes {*state=settled}
+    Ok(())
+}

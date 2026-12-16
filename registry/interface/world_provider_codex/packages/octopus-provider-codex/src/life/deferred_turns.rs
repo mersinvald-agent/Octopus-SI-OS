@@ -500,7 +500,7 @@ pub(crate) async fn deferred_turn_no_longer_waits(
 
 pub(crate) fn input_awaits_open_handoff(ctx: &InterfaceLiftContext, run: &RunId, turn: &QueuedTurn) -> Result<bool, String> {
     let path = ctx.root_slot("run_records_root")?.join(format!("{}.json", run.as_str()));
-    let bytes = std::fs::read(&path)
+    let bytes = octopus_run_authoring::read_current_run(&path, ctx.required_host_io_limits()?.max_payload_bytes)
         .map_err(|error| format!("provider run '{}' current record cannot be read: {error}", run.as_str()))?;
     let record = octopus_run_record::RunRecord::from_bytes(&bytes).map_err(|error| error.to_string())?;
     octopus_run_authoring::open_standing_handoff_before(ctx, &record, &ctx.interface, turn.seq)
@@ -1035,8 +1035,12 @@ fn rebase_deferred_provider_turn(
         &snapshot,
         &selected,
     )?;
-    let continuity = recover_provider_turn_continuity(descriptor, &envelope, Some(&snapshot), run, &ctx.pinned_run_record_bytes(&envelope)?)
+    let mut continuity = recover_provider_turn_continuity(descriptor, &envelope, Some(&snapshot), run, &ctx.pinned_run_record_bytes(&envelope)?)
         .map_err(|error| error.to_string())?;
+    if let Some(state) = continuity.as_mut() {
+        crate::handler::reconcile_idle_transport_error(ctx, run, state, &snapshot.artifacts)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(match codex_continuity_relation(source, continuity.as_ref())? {
         CodexContinuityRelation::Settled => DeferredSessionRebase::Settled(QueuedTurn { envelope, seq: turn.seq }),
         CodexContinuityRelation::Pending => DeferredSessionRebase::Pending,
