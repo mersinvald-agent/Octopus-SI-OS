@@ -6,6 +6,7 @@ use super::*;
 pub(crate) struct Replay {
     parsed: std::collections::VecDeque<(ContentHash, usize, Arc<RunRecord>)>,
     bytes: usize,
+    snapshots: std::collections::VecDeque<(ContentHash, InterfaceId, Arc<Coverage>)>,
     valid: std::collections::VecDeque<(Key, CheckedRunWriter)>,
 }
 
@@ -17,9 +18,9 @@ type Key = (
     Option<ContentHash>,
 );
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Cache {
-    replay: Mutex<Replay>,
+    replay: Arc<Mutex<Replay>>,
 }
 
 impl Cache {
@@ -34,10 +35,10 @@ impl Cache {
             return Ok(record.clone());
         }
         let record = Arc::new(RunRecord::from_bytes(bytes).map_err(|e| e.to_string())?);
-        const LIMIT: usize = 48 * 1024 * 1024;
+        const LIMIT: usize = 64 * 1024 * 1024;
         if bytes.len() <= LIMIT {
             let mut cache = lock()?;
-            while cache.bytes + bytes.len() > LIMIT || cache.parsed.len() >= 128 {
+            while cache.bytes + bytes.len() > LIMIT || cache.parsed.len() >= 160 {
                 let (_, size, _) = cache.parsed.pop_front().ok_or("invalid replay budget")?;
                 cache.bytes -= size;
             }
@@ -83,4 +84,120 @@ impl Cache {
         cache.valid.push_back((key, t.writer.clone()));
         Ok(())
     }
+}
+
+// The synchronous proof stack can recurse (e.g. input rearm). Scope the
+// parsed-value memo to the owning session; no reader or authority is retained.
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<Cache>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Scope(Option<Cache>, std::marker::PhantomData<std::rc::Rc<()>>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| slot.replace(self.0.take()));
+    }
+}
+impl Cache {
+    pub(crate) fn enter(&self) -> impl Drop + use<> {
+        Scope(
+            ACTIVE.with(|slot| slot.replace(Some(self.clone()))),
+            Default::default(),
+        )
+    }
+}
+pub(crate) fn record(bytes: &[u8]) -> Result<Arc<RunRecord>, String> {
+    match ACTIVE.with(|slot| slot.borrow().clone()) {
+        Some(cache) => cache.parsed(bytes),
+        None => RunRecord::from_bytes(bytes)
+            .map(Arc::new)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+pub(crate) struct Coverage {
+    pub(crate) included: Vec<ArtifactId>,
+    pub(crate) parent: Option<ArtifactRef>,
+}
+
+// Only the schema/owner check and extraction are pure. Every edge of the
+// parent chain must still be loaded through the evidence reader on each visit.
+pub(crate) fn coverage(
+    bytes: &[u8],
+    provider: &InterfaceId,
+) -> Result<Option<Arc<Coverage>>, String> {
+    let hash = ContentHash::of_bytes(bytes);
+    let active = ACTIVE.with(|slot| slot.borrow().clone());
+    if let Some(cache) = &active {
+        let replay = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+        if let Some((_, _, hits)) = replay
+            .snapshots
+            .iter()
+            .find(|(h, p, _)| *h == hash && p == provider)
+        {
+            return Ok(Some(hits.clone()));
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let Some(raw) = value.get_mut(SESSION_CONTEXT_FIELD) else {
+        return Ok(None);
+    };
+    let snapshot: SessionContextSnapshot =
+        serde_json::from_value(raw.take()).map_err(|e| e.to_string())?;
+    validate_session_snapshot(&snapshot, "result continuation", provider)?;
+    let hits = Arc::new(Coverage {
+        included: snapshot
+            .artifacts
+            .into_iter()
+            .map(|item| item.source_artifact.id)
+            .collect(),
+        parent: snapshot.parent,
+    });
+    if let Some(cache) = active {
+        let size = hits
+            .included
+            .iter()
+            .map(|id| id.as_str().len() + std::mem::size_of::<ArtifactId>())
+            .sum::<usize>()
+            + hits.parent.as_ref().map_or(0, |r| r.id.as_str().len());
+        if size <= 32768 {
+            let mut replay = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+            if replay.snapshots.len() >= 512 {
+                replay.snapshots.pop_front();
+            }
+            replay
+                .snapshots
+                .push_back((hash, provider.clone(), hits.clone()));
+        }
+    }
+    Ok(Some(hits))
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_is_scoped_and_never_authorizes_a_mutated_parent() {
+    let cache = Cache::default();
+    let owner = InterfaceId::new("provider");
+    let good = br#"{"session_context":{"schema_version":3,"provider_interface":"provider","artifacts":[]}}"#;
+    let bad = br#"{"session_context":{"schema_version":2,"provider_interface":"provider","artifacts":[]}}"#;
+    let _scope = cache.enter();
+    let first = coverage(good, &owner).unwrap().unwrap();
+    assert!(Arc::ptr_eq(
+        &first,
+        &coverage(good, &owner).unwrap().unwrap()
+    ));
+    assert!(coverage(good, &InterfaceId::new("other")).is_err());
+    assert!(coverage(bad, &owner).is_err());
+    {
+        let other = Cache::default();
+        let _nested = other.enter();
+        assert!(!Arc::ptr_eq(
+            &first,
+            &coverage(good, &owner).unwrap().unwrap()
+        ));
+    }
+    assert!(Arc::ptr_eq(
+        &first,
+        &coverage(good, &owner).unwrap().unwrap()
+    ));
 }

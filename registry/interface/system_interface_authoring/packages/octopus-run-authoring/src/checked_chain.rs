@@ -484,9 +484,13 @@ pub(crate) fn checked_run_file_chain_with_reader(
             };
             if candidate.writer != *writer { return Err("checked run result came from a different declared writer".into()); }
             if let Some(ordered) = &candidate.ordered {
-                let effect = ordered.checked_result(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0)?;
+                let mut image = None;
+                let effect = ordered.checked_result_with_image(writer,metadata,&snapshot,&result,reader.max_payload_bytes(),candidate.call.seq.0,&mut image)?;
                 if effect == writer_run::OrderedTargetEffect::Refused || writer_run::target_untouched(&result, effect) { continue; }
-                let prospective = apply_run_json_patch(&candidate.before,&candidate.arguments.patch,&candidate.arguments.expected_after_hash, candidate.arguments.json_format)?.into_bytes();
+                let prospective = match image {
+                    Some(bytes) => bytes,
+                    None => apply_run_json_patch(&candidate.before,&candidate.arguments.patch,&candidate.arguments.expected_after_hash, candidate.arguments.json_format)?.into_bytes(),
+                };
                 let mut transition = CheckedRunTransition {writer:candidate.writer,before:candidate.before,after:prospective,call:candidate.call,result:movement,capability_payload:None,foreign:false};
                 capability_amendment::capture_transition_payload(reader, &mut transition)?;
                 if matches!(effect, writer_run::OrderedTargetEffect::Uncertain | writer_run::OrderedTargetEffect::UncertainWriter) {
@@ -1019,6 +1023,7 @@ pub(crate) fn checked_provider_run_advance_state_cached(
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    let _scope = cache.enter();
     let mut writers = config.checkpoints.iter().filter_map(|cp| cp.owner_authoring.clone()).collect::<Vec<_>>();
     let provider_writer = CheckedRunWriter {
         owner:config.provider_interface.clone(),source:config.authoring_source_interface.clone(),
@@ -1201,8 +1206,8 @@ pub fn validate_unchanged_admitted_checkpoint(before: &[u8], after: &[u8], check
 
 pub fn validate_checked_provider_transition(transition: &CheckedRunTransition) -> Result<(), String> {
     if transition.foreign { return foreign_edit::validate(&transition.before, &transition.after); }
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     if before.ee != after.ee { return Err("a run's own writer cannot change its placement".into()); }
     let provider = &transition.writer.owner;
     if result_inputs::definition_transition(transition)? { return Ok(()); }
@@ -1410,8 +1415,8 @@ pub(crate) fn validate_verified_input_transition(reader: &mut impl CheckedRunEvi
         return validate_verified_input_transition(reader, &base);
     }
     result_inputs::validate_checked(reader, transition)?;
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let read = |record: &RunRecord| -> Result<Option<BoundRunAuthoringTopology>, String> {
         record.interface_state.get(&transition.writer.owner).and_then(|state| state.get(RUN_AUTHORING_BINDING))
             .map(|value|serde_json::from_value(value.clone()).map_err(|e|e.to_string())).transpose()
@@ -1458,8 +1463,8 @@ pub(crate) fn validate_verified_input_transition(reader: &mut impl CheckedRunEvi
 
 pub fn validate_checked_owner_transition(transition: &CheckedRunTransition) -> Result<(), String> {
     if transition.foreign { return foreign_edit::validate(&transition.before, &transition.after); }
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     if before.ee != after.ee {
         return Err("a run's own writer cannot change its placement".into());
     }

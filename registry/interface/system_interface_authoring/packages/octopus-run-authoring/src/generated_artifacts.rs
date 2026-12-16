@@ -263,8 +263,8 @@ pub fn validate_generated_transition(
     reader: &mut impl CheckedRunEvidenceReader,
     transition: &CheckedRunTransition,
 ) -> Result<(), String> {
-    let before = RunRecord::from_bytes(&transition.before).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(&transition.after).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let previous = recorded_generated_artifacts(&before, &transition.writer.owner)?;
     for output in recorded_generated_artifacts(&after, &transition.writer.owner)? {
         if previous.contains(&output) {

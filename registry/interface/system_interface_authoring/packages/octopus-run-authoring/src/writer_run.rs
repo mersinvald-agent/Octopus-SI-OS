@@ -1095,7 +1095,8 @@ impl OrderedArguments {
             expected_after_hash: edit.after_hash(),
             json_format: edit.json_format(),
         };
-        if apply_run_json_patch(&before, &arguments.patch, &arguments.expected_after_hash, arguments.json_format)?
+        if matches!(edit, OrderedEntry::Content(_))
+            && apply_run_json_patch(&before, &arguments.patch, &arguments.expected_after_hash, arguments.json_format)?
             != edit_content
         {
             return Err("ordered call target is not the exact canonical patched JSON".into());
@@ -1111,6 +1112,19 @@ impl OrderedArguments {
         result: &ToolResultArtifact,
         max_payload_bytes: u64,
         call_seq: u64,
+    ) -> Result<OrderedTargetEffect, String> {
+        self.checked_result_with_image(writer, metadata, snapshot, result, max_payload_bytes, call_seq, &mut None)
+    }
+
+    pub(super) fn checked_result_with_image(
+        &self,
+        writer: &CheckedRunWriter,
+        metadata: &InvocationMetadata,
+        snapshot: &[u8],
+        result: &ToolResultArtifact,
+        max_payload_bytes: u64,
+        call_seq: u64,
+        image: &mut Option<Vec<u8>>,
     ) -> Result<OrderedTargetEffect, String> {
         let [advance, edit] = self.writes.as_slice() else {
             return Err("ordered result lost its two exact writes".into());
@@ -1239,7 +1253,10 @@ impl OrderedArguments {
             };
         }
         match body.writes[1].outcome.as_str() {
-            "applied" if result.ok => Ok(OrderedTargetEffect::Applied),
+            "applied" if result.ok => {
+                *image = Some(decoded.into_iter().last().unwrap().1.into_bytes());
+                Ok(OrderedTargetEffect::Applied)
+            },
             "refused" if !result.ok && body.writes[1].error.is_some() => Ok(OrderedTargetEffect::Refused),
             "uncertain" if !result.ok && body.writes[1].error.is_some() => Ok(OrderedTargetEffect::Uncertain),
             _ => Err("ordered target write has no exact outcome".into()),

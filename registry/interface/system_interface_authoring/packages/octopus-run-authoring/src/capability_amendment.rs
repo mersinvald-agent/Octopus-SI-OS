@@ -1022,8 +1022,8 @@ pub(super) fn saved_ordinary_in(
 }
 
 fn amended_ordinary(before_bytes: &[u8], after_bytes: &[u8], provider: &InterfaceId, profile: &RunAuthoringProfile, captured: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
-    let before = RunRecord::from_bytes(before_bytes).map_err(|e| e.to_string())?;
-    let after = RunRecord::from_bytes(after_bytes).map_err(|e| e.to_string())?;
+    let before = crate::ledger_rows::replay::record(before_bytes)?;
+    let after = crate::ledger_rows::replay::record(after_bytes)?;
     let prior = before.interface_state.get(provider).and_then(|state| state.get(AMENDMENT));
     let next = after.interface_state.get(provider).and_then(|state| state.get(AMENDMENT));
     if prior == next { return Ok(None); }

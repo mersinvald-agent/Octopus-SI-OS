@@ -554,6 +554,7 @@ impl ProviderOutputHandoff {
     }
 
     pub(super) fn completed_source_chain(&self, current: &[u8]) -> Result<Vec<CheckedRunTransition>, String> {
+        let _scope = self.session.replay.enter();
         let (_, source) = self.session.index()?.exact_provider_source_outbound(
             &self.config.run,
             &self.config.provider_interface,
@@ -622,7 +623,7 @@ impl ProviderOutputHandoff {
             .map_err(String::from)?;
         for transition in &chain {
             if transition.writer == provider_writer {
-                validate_checked_provider_transition(transition)?;
+                self.session.replay.validate_provider(transition)?;
             } else {
                 validate_checked_owner_transition(transition)?;
             }

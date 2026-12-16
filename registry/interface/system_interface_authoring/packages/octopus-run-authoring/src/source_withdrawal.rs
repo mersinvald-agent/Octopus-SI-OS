@@ -274,9 +274,9 @@ fn validate_snapshot_evidence(reader: &mut impl CheckedRunEvidenceReader, record
 
 pub(super) fn validate_evidence(reader: &mut impl CheckedRunEvidenceReader, transition: &CheckedRunTransition) -> Result<(), String> {
     if result_inputs::definition_transition(transition)? { return Ok(()); }
-    let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
+    let after = crate::ledger_rows::replay::record(&transition.after)?;
     let Some(next) = proof(&after, &transition.writer.owner)? else { return Ok(()); };
-    let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
+    let before = crate::ledger_rows::replay::record(&transition.before)?;
     validate_checked_transition(&before, &after, &transition.writer)?;
     let prior = persisted_pending_handoff(&before, &transition.writer.owner)?.ok_or("withdrawal predecessor missing")?;
     let config = config_from_persisted_profile(&before, &transition.writer.owner, &RunAuthoringProfile {
