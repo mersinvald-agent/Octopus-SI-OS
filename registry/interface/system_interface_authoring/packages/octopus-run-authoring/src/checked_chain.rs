@@ -374,6 +374,19 @@ pub(crate) fn checked_run_file_chain_with_reader(
     connection_config: Option<&RunAuthoringConfig>,
     selected_install: Option<&CheckedRunInstall>,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    checked_chain_with_proof_config(reader, path, before, target, after_seq, first_seq, before_seq,
+        writers, selected_reads, connection_config, selected_install, connection_config)
+}
+
+// Source replay must not enable the observed-configuration bridge merely to
+// supply a cache namespace. The second config never participates in admission.
+pub(crate) fn checked_chain_with_proof_config(
+    reader: &mut impl CheckedRunEvidenceReader, path: &Path, before: &[u8], target: CheckedRunTarget<'_>,
+    after_seq: u64, first_seq: u64, before_seq: Option<u64>, writers: &[CheckedRunWriter],
+    selected_reads: &[ArtifactRef],
+    connection_config: Option<&RunAuthoringConfig>,
+    selected_install: Option<&CheckedRunInstall>, proof_config: Option<&RunAuthoringConfig>,
+) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
     let _phase = crate::HandoffTimer::start("checked_run_file_chain_with_reader");
     if connection_config.is_some() && (before_seq.is_some() || !selected_reads.is_empty() || matches!(target, CheckedRunTarget::Observed { .. })) {
         return Err("observed configuration cannot bridge historical or selected-read evidence".into());
@@ -391,7 +404,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
         }
     }
     validate_checked_run_writers(writers)?;
-    let scope = proof::ScopeKey::new(connection_config, path, reader.max_payload_bytes())?;
+    let scope = proof::ScopeKey::new(proof_config, path, reader.max_payload_bytes())?;
     struct Candidate {
         key: Option<ContentHash>,
         writer: CheckedRunWriter,
