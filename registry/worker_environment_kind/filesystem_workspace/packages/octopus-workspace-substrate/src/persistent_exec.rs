@@ -790,8 +790,12 @@ async fn poll_keeper(
         None => match ask_keeper(spec, &request).await {
             Ok(response) => response,
             Err(KeeperFailure::Gone(error)) => {
-                store.retire(spec)?;
-                return Err(error);
+                if let Some(retained) = retained_response(&path, &request)? {
+                    retained
+                } else {
+                    store.retire(spec)?;
+                    return Err(error);
+                }
             }
             Err(KeeperFailure::Failed(error)) => return Err(error),
         },
@@ -1200,18 +1204,20 @@ pub async fn run_persistent_process_keeper(spec_path: PathBuf) -> Result<(), Str
     let stop = keeper.stop.notified();
     tokio::pin!(stop);
     let mut retirement_check = tokio::time::interval(Duration::from_secs(1));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             _ = retirement_check.tick() => {
-                if keeper.retention_expired().await {
+                if connections.is_empty() && keeper.retention_expired().await {
                     break;
                 }
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|error| format!("keeper socket stopped accepting: {error}"))?;
                 let keeper = Arc::clone(&keeper);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     if let Err(error) = keeper.answer(stream).await {
                         eprintln!("persistent process keeper request failed: {error}");
                     }
@@ -1219,8 +1225,10 @@ pub async fn run_persistent_process_keeper(spec_path: PathBuf) -> Result<(), Str
             }
         }
     }
+    drop(listener);
     #[cfg(unix)]
     let _ = std::fs::remove_file(&keeper.spec.socket);
+    while connections.join_next().await.is_some() {}
     let _requests = keeper.requests.lock().await;
     retire_spec(&keeper.spec_path, &keeper.spec)?;
     let _ = std::fs::remove_file(keeper.spec_path.with_extension("log"));
@@ -1231,16 +1239,20 @@ impl Keeper {
     async fn retention_expired(&self) -> bool {
         // Poll outcomes are persisted before delivered is published. Replay does not
         // require a resident keeper; unread output and running commands still do.
-        self.delivered.load(Ordering::SeqCst) && self.managed.state.lock().await.closed
+        self.released.load(Ordering::SeqCst)
+            || (self.delivered.load(Ordering::SeqCst) && self.managed.state.lock().await.closed)
     }
 
     async fn answer(&self, stream: KeeperStream) -> Result<(), String> {
         let (reader, mut writer) = tokio::io::split(stream);
         let mut line = String::new();
-        tokio::io::BufReader::new(reader.take(KEEPER_FRAME_BYTES))
-            .read_line(&mut line)
-            .await
-            .map_err(|error| format!("keeper request cannot be read: {error}"))?;
+        tokio::time::timeout(
+            KEEPER_CONNECTION_TIMEOUT,
+            tokio::io::BufReader::new(reader.take(KEEPER_FRAME_BYTES)).read_line(&mut line),
+        )
+        .await
+        .map_err(|_| "keeper request read timed out".to_string())?
+        .map_err(|error| format!("keeper request cannot be read: {error}"))?;
         if line.is_empty() {
             return Ok(());
         }
@@ -1252,11 +1264,20 @@ impl Keeper {
         };
         let mut bytes = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
-        writer
-            .write_all(&bytes)
-            .await
-            .map_err(|error| format!("keeper response cannot be written: {error}"))?;
-        let _ = writer.shutdown().await;
+        tokio::time::timeout(KEEPER_CONNECTION_TIMEOUT, async {
+            writer
+                .write_all(&bytes)
+                .await
+                .map_err(|error| format!("keeper response cannot be written: {error}"))?;
+            writer
+                .flush()
+                .await
+                .map_err(|error| format!("keeper response cannot be flushed: {error}"))?;
+            let _ = writer.shutdown().await;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "keeper response write timed out".to_string())??;
         if self.released.load(Ordering::SeqCst) || self.delivered.load(Ordering::SeqCst) {
             self.stop.notify_one();
         }

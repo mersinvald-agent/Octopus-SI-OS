@@ -323,3 +323,119 @@ async fn drained_initial_outcome_retires_but_unread_output_survives_owner_loss()
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn final_poll_response_exceeding_socket_buffer_is_not_truncated_by_retirement_check() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let temporary = tempfile::Builder::new().prefix("keeper-large-drain").tempdir_in("/tmp").unwrap();
+    let root = std::fs::canonicalize(temporary.path()).unwrap();
+    for dir in ["durable", "ipc", "work"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let store = WorkspaceProcessStore::new(
+        &root.join("durable"),
+        &root.join("ipc"),
+        PathBuf::from(env!("CARGO_BIN_EXE_octopus-workspace-exec-tool")),
+    )
+    .unwrap();
+    let cwd = AbsPath::new(&root.join("work")).unwrap();
+    let sandbox = ProjectedSandbox::from_parts(
+        vec![cwd.clone()],
+        Vec::new(),
+        vec![AbsPath::new(Path::new("/")).unwrap()],
+        NetworkCeiling::Denied,
+    );
+    let room = WorkerEnvironmentId::derive(b"keeper-large-drain");
+    let total_bytes = 384 * 1024;
+    let limits = WorkspaceProcessLimits {
+        max_processes_per_worker_environment: 2,
+        max_buffered_output_bytes: 512 * 1024,
+        max_buffered_output_events: 1024,
+        max_input_bytes: 64,
+        process_timeout: Duration::from_secs(30),
+        cleanup_timeout: Duration::from_secs(5),
+    };
+    let manager = WorkspaceProcessManager::new(Some(store.clone()));
+    let initial = manager
+        .start(
+            &room,
+            &sandbox,
+            ProcessSandboxMode::Disabled,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "dd if=/dev/zero bs=1024 count=384 2>/dev/null | tr '\\0' 'x'".into(),
+            ],
+            cwd.as_path().to_path_buf(),
+            BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            false,
+            10_000,
+            1,
+            limits,
+            Some("large-drain:start"),
+        )
+        .await
+        .unwrap();
+    assert!(initial.closed && initial.exited && initial.continuation_available);
+    let socket = std::fs::read_dir(root.join("ipc"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sock"))
+        .expect("keeper socket must exist while unread output remains");
+    let delivered_marker = root
+        .join("durable/persistent-processes")
+        .join(format!("{}.delivered", initial.process_id));
+
+    let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let request = serde_json::json!({
+        "op": "poll",
+        "call": "large-drain:final",
+        "input": "",
+        "wait_ms": 0,
+        "max_output_bytes": 512 * 1024,
+    });
+    let mut frame = serde_json::to_vec(&request).unwrap();
+    frame.push(b'\n');
+    stream.write_all(&frame).await.unwrap();
+
+    // Wait until respond() has marked the final poll delivered, then wait past one
+    // 1s retirement_check tick before draining the socket so writer.write_all() is
+    // suspended on the socket send buffer when retirement_check fires.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !delivered_marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("keeper must persist delivered marker for final drain");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream).read_line(&mut line).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+        panic!(
+            "keeper truncated final response ({} bytes read): {error}",
+            line.len()
+        )
+    });
+    assert_eq!(parsed["outcome"], "poll");
+    assert_eq!(parsed["closed"], true);
+    assert_eq!(parsed["continuation_available"], false);
+    let drained_bytes: usize = parsed["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chunk| {
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                chunk["bytes"].as_str().unwrap(),
+            )
+            .unwrap()
+            .len()
+        })
+        .sum();
+    assert_eq!(drained_bytes, total_bytes - 1);
+    wait_keeper_stopped(&root).await;
+}
