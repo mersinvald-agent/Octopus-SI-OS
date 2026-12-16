@@ -44,7 +44,7 @@ impl ProviderHandoffSession {
                 continue;
             }
             let path = run_records_root.join(format!("{run}.json"));
-            let Ok(record) = octopus_interfaces::read_artifact_carrier_file_bounded(&path, limit)
+            let Ok(record) = crate::read_current_run(&path, limit)
             else {
                 continue;
             };
@@ -203,7 +203,7 @@ impl ProviderHandoffSession {
             ));
         }
         let limit = ctx.required_host_io_limits()?.max_payload_bytes;
-        let current = octopus_interfaces::read_artifact_carrier_file_bounded(&run_path, limit)
+        let current = crate::read_current_run(&run_path, limit)
             .map_err(|error| error.to_string())?;
         let record = RunRecord::from_bytes(&current).map_err(|error| {
             format!(
@@ -266,7 +266,7 @@ impl ProviderHandoffSession {
             .index()?
             .latest_seq()?
             .map_or(source_movement_seq, |latest| latest.max(source_movement_seq));
-        let observed = octopus_interfaces::read_artifact_carrier_file_bounded(&run_path, limit)
+        let observed = crate::read_current_run(&run_path, limit)
             .map_err(|error| error.to_string())?;
         if observed != current {
             return Err(format!(

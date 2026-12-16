@@ -288,7 +288,7 @@ impl ProviderHandoffSession {
             if !path.exists() {
                 continue;
             }
-            let bytes = octopus_interfaces::read_artifact_carrier_file_bounded(
+            let bytes = crate::read_current_run(
                 &path,
                 ctx.required_host_io_limits()?.max_payload_bytes,
             )

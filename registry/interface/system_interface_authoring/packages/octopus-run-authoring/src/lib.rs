@@ -596,3 +596,6 @@ mod output_handoff;
 #[cfg(test)]
 #[path = "../tests/support/lib_tests.rs"]
 mod tests;
+
+mod run_read;
+pub use run_read::read_current_run;

@@ -596,7 +596,7 @@ impl ProviderOutputHandoff {
             .iter()
             .any(|cp| cp.owner_authoring.is_some());
         if !has_owner && self.config.payload_artifact_bindings.is_empty() && !result_inputs::enabled(&self.config) {
-            let current = octopus_interfaces::read_artifact_carrier_file_bounded(&self.run_path, limit)
+            let current = crate::read_current_run(&self.run_path, limit)
                 .map_err(|error| error.to_string())?;
             if current == state.run_record_bytes
                 && payload_artifact_bindings(&RunRecord::from_bytes(&current).map_err(|error| error.to_string())?, &self.config.provider_interface)?.is_empty()
@@ -684,7 +684,7 @@ impl ProviderOutputHandoff {
         retained: HandoffState,
         error: String,
     ) -> Result<(), String> {
-        let live = octopus_interfaces::read_artifact_carrier_file_bounded(
+        let live = crate::read_current_run(
             &self.run_path, self.ctx.required_host_io_limits()?.max_payload_bytes,
         ).map_err(|read| format!("{error}; current run record cannot be read: {read}"))?;
         if live == state.run_record_bytes || self.ctx.cancel.is_cancelled() {
