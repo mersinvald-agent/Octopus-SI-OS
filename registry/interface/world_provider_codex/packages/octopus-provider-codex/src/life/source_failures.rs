@@ -94,7 +94,7 @@ pub(crate) async fn hand_failure_into_standing_route(
     message: &str,
 ) -> Result<(), String> {
     let path = ctx.root_slot("run_records_root")?.join(format!("{}.json", run.as_str()));
-    let bytes = octopus_interfaces::read_artifact_carrier_file_bounded(&path, ctx.required_host_io_limits()?.max_payload_bytes)
+    let bytes = octopus_run_authoring::read_current_run(&path, ctx.required_host_io_limits()?.max_payload_bytes)
         .map_err(|error| format!("provider run '{}' current record cannot be read: {error}", run.as_str()))?;
     let record = octopus_run_record::RunRecord::from_bytes(&bytes).map_err(|error| error.to_string())?;
     if record.id != *run {

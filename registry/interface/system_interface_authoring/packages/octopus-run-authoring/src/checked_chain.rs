@@ -1109,7 +1109,7 @@ pub(crate) fn stable_run_observation<T>(
     observe: impl FnOnce() -> Result<T, CheckedRunError>,
 ) -> Result<T, CheckedRunError> {
     let result = observe();
-    let current = octopus_interfaces::read_artifact_carrier_file_bounded(path, max_bytes)
+    let current = crate::read_current_run(path, max_bytes)
         .map_err(|error| error.to_string())?;
     if current != captured {
         return Err(CheckedRunError::ChangedDuringRead {
@@ -1128,7 +1128,7 @@ pub(crate) fn checked_live_run_advance(
     config: &RunAuthoringConfig,
 ) -> Result<(Vec<u8>, Vec<CheckedRunTransition>), CheckedRunError> {
     let limit = ctx.required_host_io_limits()?.max_payload_bytes;
-    let current = octopus_interfaces::read_artifact_carrier_file_bounded(path, limit)
+    let current = crate::read_current_run(path, limit)
         .map_err(|error| error.to_string())?;
     let chain = stable_run_observation(path, &current, limit, || {
         checked_selected_run_advance_state(ctx, path, before, &current, after_seq, config)
