@@ -8,6 +8,8 @@ pub(crate) struct Replay {
     parsed: std::collections::VecDeque<(ContentHash, usize, Arc<RunRecord>)>,
     bytes: usize,
     proofs: proof::Proofs,
+    ancestors: std::collections::VecDeque<(ContentHash, usize, Arc<SessionContextSnapshot>)>,
+    ancestor_cost: usize,
     snapshots: std::collections::VecDeque<(ContentHash, InterfaceId, Arc<Coverage>)>,
     valid: std::collections::VecDeque<(Key, CheckedRunWriter)>,
 }
@@ -211,4 +213,74 @@ fn coverage_is_scoped_and_never_authorizes_a_mutated_parent() {
         &first,
         &coverage(good, &owner).unwrap().unwrap()
     ));
+}
+
+// Only immutable decoded deltas are shared. Every parent blob has already
+// passed through the bounded pinned-artifact reader on this traversal.
+// Do not retain the carrier payload or a flattened copy of the whole prefix.
+pub(crate) fn ancestor(
+    artifact: &ArtifactRef,
+    bytes: &[u8],
+    label: &str,
+    labels: &BTreeSet<String>,
+    owner: &InterfaceId,
+) -> Result<Arc<SessionContextSnapshot>, String> {
+    let decode = || {
+        crate::session_context::decode_session_snapshot_carrier(
+            artifact,
+            bytes,
+            Some(label),
+            labels,
+            owner,
+        )
+        .map(|c| Arc::new(c.snapshot))
+    };
+    let Some(cache) = ACTIVE.with(|a| a.borrow().clone()) else {
+        return decode();
+    };
+    let key = proof::digest(&(artifact, ContentHash::of_bytes(bytes), label, labels, owner))?;
+    {
+        let state = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+        if let Some((_, _, delta)) = state.ancestors.iter().find(|x| x.0 == key) {
+            return Ok(delta.clone());
+        }
+    }
+    let value = decode()?;
+    const LIMIT: usize = 12 << 20;
+    let cost = bytes.len().saturating_mul(12);
+    if cost <= LIMIT {
+        let mut state = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+        while state.ancestor_cost + cost > LIMIT || state.ancestors.len() >= 512 {
+            let (_, removed, _) = state
+                .ancestors
+                .pop_front()
+                .ok_or("invalid ancestor budget")?;
+            state.ancestor_cost -= removed;
+        }
+        state.ancestor_cost += cost;
+        state.ancestors.push_back((key, cost, value.clone()));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn decoded_ancestor_does_not_authorize_a_different_owner_label_or_payload() {
+    let cache = Cache::default();
+    let _scope = cache.enter();
+    let bytes=br#"{"label":"snapshot","session_context":{"schema_version":3,"provider_interface":"provider","artifacts":[]}}"#;
+    let a = ArtifactRef {
+        id: "snapshot".into(),
+        content: ContentHash::of_bytes(bytes),
+    };
+    let labels = BTreeSet::from(["snapshot".to_owned()]);
+    let owner = InterfaceId::new("provider");
+    let read = |bytes: &[u8], labels: &BTreeSet<String>, p: &InterfaceId| {
+        ancestor(&a, bytes, "snapshot", labels, p)
+    };
+    let first = read(bytes, &labels, &owner).unwrap();
+    assert!(Arc::ptr_eq(&first, &read(bytes, &labels, &owner).unwrap()));
+    assert!(read(bytes, &labels, &InterfaceId::new("other")).is_err());
+    assert!(read(bytes, &BTreeSet::new(), &owner).is_err());
+    assert!(read(b"{}", &labels, &owner).is_err());
 }

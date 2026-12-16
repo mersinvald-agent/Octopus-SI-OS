@@ -229,6 +229,7 @@ impl ProviderOutputHandoff {
         current: &[u8],
     ) -> Result<ContextPublications, String> {
         let _phase = crate::HandoffTimer::start("context_publications");
+        let _scope = self.session.replay.enter();
         let mut publications = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let profile = RunAuthoringProfile {
