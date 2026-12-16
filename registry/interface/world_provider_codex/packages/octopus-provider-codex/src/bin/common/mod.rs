@@ -31,6 +31,7 @@ impl Visit for Timing {
                     | "prepare_deferred_provider_turn"
                     | "rebase_deferred_provider_turn"
                     | "life_open"
+                    | "boot_admission"
                     | "boot_catch_up"
                     | "boot_consumed"
                     | "boot_completed"

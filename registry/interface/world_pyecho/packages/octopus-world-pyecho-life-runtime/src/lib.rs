@@ -302,6 +302,7 @@ struct SpawnedEvidenceLine {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
+    LocalScan,
     Ready,
     WaitForLedger,
     Arrival {
@@ -337,6 +338,7 @@ enum SpawnedLifeEmissionArtifact {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
+    ScanGranted,
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -357,7 +359,10 @@ pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), Str
         ctx.ledger_wake = LedgerWakeSource::Host(pending.ledger.clone());
     }
     let host_io_limits = ctx.required_host_io_limits()?;
-    let (ctx, readiness, publication) = ctx.with_readiness_publication_channel();
+    let (mut ctx, readiness, publication) = ctx.with_readiness_publication_channel();
+    if std::env::var("OCTOPUS_LOCAL_SCAN_PROTOCOL").as_deref()==Ok("1") {
+        ctx=ctx.with_local_scan_channel(pending.scan.clone(), pending.granted.clone());
+    }
 
     let output = pump_spawned_life_outputs(
         arrival_rx,
@@ -464,6 +469,8 @@ enum SpawnedReply {
 
 #[derive(Default)]
 struct SpawnedRequests {
+    scan: Arc<tokio::sync::Notify>,
+    granted: Arc<tokio::sync::Notify>,
     verdicts: tokio::sync::Mutex<BTreeMap<u64, SpawnedReply>>,
     ledger: HostedLedgerWake,
 }
@@ -510,6 +517,7 @@ async fn pump_spawned_life_outputs_to(
                     .map_err(|_| "spawned life readiness channel closed".to_string())??;
                 SpawnedLifeOutput::Ready
             }
+            _ = pending.scan.notified() => SpawnedLifeOutput::LocalScan,
             _ = pending.ledger.requested() => SpawnedLifeOutput::WaitForLedger,
             arrival = arrivals.recv() => {
                 let arrival = arrival
@@ -631,6 +639,7 @@ async fn pump_spawned_life_inputs(
 
 async fn accept_spawned_life_input(pending: &PendingRequests, input: SpawnedLifeInput) -> Result<(), String> {
     let request_id = match &input {
+        SpawnedLifeInput::ScanGranted => {pending.granted.notify_one(); return Ok(());}
         SpawnedLifeInput::LedgerChanged => return pending.ledger.acknowledge(),
         SpawnedLifeInput::DeliveryVerdict { request_id, .. } | SpawnedLifeInput::RetainedDelivery { request_id, .. } => *request_id,
     };

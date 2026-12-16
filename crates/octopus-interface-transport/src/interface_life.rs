@@ -433,6 +433,7 @@ pub fn take_inherited_socket(path: &Path) -> Option<InheritedSocketHandles> {
 
 #[derive(Clone, Default)]
 pub(crate) struct InterfaceLifeReadiness {
+    local_scan: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     sender: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
     publication: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
 }
@@ -454,6 +455,7 @@ impl InterfaceLifeReadiness {
         (
             Self {
                 sender: Arc::new(std::sync::Mutex::new(Some(sender))),
+                local_scan: None,
                 publication: None,
             },
             receiver,
@@ -543,6 +545,23 @@ impl InterfaceLiftContext {
         let (sender, published) = tokio::sync::watch::channel(None);
         ctx.readiness.publication = Some(published);
         (ctx, receiver, InterfaceLifeReadyPublication { sender })
+    }
+
+    pub fn with_local_scan_channel(mut self, request: Arc<tokio::sync::Notify>, granted: Arc<tokio::sync::Notify>) -> Self {
+        self.readiness.local_scan = Some((request, granted));
+        self
+    }
+
+    /// Only for a local boot fold immediately followed by readiness.
+    pub async fn admit_local_scan(&self) -> Result<(), String> {
+        if let Some((request, granted)) = &self.readiness.local_scan {
+            request.notify_one();
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err("local scan cancelled".into()),
+                _ = granted.notified() => {}
+            }
+        }
+        Ok(())
     }
 
     pub async fn signal_ready(&self) -> Result<(), String> {
@@ -2420,7 +2439,7 @@ fn append_fingerprint_part(material: &mut Vec<u8>, name: &str, bytes: &[u8]) {
 }
 
 fn is_reserved_life_env(name: &str) -> bool {
-    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV])
+    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV, "OCTOPUS_LOCAL_SCAN_PROTOCOL"])
 }
 
 fn is_valid_life_env_name(name: &str) -> bool {
@@ -2986,6 +3005,7 @@ struct SpawnedEvidenceLine {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
+    LocalScan,
     Ready,
     WaitForLedger,
     Arrival {
@@ -3023,6 +3043,7 @@ enum SpawnedLifeEmissionArtifact {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
+    ScanGranted,
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -3551,7 +3572,7 @@ fn spawn_process_command_life(
             command.env(INHERITED_SOCKETS_ENV, inherited_sockets_env);
         }
         if let Some(movements_path) = &movements_path {
-            command.env("OCTOPUS_MOVEMENTS_JSONL", movements_path);
+            command.env("OCTOPUS_MOVEMENTS_JSONL", movements_path).env("OCTOPUS_LOCAL_SCAN_PROTOCOL","1");
             if let Some(prefix) = &ctx.boot_prefix {
                 command.env(crate::BOOT_READER_ENV, serde_json::to_string(prefix).map_err(|e| e.to_string())?);
             }
@@ -3635,8 +3656,21 @@ fn spawn_process_command_life(
         let mut lines = BoundedJsonLineReader::new(stdout, host_io_limits.max_control_frame_bytes)?;
         let mut ledger_wait = octopus_interfaces::ledger_wake::LedgerWakeHost::new(movements_path.as_deref());
         let mut exit = None;
+        static LOCAL_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let mut scan = None;
+        let mut waiting = false;
+        let mut started = false;
+        let acquire = LOCAL_SCANS.acquire();
+        tokio::pin!(acquire);
         loop {
             tokio::select! {
+                result = &mut acquire, if waiting && exit.is_none() => {
+                    scan = Some(result.map_err(|_| "local scan admission closed")?);
+                    waiting = false;
+                    write_spawned_life_message(stdin.as_mut().ok_or("closed scan channel")?,
+                        &SpawnedLifeInput::ScanGranted, host_io_limits.max_control_frame_bytes)
+                        .await.map_err(|e| e.to_string())?;
+                }
                 _ = ctx.cancel.cancelled() => {
                     break Ok(());
                 }
@@ -3691,6 +3725,20 @@ fn spawn_process_command_life(
                     let Some(input) = stdin.as_mut() else {
                         break Err("life spoke after it declared sleep".to_string());
                     };
+                    if waiting { break Err("life spoke before local scan admission".into()); }
+                    if matches!(output, SpawnedLifeOutput::LocalScan) {
+                        if started || movements_path.is_none() || scan.is_some() {
+                            break Err("invalid local scan request".into());
+                        }
+                        waiting = true;
+                        continue;
+                    }
+                    if matches!(output, SpawnedLifeOutput::Ready) {
+                        drop(scan.take());
+                        started = true;
+                    } else if scan.is_some() {
+                        break Err("a local scan cannot wait on a peer before readiness".into());
+                    }
                     let falls_asleep = matches!(output, SpawnedLifeOutput::Asleep { .. });
                     if let Err(error) = handle_spawned_life_output(
                         &ctx,
@@ -3841,6 +3889,7 @@ async fn handle_spawned_life_output(
             }
             ctx.asleep.declare(InterfaceSleepDeclaration { through_seq, sockets })?;
         }
+        SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
         SpawnedLifeOutput::Ready => ctx.signal_ready().await?,
         SpawnedLifeOutput::WaitForLedger => ledger_wait.request()?,
         SpawnedLifeOutput::Arrival {
@@ -5336,6 +5385,64 @@ mod tests {
             assert_eq!(result.is_err(), lose_readiness);
             assert!(crate::InterfaceLifeOwnership::try_acquire(&private_root, &interface).unwrap().is_some());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_scans_release_before_six_process_peer_barrier() {
+        use tokio::time::{sleep,timeout,Duration};
+        let root=tempfile::tempdir().unwrap();
+        let mut peers=tokio::task::JoinSet::new();
+        let mut signals=Vec::new();
+        for n in 0..6 {
+        let mut context = ctx(root.path(), &format!("reader_{n}"));
+        std::fs::create_dir_all(&context.interface_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("durable/metadata")).unwrap();
+        std::fs::write(&context.movements_path, b"").unwrap();
+        context.descriptor_snapshot = Some(serde_json::from_value(serde_json::json!({
+            "id": context.interface, "interface_type": "world", "role": "service",
+            "direction": "bidirectional", "source_names": ["test"],
+            "interface_driver_ref": "test_driver"
+        })).unwrap());
+        context.root_slots.insert(crate::INTERFACE_LIFE_INSTALL_ROOT_SLOT.into(), root.path().into());
+        let (context, ready) = context.with_readiness_channel();
+        let script=r#"
+root="${OCTOPUS_VAR_DIR%/*}"
+printf '%s\n' '{"kind":"local_scan"}'
+read -r permit || exit 2
+case "$permit" in *scan_granted*) ;; *) exit 3;; esac
+: > "$root/scan-$OCTOPUS_INTERFACE_ID"
+while ! test -f "$root/go"; do /bin/sleep 0.02; done
+printf '%s\n' '{"kind":"ready"}'
+: > "$root/ready-$OCTOPUS_INTERFACE_ID"
+while :; do set -- "$root"/ready-*; test "$#" = 6 && break; /bin/sleep 0.02; done
+printf '%s\n' '{"kind":"asleep","through_seq":0}'
+"#;
+        let command = serde_json::from_value(serde_json::json!({
+            "bin": "/bin/sh", "args": ["-c", script], "read_handles": ["ledger"],
+            "io_limits": test_host_io_limits(),
+            "authority": {
+                "sandbox_mode": "disabled", "read_root_slots": [], "write_root_slots": [],
+                "executable_root_slots": [], "read_paths": [], "write_paths": [],
+                "executable_paths": ["/bin/sh", "/bin/sleep"], "executable_commands": [],
+                "read_env_paths": [], "write_env_paths": [], "executable_env_paths": [],
+                "allow_network": false, "allow_local_ipc": false
+            }
+        })).unwrap();
+        signals.push(ready);
+        peers.spawn(spawn_process_command_life(context,command,Arc::default(),None));
+        }
+        timeout(Duration::from_secs(15), async {
+            let dir=root.path().join("home/interfaces");
+            let count=|| (0..6).filter(|n|dir.join(format!("scan-reader_{n}")).exists()).count();
+            while count()<3 {sleep(Duration::from_millis(20)).await;}
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(count(),3);
+            std::fs::write(dir.join("go"),b"").unwrap();
+            for rx in signals {rx.await.unwrap().unwrap();}
+            while let Some(r)=peers.join_next().await {r.unwrap().unwrap();}
+            assert_eq!(count(),6);
+        }).await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
