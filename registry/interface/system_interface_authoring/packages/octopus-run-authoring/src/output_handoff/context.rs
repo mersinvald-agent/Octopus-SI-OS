@@ -229,6 +229,7 @@ impl ProviderOutputHandoff {
         chain: &[CheckedRunTransition],
         current: &[u8],
     ) -> Result<ContextPublications, String> {
+        let _phase = crate::HandoffTimer::start("context_publications");
         let mut publications = BTreeMap::new();
         let mut sources = BTreeSet::new();
         let profile = RunAuthoringProfile {

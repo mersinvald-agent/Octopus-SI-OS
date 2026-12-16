@@ -30,6 +30,14 @@ impl Visit for Timing {
                     | "wait_for_provider_handoff"
                     | "prepare_deferred_provider_turn"
                     | "rebase_deferred_provider_turn"
+                    | "life_open"
+                    | "boot_catch_up"
+                    | "boot_consumed"
+                    | "boot_completed"
+                    | "admit_dispatch"
+                    | "context_publications"
+                    | "writer_history"
+                    | "validate_transitions"
             )
         {
             self.phase = Some(value.to_owned());

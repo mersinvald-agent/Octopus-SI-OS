@@ -188,6 +188,7 @@ impl TurnSink<'_> {
         request: &ClientRequest,
         credential_handle_fingerprint: Option<String>,
     ) -> Result<crate::spawn::SpawnRequestFrame, InterfaceDriverError> {
+        let _phase = octopus_run_authoring::HandoffTimer::start("admit_dispatch");
         let frame = crate::spawn::SpawnRequestFrame::encode(request).map_err(|error| {
             InterfaceDriverError::Protocol(format!(
                 "Codex app-server request could not be encoded for dispatch evidence: {error}"

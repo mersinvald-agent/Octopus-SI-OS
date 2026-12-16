@@ -1343,6 +1343,7 @@ fn with_history<T>(
     select: impl FnOnce(&WriterHistory) -> T,
 ) -> Result<T, String> {
     let binding = config.writer_run.as_ref().ok_or("writer Run not selected")?;
+    let _phase = crate::HandoffTimer::start("writer_history");
     let mut cache = cache.lock().map_err(|_| "writer evidence cache poisoned")?;
     let mut current = match cache.remove(&binding.run) {
         Some(saved) => saved,

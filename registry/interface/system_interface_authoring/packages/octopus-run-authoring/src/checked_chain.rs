@@ -1020,6 +1020,7 @@ pub(crate) fn checked_provider_run_advance_state(
     let scan_start = reader.next_seq;
     let chain = checked_run_file_chain_with_reader(&mut reader, path, before, CheckedRunTarget::Snapshot(after), first, scan_start,
         None, &writers, &[], Some(config), None)?;
+    let _phase = crate::HandoffTimer::start("validate_transitions");
     for transition in &chain {
         let original = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
         let next = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
