@@ -102,12 +102,13 @@ const reply = (win, allowClose, payload = win.requests().at(-1)) => win.bridge.r
 test("a pending quit keeps account reads alive until approved resource cleanup", () => {
   const app = Object.assign(new EventEmitter(), { getVersion: () => "test" });
   app.on("before-quit", (attempt) => attempt.preventDefault());
-  let disposed = 0;
+  let disposed = 0, sshClosed = 0;
   const account = { dispose: () => { disposed += 1; } };
+  const sshWindows = new Map([[1, { client: { close: () => { sshClosed += 1; } } }]]);
   const declarations = main.statements.filter((node) => ts.isFunctionDeclaration(node)
     && ["getChatgptSignIn", "closeClientResources"].includes(node.name?.text));
   assert.equal(declarations.length, 2);
-  const lifecycle = Function("app", "createChatgptSignIn", `
+  const lifecycle = Function("app", "createChatgptSignIn", "sshWindows", `
     let chatgptSignIn = null;
     let updaterQuitInProgress = false, clientUpdater = null;
     const resolveOperatorCodexHome = () => "/fixture/codex", resolveOctopusHome = () => "/fixture/home";
@@ -118,15 +119,18 @@ test("a pending quit keeps account reads alive until approved resource cleanup",
     const projectionStores = new Map();
     ${declarations.map((node) => node.getText(main)).join("\n")}
     return { getChatgptSignIn, closeClientResources };
-  `)(app, () => account);
+  `)(app, () => account, sshWindows);
   assert.equal(lifecycle.getChatgptSignIn(), account);
   const pending = event();
   app.emit("before-quit", pending);
   assert.equal(pending.defaultPrevented, true);
   assert.equal(disposed, 0);
+  assert.equal(sshClosed, 0);
   assert.equal(lifecycle.getChatgptSignIn(), account);
   lifecycle.closeClientResources();
   assert.equal(disposed, 1);
+  assert.equal(sshClosed, 1);
+  assert.equal(sshWindows.size, 0);
 });
 
 test("actual preload and main handlers bind single-use close to exact sender, token and generation", async () => {
