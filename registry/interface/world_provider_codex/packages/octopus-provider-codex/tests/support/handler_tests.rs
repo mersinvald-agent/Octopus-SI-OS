@@ -1732,6 +1732,19 @@
             "interface_binding": waiting["interface_binding"], "outbound_interface_bindings": waiting["outbound_interface_bindings"],
             "required_verified_artifacts": waiting["required_verified_artifacts"], "artifact_bindings": []});
         let run = octopus_descriptors::RunId::new("run-a");
+        let mut orphan = retained.clone();
+        let missing = authored(vec![calling.clone()], Vec::new(), Vec::new());
+        settle_unissued_calls(&mut orphan, &missing, &descriptor.id, |_,_| Ok(false)).unwrap();
+        assert_eq!(orphan, retained, "a request in the ledger must survive a missing row");
+        settle_unissued_calls(&mut orphan, &missing, &descriptor.id, |label,id| {
+            assert_eq!((label,id),(Some("tool.call"),"call-8"));
+            Ok(true)
+        }).unwrap();
+        assert!(!codex_continuity_waits_for_result(&orphan));
+        let mut issued = retained.clone();
+        settle_unissued_calls(&mut issued, &authored(vec![calling.clone(),waiting.clone()],vec![row.clone()],vec!["wait"]),
+            &descriptor.id, |_,_| panic!("an open result row must be retained")).unwrap();
+        assert_eq!(issued, retained);
         let awaited = terminal_output_continuity(&descriptor, &input, &context, &run,
             &authored(vec![calling.clone(), waiting], vec![row], vec!["wait"]), 0).unwrap().unwrap();
         assert_eq!(awaited.pending, Some(new_pending), "a call whose result row is open stays pending");

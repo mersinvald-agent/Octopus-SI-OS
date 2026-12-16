@@ -333,3 +333,38 @@ pub(crate) fn read_artifact_admission(
         ))
     }
 }
+
+// A missing result row alone is insufficient on restart: preserve a call
+// that might have reached its door, even if a later edit removed its wait.
+pub(crate) fn absent_request(
+    ctx: &InterfaceLiftContext,
+    label: Option<&str>,
+    correlation: &str,
+) -> Result<bool, String> {
+    let (mut file, length, limit) = open_arbitration_snapshot(ctx)?;
+    if length == 0 || correlation.is_empty() { return Ok(false); }
+    let decoder = DurableMovementDecoder::for_log(&ctx.movements_path);
+    let scan = scan_scoped_snapshot(ctx, &mut file, length, limit, &decoder, 0, 0, None, Some(0), |row| {
+        if row.kind != MovementKind::InterfaceArrival || row.from != Endpoint::Interface(ctx.interface.clone()) {
+            return Ok(None);
+        }
+        let Some(a) = row.artifact.as_ref() else { return Ok(Some(())); };
+        if label.is_some_and(|label| !artifact_ref_has_label(a, label)) { return Ok(None); }
+        let (_, bytes) = read_pinned_provider_artifact(ctx, a, "interrupted request")?;
+        // Interface-operation request labels are package-defined. Inspect
+        // the actual envelope, not the configured result label. Do not parse
+        // or log unrelated context payloads as large DOM trees.
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            correlation_id: Option<String>,
+            operation: Option<serde::de::IgnoredAny>,
+        }
+        let Ok(request) = serde_json::from_slice::<Envelope>(&bytes) else { return Ok(Some(())); };
+        if label.is_none() && request.operation.is_none() && request.correlation_id.is_none() {return Ok(None);}
+
+        Ok(request.correlation_id.as_deref()
+            .is_none_or(|id| id == correlation).then_some(()))
+    })?;
+    ensure_arbitration_snapshot_length(ctx, &file, length)?;
+    Ok(scan.complete_boundary && scan.found.is_none())
+}

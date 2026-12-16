@@ -284,6 +284,11 @@ impl CodexAppServerInterfaceDriver {
         )?;
         let (mut recovered, durable_interrupt_override) =
             reconcile_durable_interrupted_continuity(recovered, durable_interrupted_continuity)?;
+        if !durable_interrupt_override && interrupted_after_artifact.is_none()
+            && let (Some(ctx), Some(state)) = (self.life_context.get(), recovered.as_mut())
+        {
+            reconcile_idle_transport_error(ctx, &runtime.run, state, &current_session_context)?;
+        }
         if manifest.label == PROVIDER_MODELS_LIST_LABEL {
             if self.has_pending_request(&scope).await
                 || recovered.as_ref().is_some_and(|state| {
@@ -603,10 +608,15 @@ impl CodexAppServerInterfaceDriver {
                 let mut authored = recovered.clone();
                 authored.context_generation = context_generation;
                 authored.turn_input = Some(effective_source_artifact.clone());
+                if let Some(ctx) = self.life_context.get() {
+                    settle_unissued_calls(&mut authored, current_run_record, &runtime.interface,
+                        |label, id| crate::life::absent_request(ctx, label, id))?;
+                }
+                let pending = authored.pending.clone();
                 sink.set_continuity(authored);
                 return sink.send(interrupted_transport_output(
                     last_artifact_label,
-                    recovered.pending.as_ref(),
+                    pending.as_ref(),
                 ));
             }
         }
