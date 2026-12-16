@@ -203,6 +203,8 @@ struct CleanStop {
     ledger: (u64, u64, u64, i64, i64),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    append_limit: Option<u64>,
     sleepers: BTreeMap<InterfaceId, SleepPoint>,
 }
 
@@ -261,7 +263,10 @@ impl InterfaceActivationReconciler {
         let opened = octopus_file_storage::windows::open_regular(&path);
         let file = match opened {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::info!(reason="missing", "life boot sleep checkpoint");
+                return Ok(());
+            }
             Err(e) => return Err(e),
         };
         // Consume the cache durably before any lift; a crash now costs a cold start.
@@ -271,6 +276,7 @@ impl InterfaceActivationReconciler {
         octopus_file_storage::windows::remove_file(&path)?;
         octopus_file_storage::sync_directory_all(path.parent().unwrap())?;
         let Some(frontier) = frontier else {
+            tracing::info!(reason="no_frontier", "life boot sleep checkpoint");
             return Ok(());
         };
         let Some(root) = &self.durable_root else {
@@ -284,13 +290,26 @@ impl InterfaceActivationReconciler {
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 <= LIMIT
             && let Ok(saved) = serde_json::from_slice::<CleanStop>(&bytes)
-            && saved.matches(root)?
         {
+            let saved_count = saved.sleepers.len();
+            let sealed = saved.prefix_blake3.is_some();
+            if !saved.matches(root)? {
+                tracing::info!(reason="ledger_changed", saved_count, sealed, "life boot sleep checkpoint");
+                return Ok(());
+            }
+            let limit = if saved.append_limit.is_some() && stamp(root)?.2 > saved.ledger.2 {
+                saved.append_limit.unwrap_or(0)
+            } else {
+                frontier.rows
+            };
             self.cold_sleep = saved.sleepers.into_iter()
                 .filter(|(id, point)| {
-                    point.through <= frontier.rows
+                    point.through <= frontier.rows && point.through <= limit
                         && frontier.latest.get(id).is_none_or(|n| *n < point.through)
                 }).collect();
+            tracing::info!(reason="matched", saved_count, sealed, retained=self.cold_sleep.len(), "life boot sleep checkpoint");
+        } else {
+            tracing::info!(reason="invalid", "life boot sleep checkpoint");
         }
         Ok(())
     }
@@ -322,11 +341,27 @@ impl InterfaceActivationReconciler {
         };
         let sleepers = self.sleepers();
         if !sleepers.is_empty() {
-            self.write_sleep(&CleanStop {
+            let mut stop = CleanStop {
                 ledger: stamp(root)?,
                 prefix_blake3: None,
+                append_limit: None,
                 sleepers,
-            })?;
+            };
+            // After an append, only restore sleepers already covered by the old
+            // boot fold. Unchanged logs retain the full clean-stop eligibility.
+            #[cfg(unix)]
+            if let Some(routes) = self.boot_routes.as_ref()
+                && stop.sleepers.values().any(|point| point.through <= routes.rows())
+                && stop.ledger.0 == routes.boundary.device && stop.ledger.1 == routes.boundary.inode
+                && stop.ledger.2 >= routes.boundary.bytes
+                && let Ok(state) = hash_prefix(&root.join("movements.jsonl"), None, None)
+                && state.stamp == stop.ledger && stamp(root)? == stop.ledger
+            {
+                stop.append_limit = Some(routes.rows());
+                stop.prefix_blake3 = Some(state.hasher.finalize().to_hex().to_string());
+            }
+            tracing::info!(sleepers=stop.sleepers.len(), sealed=stop.prefix_blake3.is_some(), "saving life clean stop");
+            self.write_sleep(&stop)?;
         }
         Ok(())
     }
@@ -425,6 +460,7 @@ impl InterfaceActivationReconciler {
         self.write_sleep(&CleanStop {
             ledger,
             prefix_blake3,
+            append_limit: None,
             sleepers,
         })
     }
@@ -477,4 +513,16 @@ fn hash_prefix(
     }
     prev.stamp = stamp;
     Ok(prev)
+}
+
+#[cfg(all(test, unix))]
+impl BootRoutes {
+    pub(super) fn fixture(root: &Path, rows: u64) -> Self {
+        let (device, inode, bytes, sec, ns) = stamp(root).unwrap();
+        Self {
+            boundary: Boundary { rows, bytes, device, inode, ctime: (sec, ns) },
+            destinations: BTreeMap::new(),
+            emitted: BTreeMap::new(),
+        }
+    }
 }
