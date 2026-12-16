@@ -71,11 +71,18 @@ test('staged attachment previews preserve handles and reject ownership, lifetime
 });
 
 test('preview transport authenticates its window before and after reads and preload retains the access token', async () => {
-  const main = await fs.readFile(path.join(__dirname, '../electron/main.cjs'), 'utf8'), start = main.indexOf('ipcMain.handle("octopus:client-attachment-preview",');
+  const main = await fs.readFile(path.join(__dirname, '../electron/main.cjs'), 'utf8');
+  const start = main.indexOf('function clientAttachmentAccess(');
+  const registrations = main.indexOf('\nhandleClientAttachment("octopus:client-attachment-preview",', start);
+  const end = main.indexOf('\nhandleClientAttachment(', registrations + 1);
+  assert.ok(start >= 0 && registrations > start && end > registrations);
   let handler, authenticated = true, live = true, endAccess = false, reads = 0;
   const sender = { mainFrame: {}, isDestroyed: () => !live }, event = { sender, senderFrame: sender.mainFrame }, request = { id: 'id', contentHash: 'hash' }, response = { base64: 'bytes', mimeType: 'image/png', contentHash: 'hash', size: 3 };
-  const deps = { ipcMain: { handle: (_name, fn) => { handler = fn; } }, BrowserWindow: { fromWebContents: () => ({ webContents: sender, isDestroyed: () => !live }) }, getClientAccessController: () => ({ requireSession: token => { if (!authenticated || token !== 'owner') throw new Error('unauthorized'); } }), getClientAttachmentStagingStore: () => ({ readPreview: async (token, input) => { reads++; assert.equal(token, 'owner'); assert.equal(input, request); if (endAccess) authenticated = false; return response; } }) };
-  assert.ok(start >= 0); Function(...Object.keys(deps), main.slice(start, main.indexOf('\nipcMain.handle(', start + 1)))(...Object.values(deps));
+  const deps = { sshWindows: new Map(), ipcMain: { handle: (name, fn) => {
+    if (name === 'octopus:client-attachment-preview') handler = fn;
+  } }, BrowserWindow: { fromWebContents: () => ({ webContents: sender, isDestroyed: () => !live }) }, getClientAccessController: () => ({ requireSession: token => { if (!authenticated || token !== 'owner') throw new Error('unauthorized'); } }), getClientAttachmentStagingStore: () => ({ readPreview: async (token, input) => { reads++; assert.equal(token, 'owner'); assert.equal(input, request); if (endAccess) authenticated = false; return response; } }) };
+  Function(...Object.keys(deps), main.slice(start, end))(...Object.values(deps));
+  assert.equal(typeof handler, 'function');
   await assert.rejects(handler(event, 'other', request), /unauthorized/); await assert.rejects(handler({ ...event, senderFrame: {} }, 'owner', request), /active client window/);
   live = false; await assert.rejects(handler(event, 'owner', request), /active client window/); live = true; assert.equal(reads, 0);
   assert.equal(await handler(event, 'owner', request), response); endAccess = true; await assert.rejects(handler(event, 'owner', request), /unauthorized/);
