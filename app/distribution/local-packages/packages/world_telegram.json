@@ -53,29 +53,6 @@
               }
             }
           ]
-        },
-        {
-          "path": "interface.json",
-          "fields": [
-            {
-              "pointer": "/interface_driver_config/private_config/environment/bot_token_env",
-              "schema": {
-                "type": "string"
-              }
-            },
-            {
-              "pointer": "/interface_driver_config/private_config/environment/allowed_user_ids_env",
-              "schema": {
-                "type": "string"
-              }
-            },
-            {
-              "pointer": "/interface_driver_config/private_config/environment/home_chat_env",
-              "schema": {
-                "type": "string"
-              }
-            }
-          ]
         }
       ]
     },
