@@ -205,7 +205,16 @@ impl DurableMovementDecoder {
     }
 
     pub fn decode(&self, row: &[u8], line: usize) -> LedgerResult<Movement> {
-        decode_durable_movement_row(row, line, |_, hash| self.metadata_value(hash, line))
+        self.decode_observing_metadata(row, line, |_| {})
+    }
+
+    pub fn decode_observing_metadata(
+        &self, row: &[u8], line: usize, mut observe: impl FnMut(ContentHash),
+    ) -> LedgerResult<Movement> {
+        decode_durable_movement_row(row, line, |_, hash| {
+            observe(hash);
+            self.metadata_value(hash, line)
+        })
     }
 
     pub fn decode_projection(

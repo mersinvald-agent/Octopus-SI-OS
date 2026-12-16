@@ -242,6 +242,7 @@ impl CodexAppServerInterfaceDriver {
         context_generation: u64,
         interrupted_activity_already_admitted: bool,
     ) -> Result<bool, InterfaceDriverError> {
+    let _phase = octopus_run_authoring::HandoffTimer::start("operation_before_terminal_probe");
         let key = format!("tool:{}", result.correlation_id);
         let Some(pending) = self.pending_request(context.scope, &key).await? else {
             return Ok(false);
@@ -357,6 +358,7 @@ impl CodexAppServerInterfaceDriver {
         self.validate_pending_continuity(context.scope, recovered, &pending, context_generation)
             .await?;
         let source = recovered.ok_or_else(|| InterfaceDriverError::FailedClosed("ordinary interface result has no source continuity".into()))?;
+        drop(_phase);
         if self.complete_native_terminal_result(
             context, source, &pending.key, Some(&pending),
             CodexTurnOutput::interface_operation_completed_after_interrupt(

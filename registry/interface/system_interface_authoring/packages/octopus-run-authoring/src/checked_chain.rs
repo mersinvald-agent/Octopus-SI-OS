@@ -367,6 +367,7 @@ pub(crate) fn checked_run_file_chain_with_reader(
     connection_config: Option<&RunAuthoringConfig>,
     selected_install: Option<&CheckedRunInstall>,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
+    let _phase = crate::HandoffTimer::start("checked_run_file_chain_with_reader");
     if connection_config.is_some() && (before_seq.is_some() || !selected_reads.is_empty() || matches!(target, CheckedRunTarget::Observed { .. })) {
         return Err("observed configuration cannot bridge historical or selected-read evidence".into());
     }
@@ -926,41 +927,17 @@ pub(crate) fn concurrent_writer_evidence_start(
     evidence: &CheckedRunEvidence<'_>, path: &Path, record: &RunRecord, before: &[u8],
     after_seq: u64, writers: &[CheckedRunWriter],
 ) -> Result<u64, String> {
+    let _phase = crate::HandoffTimer::start("concurrent_writer_evidence_start");
     validate_checked_run_writers(writers)?;
     let first = observed_run_evidence_start(evidence, record, before, after_seq)?;
     let before_hash = ContentHash::of_bytes(before).to_hex();
     let upper = first.checked_add(1).ok_or("checked writer evidence interval overflow")?;
     let mut reader = FileCheckedRunReader::open(evidence, None)?;
-    // Detached calls pin their writer Run, while their ordered target write
-    // carries the selected Run's preimage. Both precede the same full checker.
-    let indexed = LedgerSqliteReader::open(evidence.ledger_index_path).ok().and_then(|index| {
-        if !index.progress().is_ok_and(|progress| progress.watermark >= upper) { return None; }
-        let mut sequences = BTreeSet::new();
-        for writer in writers {
-            for row in index.outbound_rows_on_edge(writer.source.as_str(), writer.door.as_str(), 0, upper).ok()?  {
-                sequences.insert(row.seq);
-            }
-        }
-        Some(sequences)
-    });
-    if let Some(sequences) = indexed {
-        for seq in sequences {
-            let row = reader.admitted_movement(seq)?.ok_or("checked writer evidence interval is incomplete")?;
-            let call = ledger_rows::OutboundRow::of(&row);
-            if let Some((writer, reference)) = call.as_ref().and_then(|call|
-                writers.iter().find(|writer| call.writes_through(writer)).zip(call.artifact.as_ref())) {
-                if ledger_rows::writer_call_excluded(evidence, reference, writer, &before_hash)? { continue; }
-            }
-            if detached_writer_starts_at(&mut reader, call.as_ref(), path, before, &before_hash, writers)? {
-                return seq.checked_sub(1).ok_or("observed writer call has no earlier evidence boundary".into());
-            }
-        }
-        return Ok(first);
-    }
+    // Detached writers pin their own run, so a target-run filter would hide branches.
     let mut prefix = ledger_rows::outbound_prefix(evidence, upper)?;
-    let candidates = prefix.matching(|row| writers.iter().any(|writer| row.writes_through(writer)))?;
+    let candidates = prefix.writer_sequences(writers)?;
     for seq in candidates {
-        let row = prefix.verified(seq)?;
+        let row = prefix.verified_writer(seq)?;
         let writer = writers.iter().find(|writer| row.writes_through(writer)).ok_or("indexed writer call lost its declared writer")?;
         if let Some(artifact) = row.artifact.as_ref() {
             if ledger_rows::writer_call_excluded(evidence, artifact, writer, &before_hash)? { continue; }

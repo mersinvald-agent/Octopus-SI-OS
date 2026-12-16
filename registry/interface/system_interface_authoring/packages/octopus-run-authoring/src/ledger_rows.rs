@@ -232,6 +232,7 @@ impl OutboundRow {
 struct RowState {
     file: Option<LedgerFile>,
     rows: Vec<LedgerRow>,
+    edges: BTreeMap<(InterfaceId, InterfaceId), Vec<u64>>,
 }
 
 type Grants = (HashMap<ContentHash, (BlobFingerprint, Arc<octopus_ledger::GrantProjection>)>, std::collections::VecDeque<ContentHash>);
@@ -240,6 +241,7 @@ pub(crate) struct LedgerRows {
     pub(crate) decoder: DurableMovementDecoder,
     metadata_dir: PathBuf,
     grants: Mutex<Grants>,
+    writer_metadata: Mutex<HashMap<ContentHash, Vec<(PathBuf, BlobFingerprint)>>>,
     state: Mutex<RowState>,
 }
 
@@ -249,6 +251,7 @@ impl LedgerRows {
             .unwrap_or_else(|| Path::new(".")).join("metadata");
         Arc::new(Self {
             decoder: DurableMovementDecoder::for_log(movements_path), metadata_dir,
+            writer_metadata: Mutex::new(HashMap::new()),
             grants: Mutex::new(Grants::default()), state: Mutex::new(RowState::default()),
         })
     }
@@ -268,6 +271,28 @@ impl LedgerRows {
             }
             _ => self.decoder.decode(row, line).map_err(|error| error.to_string()),
         }
+    }
+
+    fn validate_writer_metadata(&self, seq: u64, bytes: &[u8], digest: ContentHash) -> Result<(), String> {
+        let mut cache = self.writer_metadata.lock().map_err(|_| "writer metadata cache poisoned")?;
+        if cache.get(&digest).is_some_and(|pins| pins.iter().all(|(path, fp)| blob_fingerprint(path) == Some(*fp))) {
+            return Ok(());
+        }
+        let mut pins = Vec::new();
+        let mut stable = true;
+        self.decoder.decode_observing_metadata(bytes, seq as usize, |hash| {
+            let path = self.metadata_dir.join(hash.to_hex());
+            if let Some(fp) = blob_fingerprint(&path) {
+                pins.push((path, fp));
+            } else {
+                stable = false;
+            }
+        }).map_err(|error| error.to_string())?;
+        if stable && pins.iter().all(|(path, fp)| blob_fingerprint(path) == Some(*fp)) {
+            if cache.len() >= 4096 { cache.clear(); }
+            cache.insert(digest, pins);
+        }
+        Ok(())
     }
 
     fn grant(&self, content: ContentHash) -> Result<Option<Arc<octopus_ledger::GrantProjection>>, String> {
@@ -322,6 +347,7 @@ impl LedgerRows {
         let mut state = self.state()?;
         state.file = None;
         state.rows.clear();
+        state.edges.clear();
         Ok(())
     }
 
@@ -330,13 +356,22 @@ impl LedgerRows {
         if state.file != Some(file) {
             state.file = Some(file);
             state.rows.clear();
+            state.edges.clear();
         }
         let index = usize::try_from(seq).map_err(|_| "ledger row index sequence overflow".to_string())?;
         if let Some(known) = state.rows.get(index) {
             if known.start == row.start && known.end == row.end && known.digest == row.digest { return Ok(()); }
             state.rows.truncate(index);
+            state.edges.retain(|_, entries| {
+                entries.truncate(entries.partition_point(|n| *n < seq));
+                !entries.is_empty()
+            });
         }
         if index == state.rows.len() && state.rows.last().map_or(0, |last| last.end) == row.start {
+            if let Some(out) = &row.outbound {
+                let (Endpoint::Interface(from), Endpoint::Interface(to)) = (&out.from, &out.to);
+                state.edges.entry((from.clone(), to.clone())).or_default().push(seq);
+            }
             state.rows.push(row);
         }
         Ok(())
@@ -359,11 +394,34 @@ pub(crate) struct OutboundPrefix {
 }
 
 impl OutboundPrefix {
+    pub(crate) fn writer_sequences(&self, writers: &[CheckedRunWriter]) -> Result<Vec<u64>, String> {
+        let state = self.index.state()?;
+        if state.file != Some(self.ledger) || (state.rows.len() as u64) < self.available {
+            return Err("writer index lost its durable prefix".into());
+        }
+        let mut selected = Vec::new();
+        for writer in writers {
+            if let Some(entries) = state.edges.get(&(writer.source.clone(), writer.door.clone())) {
+                selected.extend_from_slice(&entries[..entries.partition_point(|n| *n < self.available)]);
+            }
+        }
+        selected.sort_unstable();
+        Ok(selected)
+    }
+
     pub(crate) fn matching(&self, predicate: impl Fn(&OutboundRow) -> bool) -> Result<Vec<u64>, String> {
         self.index.outbound_matching(self.ledger, self.available, predicate)
     }
 
     pub(crate) fn verified(&mut self, seq: u64) -> Result<OutboundRow, String> {
+        self.read_outbound(seq, false)
+    }
+
+    pub(crate) fn verified_writer(&mut self, seq: u64) -> Result<OutboundRow, String> {
+        self.read_outbound(seq, true)
+    }
+
+    fn read_outbound(&mut self, seq: u64, check_metadata: bool) -> Result<OutboundRow, String> {
         let row = self.index.row(self.ledger, seq)?.ok_or("ledger row index lost an indexed movement")?;
         let length = row.end.checked_sub(row.start).filter(|length| *length <= self.max_row_bytes)
             .ok_or("indexed movement exceeds its bounded row")?;
@@ -371,6 +429,9 @@ impl OutboundPrefix {
         let mut bytes = vec![0; usize::try_from(length).map_err(|_| "indexed movement row overflow".to_string())?];
         self.file.read_exact(&mut bytes).map_err(|error| error.to_string())?;
         if ContentHash::of_bytes(&bytes) != row.digest { return Err("indexed movement differs from its durable row".into()); }
+        if check_metadata {
+            self.index.validate_writer_metadata(seq, &bytes, row.digest)?;
+        }
         row.outbound.ok_or_else(|| "indexed movement is not an outbound movement".into())
     }
 }
@@ -443,7 +504,8 @@ fn writer_call_facts(evidence: &CheckedRunEvidence<'_>, artifact: &ArtifactRef) 
     let manifest_path = evidence.blobs_dir.join(artifact.content.to_hex());
     let key = (manifest_path.clone(), artifact_ref_key(artifact));
     if let Some(known) = known_writer_calls()?.0.get(&key) {
-        if blob_fingerprint(&manifest_path) == Some(known.manifest) && blob_fingerprint(&known.payload_path) == Some(known.payload) {
+        if known.manifest.len <= evidence.max_manifest_bytes && known.payload.len <= evidence.max_payload_bytes
+            && blob_fingerprint(&manifest_path) == Some(known.manifest) && blob_fingerprint(&known.payload_path) == Some(known.payload) {
             return Ok(known.facts.clone());
         }
     }

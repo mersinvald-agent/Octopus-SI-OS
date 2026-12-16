@@ -431,6 +431,7 @@ pub(crate) async fn wait_for_provider_handoff(
     source_movement_seq: u64,
     pinned: &[u8],
 ) -> Result<ProviderOutputHandoff, String> {
+    let _phase = octopus_run_authoring::HandoffTimer::start("wait_for_provider_handoff");
     loop {
         if ctx.cancel.is_cancelled() { return Err("provider input preparation was cancelled".into()); }
         match session.from_invocation_when_ready(ctx, descriptor, run, input, source_movement_seq, pinned).await {
@@ -520,6 +521,7 @@ pub(crate) async fn prepare_deferred_provider_turn(
     deferred: &DeferredProviderTurn,
     active_controls: &ActiveTurnControls,
 ) -> Result<DeferredTurnReadiness, String> {
+    let _phase = octopus_run_authoring::HandoffTimer::start("prepare_deferred_provider_turn");
     if active_control(active_controls, run).await.is_some_and(|broker| !broker.is_finished()) {
         return Ok(DeferredTurnReadiness::AwaitingSessionSettlement);
     }
@@ -982,6 +984,7 @@ fn rebase_deferred_provider_turn(
     release: &DeferredProviderTurnRelease,
     source: Option<&crate::handler::CodexContinuityState>,
 ) -> Result<DeferredSessionRebase, String> {
+    let _phase = octopus_run_authoring::HandoffTimer::start("rebase_deferred_provider_turn");
     use crate::handler::{CODEX_CONTINUITY_FIELD, CodexContinuityRelation, codex_continuity_relation};
     let DeferredProviderTurnRelease::SessionRebase {
         source_session_carrier,

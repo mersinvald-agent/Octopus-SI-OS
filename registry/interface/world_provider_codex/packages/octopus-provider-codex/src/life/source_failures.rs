@@ -480,6 +480,7 @@ pub(crate) async fn try_settle_completed_interrupted_result(
     ctx: &InterfaceLiftContext, descriptor: &InterfaceDescriptor, run: &RunId, turn: &QueuedTurn,
     handoff: &ProviderOutputHandoff, interrupted: &InterruptedEffectArbiter,
 ) -> Result<bool, String> {
+    let _phase = octopus_run_authoring::HandoffTimer::start("try_settle_completed_interrupted_result");
     let record: serde_json::Value = serde_json::from_slice(&handoff.current_run_record_bytes().await).map_err(|error| error.to_string())?;
     let pending = &record["interface_state"][ctx.interface.as_str()]["pending_handoff"];
     if pending["source_movement_seq"] != turn.seq || pending["terminal"] != true

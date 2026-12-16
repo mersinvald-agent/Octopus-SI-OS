@@ -26,6 +26,24 @@ use octopus_world_pyecho_life_runtime::LedgerTailReader;
 use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+#[must_use]
+pub struct HandoffTimer(&'static str, std::time::Instant);
+
+impl HandoffTimer {
+    pub fn start(phase: &'static str) -> Self {
+        Self(phase, std::time::Instant::now())
+    }
+}
+
+impl Drop for HandoffTimer {
+    fn drop(&mut self) {
+        let elapsed = self.1.elapsed();
+        if elapsed >= Duration::from_millis(200) {
+            tracing::warn!(phase = self.0, elapsed_ms = elapsed.as_millis() as u64, "slow provider handoff");
+        }
+    }
+}
+
 const FRONTIER_CHECKPOINT_IDS: &str = "frontier_checkpoint_ids";
 const RUN_AUTHORING_BINDING: &str = "run_authoring_binding";
 const CONTEXT_REFERENCE_LABEL: &str = "context.reference";

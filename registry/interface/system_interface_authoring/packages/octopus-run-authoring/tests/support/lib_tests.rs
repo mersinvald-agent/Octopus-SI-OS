@@ -349,6 +349,68 @@
     }
 
     #[test]
+    fn queued_writer_prefix_with_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let log = root.join("movements.jsonl");
+        let db = root.join("ledger-index.sqlite");
+        let run: RunRecord = serde_json::from_value(serde_json::json!({
+            "id":"run","ee":"ee_test","worker":"system_worker_test","trace":"trace",
+            "status":"idle","checkpoints":[],"active_checkpoints":[]
+        })).unwrap();
+        let writer = CheckedRunWriter {
+            owner:"provider".into(), source:"writer".into(), door:"door".into(),
+            tool:"write".into(), call_label:"tool.call".into(), result_label:"write.result".into(),
+        };
+        let mut history = Vec::new();
+        let mut ranges = Vec::new();
+        let mut rows = Vec::new();
+        let mut payload = None;
+        for seq in 0..1027 {
+            let mut row = ledger_row(seq);
+            let (src, dst, label) = match seq {
+                1024 | 1025 => ("input", "provider", "operator.message"),
+                1026 => ("door", "provider", "tool.result"),
+                _ => ("writer", "door", "tool.call"),
+            };
+            let value = match label {
+                "tool.call" => serde_json::json!({"tool":"write","arguments":{"ordered":true,
+                    "writes":[{},{"expected_before_hash":format!("{seq:064x}")}]}}),
+                "tool.result" => serde_json::json!({"tool":"read","correlation_id":"q","ok":true,"body":{}}),
+                _ => serde_json::json!({"text":format!("input-{seq}")}),
+            };
+            let file = InterfaceArtifactFile::write(root.join("emitted"), label, &serde_json::to_vec(&value).unwrap()).unwrap();
+            row.artifact = Some(pin_artifact(&file, root));
+            if seq == 7 { payload = file.read_manifest().unwrap().payload_content_hash; }
+            row.kind = MovementKind::InterfaceOutbound;
+            row.from = Endpoint::Interface(src.into());
+            row.to = Endpoint::Interface(dst.into());
+            row.invocation_metadata = Some(typed_invocation_metadata(&run.id, "cp", &dst.into(), 0).into());
+            let start = history.len() as u64;
+            serde_json::to_writer(&mut history, &row).unwrap();
+            history.push(b'\n');
+            ranges.push((start, history.len() as u64));
+            rows.push(row);
+        }
+        std::fs::write(&log, &history).unwrap();
+        LedgerSqliteIndex::open(&db).unwrap().ingest_from(&SnapshotMovementLog {
+            rows, durable_end_offset:history.len() as u64, row_ranges:ranges,
+        }).unwrap();
+        let evidence = CheckedRunEvidence { movements_path:&log, ledger_index_path:&db, blobs_dir:root,
+            max_control_frame_bytes:65536, max_manifest_bytes:65536, max_payload_bytes:65536 };
+        let before = serde_json::to_vec(&run).unwrap();
+        let probe = |n| concurrent_writer_evidence_start(&evidence, &root.join("run.json"),
+            &run, &before, n, std::slice::from_ref(&writer));
+        for n in [1024, 1025, 1026, 1026] {
+            let start = std::time::Instant::now();
+            assert_eq!(probe(n).unwrap(), n);
+            eprintln!("writer-prefix seq={n} elapsed={:?}", start.elapsed());
+        }
+        std::fs::write(root.join(payload.unwrap()), b"tampered").unwrap();
+        assert!(probe(1026).is_err());
+    }
+
+    #[test]
     fn writer_edge_candidates_keep_unattributed_rows_and_validate_ledger_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("movements.jsonl");

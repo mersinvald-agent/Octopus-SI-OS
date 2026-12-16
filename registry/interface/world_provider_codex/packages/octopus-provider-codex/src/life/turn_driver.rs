@@ -17,6 +17,7 @@ pub(crate) async fn drive_turn_with_retries_inner(
     driver: &mut Option<Arc<CodexAppServerInterfaceDriver>>,
     turn: QueuedTurn,
 ) -> Result<(), String> {
+    let mut _phase = Some(octopus_run_authoring::HandoffTimer::start("pre_receive"));
     let CodexTurnScope {
         ctx,
         descriptor,
@@ -400,6 +401,7 @@ pub(crate) async fn drive_turn_with_retries_inner(
         };
         let input_changes_context = handoff.input_changes_context().await;
         let deferred_context_generations = handoff.deferred_context_generations().await;
+        drop(_phase.take());
         let receive = Box::pin(async {
             let result = live
                 .receive_artifact_and_stream_outputs(CodexProviderInvocation {
