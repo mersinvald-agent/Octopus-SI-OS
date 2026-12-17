@@ -300,6 +300,8 @@ pub(crate) async fn run_daemon_on_dirs(
     );
     tokio::task::yield_now().await;
     let mut log = DurableLog::open(&movements_path)?;
+    #[cfg(unix)]
+    let owner = log.start_frontier()?;
     let mut boot_movements = log.try_boot_movements_from(Seq(0))?;
     publish_boot_event(
         &boot_events,
@@ -443,7 +445,7 @@ pub(crate) async fn run_daemon_on_dirs(
     #[cfg(unix)]
     let frontier = octopus_interface_transport::BootMovementFrontier::from_durable_movements(
         &boot_movements, &log, &log.checked_file_metadata()?,
-    )?;
+    )?.with_owner(owner)?;
     #[cfg(not(unix))]
     let frontier = octopus_interface_transport::BootMovementFrontier::from_movements(&boot_movements);
     let resumed = rebuild_daemon_state_from_movements(boot_movements, embedded.live_ee_tree()?)?;

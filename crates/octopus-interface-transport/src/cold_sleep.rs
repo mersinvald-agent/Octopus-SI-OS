@@ -50,6 +50,7 @@ struct Deliveries {
 
 #[derive(Debug)]
 pub(super) struct BootRoutes {
+    owner: Option<std::sync::Arc<dyn octopus_ledger::frontier::Authority>>,
     boundary: Boundary,
     destinations: BTreeMap<InterfaceId, Deliveries>,
     emitted: BTreeMap<InterfaceId, u64>,
@@ -58,6 +59,8 @@ pub(super) struct BootRoutes {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedReaderPrefix {
+    #[serde(skip)]
+    pub(crate) owner: Option<std::sync::Arc<dyn octopus_ledger::frontier::Authority>>,
     interface: InterfaceId,
     boundary: Boundary,
     deliveries: Deliveries,
@@ -84,6 +87,7 @@ impl BootMovementFrontier {
             return Err(invalid());
         }
         let mut routes = BootRoutes {
+            owner: None,
             boundary: Boundary {
                 rows: frontier.rows,
                 bytes: metadata.len(),
@@ -124,6 +128,18 @@ impl BootMovementFrontier {
         Ok(frontier)
     }
 
+    #[cfg(unix)]
+    pub fn with_owner(mut self, owner: std::sync::Arc<dyn octopus_ledger::frontier::Authority>) -> io::Result<Self> {
+        let routes = self.routes.as_mut().ok_or_else(|| io::Error::other("no durable routes"))?;
+        let cut = owner.head(None).map_err(io::Error::other)?;
+        let b = &routes.boundary;
+        if (cut.device,cut.inode,cut.rows,cut.end) != (b.device,b.inode,b.rows,b.bytes) {
+            return Err(io::Error::other("boot routes and ledger owner disagree"));
+        }
+        routes.owner = Some(owner);
+        Ok(self)
+    }
+
     pub fn for_reader(&self, id: &InterfaceId) -> Option<VerifiedReaderPrefix> {
         self.routes.as_ref().map(|routes| routes.for_reader(id))
     }
@@ -137,6 +153,7 @@ impl BootRoutes {
 
     pub(super) fn for_reader(&self, id: &InterfaceId) -> VerifiedReaderPrefix {
         VerifiedReaderPrefix {
+            owner: self.owner.clone(),
             interface: id.clone(),
             boundary: self.boundary,
             deliveries: self.destinations.get(id).cloned().unwrap_or_default(),
@@ -520,6 +537,7 @@ impl BootRoutes {
     pub(super) fn fixture(root: &Path, rows: u64) -> Self {
         let (device, inode, bytes, sec, ns) = stamp(root).unwrap();
         Self {
+            owner: None,
             boundary: Boundary { rows, bytes, device, inode, ctime: (sec, ns) },
             destinations: BTreeMap::new(),
             emitted: BTreeMap::new(),

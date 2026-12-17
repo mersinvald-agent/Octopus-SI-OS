@@ -303,6 +303,7 @@ struct SpawnedEvidenceLine {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
     LocalScan,
+    FrontierRequest { serial: u64, previous: Option<octopus_ledger::frontier::Cut> },
     Ready,
     WaitForLedger,
     Arrival {
@@ -339,6 +340,7 @@ enum SpawnedLifeEmissionArtifact {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
     ScanGranted { anchor: Option<String> },
+    FrontierReply { serial: u64, head: octopus_ledger::frontier::Cut },
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -364,6 +366,9 @@ pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), Str
         ctx=ctx.with_local_scan_channel(pending.scan.clone(), pending.granted.clone(), pending.anchor.clone());
     }
 
+    if std::env::var(octopus_interface_transport::owner_frontier::ENV).as_deref() == Ok("1") {
+        ctx = ctx.with_frontier_client(pending.frontier.clone());
+    }
     let output = pump_spawned_life_outputs(
         arrival_rx,
         emission_rx,
@@ -469,6 +474,7 @@ enum SpawnedReply {
 
 #[derive(Default)]
 struct SpawnedRequests {
+    frontier: Arc<octopus_interface_transport::owner_frontier::Client>,
     anchor: Arc<std::sync::OnceLock<Option<String>>>,
     scan: Arc<tokio::sync::Notify>,
     granted: Arc<tokio::sync::Notify>,
@@ -517,6 +523,10 @@ async fn pump_spawned_life_outputs_to(
                 ready
                     .map_err(|_| "spawned life readiness channel closed".to_string())??;
                 SpawnedLifeOutput::Ready
+            }
+            query = pending.frontier.outbound() => {
+                let (serial, previous) = query?;
+                SpawnedLifeOutput::FrontierRequest { serial, previous }
             }
             _ = pending.scan.notified() => SpawnedLifeOutput::LocalScan,
             _ = pending.ledger.requested() => SpawnedLifeOutput::WaitForLedger,
@@ -640,6 +650,7 @@ async fn pump_spawned_life_inputs(
 
 async fn accept_spawned_life_input(pending: &PendingRequests, input: SpawnedLifeInput) -> Result<(), String> {
     let request_id = match &input {
+        SpawnedLifeInput::FrontierReply {serial, head} => return pending.frontier.accept(*serial, head.clone()),
         SpawnedLifeInput::ScanGranted { anchor } => {
             pending.anchor.set(anchor.clone()).map_err(|_|"duplicate local scan permission")?;
             pending.granted.notify_one();

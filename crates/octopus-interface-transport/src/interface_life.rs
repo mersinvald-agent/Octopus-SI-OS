@@ -433,6 +433,7 @@ pub fn take_inherited_socket(path: &Path) -> Option<InheritedSocketHandles> {
 
 #[derive(Clone, Default)]
 pub(crate) struct InterfaceLifeReadiness {
+    frontier: Option<Arc<crate::owner_frontier::Client>>,
     scan_anchor: Option<Arc<std::sync::OnceLock<Option<String>>>>,
     local_scan: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     sender: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
@@ -456,6 +457,7 @@ impl InterfaceLifeReadiness {
         (
             Self {
                 sender: Arc::new(std::sync::Mutex::new(Some(sender))),
+                frontier: None,
                 scan_anchor: None,
                 local_scan: None,
                 publication: None,
@@ -547,6 +549,19 @@ impl InterfaceLiftContext {
         let (sender, published) = tokio::sync::watch::channel(None);
         ctx.readiness.publication = Some(published);
         (ctx, receiver, InterfaceLifeReadyPublication { sender })
+    }
+
+    pub fn with_frontier_client(mut self, client: Arc<crate::owner_frontier::Client>) -> Self {
+        self.readiness.frontier = Some(client);
+        self
+    }
+
+    pub async fn owner_frontier(&self) -> Result<Option<octopus_ledger::frontier::Cut>, String> {
+        let Some(client) = &self.readiness.frontier else { return Ok(None); };
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err("cancelled owner frontier".into()),
+            result = client.next() => result.map(Some),
+        }
     }
 
     pub fn scan_anchor(&self) -> Option<&str> {
@@ -2446,7 +2461,7 @@ fn append_fingerprint_part(material: &mut Vec<u8>, name: &str, bytes: &[u8]) {
 }
 
 fn is_reserved_life_env(name: &str) -> bool {
-    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV, "OCTOPUS_LOCAL_SCAN_PROTOCOL"])
+    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV, crate::owner_frontier::ENV, "OCTOPUS_LOCAL_SCAN_PROTOCOL"])
 }
 
 fn is_valid_life_env_name(name: &str) -> bool {
@@ -3013,6 +3028,7 @@ struct SpawnedEvidenceLine {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
     LocalScan,
+    FrontierRequest { serial: u64, previous: Option<octopus_ledger::frontier::Cut> },
     Ready,
     WaitForLedger,
     Arrival {
@@ -3051,6 +3067,7 @@ enum SpawnedLifeEmissionArtifact {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
     ScanGranted { anchor: Option<String> },
+    FrontierReply { serial: u64, head: octopus_ledger::frontier::Cut },
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -3581,6 +3598,7 @@ fn spawn_process_command_life(
         if let Some(movements_path) = &movements_path {
             command.env("OCTOPUS_MOVEMENTS_JSONL", movements_path).env("OCTOPUS_LOCAL_SCAN_PROTOCOL","1");
             if let Some(prefix) = &ctx.boot_prefix {
+                if prefix.owner.is_some() { command.env(crate::owner_frontier::ENV, "1"); }
                 command.env(crate::BOOT_READER_ENV, serde_json::to_string(prefix).map_err(|e| e.to_string())?);
             }
         }
@@ -3664,6 +3682,8 @@ fn spawn_process_command_life(
         let mut ledger_wait = octopus_interfaces::ledger_wake::LedgerWakeHost::new(movements_path.as_deref());
         let mut exit = None;
         static LOCAL_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let mut frontier = ctx.boot_prefix.as_ref().and_then(|p| p.owner.clone())
+            .map(octopus_ledger::frontier::Channel::new);
         let mut scan = None;
         let mut waiting = false;
         let mut started = false;
@@ -3738,6 +3758,13 @@ fn spawn_process_command_life(
                         break Err("life spoke after it declared sleep".to_string());
                     };
                     if waiting { break Err("life spoke before local scan admission".into()); }
+                    if let SpawnedLifeOutput::FrontierRequest { serial, previous } = &output {
+                        if scan.is_none() && !started { break Err("ledger frontier before admission".into()); }
+                        let head = frontier.as_mut().ok_or("ledger owner unavailable")?.request(*serial, previous.as_ref())?;
+                        write_spawned_life_message(input, &SpawnedLifeInput::FrontierReply { serial: *serial, head },
+                            host_io_limits.max_control_frame_bytes).await.map_err(|e| e.to_string())?;
+                        continue;
+                    }
                     if matches!(output, SpawnedLifeOutput::LocalScan) {
                         if started || movements_path.is_none() || scan.is_some() {
                             break Err("invalid local scan request".into());
@@ -3901,7 +3928,7 @@ async fn handle_spawned_life_output(
             }
             ctx.asleep.declare(InterfaceSleepDeclaration { through_seq, sockets })?;
         }
-        SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
+        SpawnedLifeOutput::FrontierRequest { .. } | SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
         SpawnedLifeOutput::Ready => ctx.signal_ready().await?,
         SpawnedLifeOutput::WaitForLedger => ledger_wait.request()?,
         SpawnedLifeOutput::Arrival {

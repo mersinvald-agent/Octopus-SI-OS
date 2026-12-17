@@ -1,4 +1,5 @@
 mod cold_sleep;
+pub mod owner_frontier;
 pub use cold_sleep::{BootMovementFrontier, VerifiedReaderPrefix, BOOT_READER_ENV};
 mod interface_life;
 mod life_ownership;
