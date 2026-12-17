@@ -433,6 +433,7 @@ pub fn take_inherited_socket(path: &Path) -> Option<InheritedSocketHandles> {
 
 #[derive(Clone, Default)]
 pub(crate) struct InterfaceLifeReadiness {
+    scan_anchor: Option<Arc<std::sync::OnceLock<Option<String>>>>,
     local_scan: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     sender: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
     publication: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
@@ -455,6 +456,7 @@ impl InterfaceLifeReadiness {
         (
             Self {
                 sender: Arc::new(std::sync::Mutex::new(Some(sender))),
+                scan_anchor: None,
                 local_scan: None,
                 publication: None,
             },
@@ -547,7 +549,12 @@ impl InterfaceLiftContext {
         (ctx, receiver, InterfaceLifeReadyPublication { sender })
     }
 
-    pub fn with_local_scan_channel(mut self, request: Arc<tokio::sync::Notify>, granted: Arc<tokio::sync::Notify>) -> Self {
+    pub fn scan_anchor(&self) -> Option<&str> {
+        self.readiness.scan_anchor.as_ref()?.get()?.as_deref()
+    }
+
+    pub fn with_local_scan_channel(mut self, request: Arc<tokio::sync::Notify>, granted: Arc<tokio::sync::Notify>, anchor: Arc<std::sync::OnceLock<Option<String>>>) -> Self {
+        self.readiness.scan_anchor = Some(anchor);
         self.readiness.local_scan = Some((request, granted));
         self
     }
@@ -3043,7 +3050,7 @@ enum SpawnedLifeEmissionArtifact {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
-    ScanGranted,
+    ScanGranted { anchor: Option<String> },
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -3667,8 +3674,13 @@ fn spawn_process_command_life(
                 result = &mut acquire, if waiting && exit.is_none() => {
                     scan = Some(result.map_err(|_| "local scan admission closed")?);
                     waiting = false;
+                    #[cfg(unix)]
+                    let anchor=crate::InterfaceLifeOwnership::read_anchor(
+                        ctx.var_dir.parent().ok_or("life private root absent")?, &ctx.interface)?;
+                    #[cfg(not(unix))]
+                    let anchor=None;
                     write_spawned_life_message(stdin.as_mut().ok_or("closed scan channel")?,
-                        &SpawnedLifeInput::ScanGranted, host_io_limits.max_control_frame_bytes)
+                        &SpawnedLifeInput::ScanGranted { anchor }, host_io_limits.max_control_frame_bytes)
                         .await.map_err(|e| e.to_string())?;
                 }
                 _ = ctx.cancel.cancelled() => {
@@ -5405,12 +5417,14 @@ mod tests {
             "interface_driver_ref": "test_driver"
         })).unwrap());
         context.root_slots.insert(crate::INTERFACE_LIFE_INSTALL_ROOT_SLOT.into(), root.path().into());
+        let private=context.var_dir.parent().unwrap();
+        crate::InterfaceLifeOwnership::issue_anchor(private,&context.interface,None,||Ok("a".repeat(64))).unwrap();
         let (context, ready) = context.with_readiness_channel();
         let script=r#"
 root="${OCTOPUS_VAR_DIR%/*}"
 printf '%s\n' '{"kind":"local_scan"}'
 read -r permit || exit 2
-case "$permit" in *scan_granted*) ;; *) exit 3;; esac
+case "$permit" in *scan_granted*aaaaaaaaaaaaaaaa*) ;; *) exit 3;; esac
 : > "$root/scan-$OCTOPUS_INTERFACE_ID"
 while ! test -f "$root/go"; do /bin/sleep 0.02; done
 printf '%s\n' '{"kind":"ready"}'

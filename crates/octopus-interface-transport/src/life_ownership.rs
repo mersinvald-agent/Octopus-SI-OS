@@ -74,13 +74,19 @@ impl InterfaceLifeOwnership {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(&path).map_err(|e| e.to_string())?
+                .open(&path)
+                .map_err(|e| e.to_string())?
         };
         #[cfg(windows)]
-        let file = octopus_file_storage::windows::open_or_create(&path).map_err(|e| e.to_string())?;
+        let file =
+            octopus_file_storage::windows::open_or_create(&path).map_err(|e| e.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("interface life ownership lock must be a regular file".into());
         }
@@ -109,10 +115,79 @@ impl InterfaceLifeOwnership {
         {
             use octopus_file_storage::windows;
             let current = windows::open_regular(&path).map_err(|e| e.to_string())?;
-            if windows::identity(&file).map_err(|e| e.to_string())? != windows::identity(&current).map_err(|e| e.to_string())? {
+            if windows::identity(&file).map_err(|e| e.to_string())?
+                != windows::identity(&current).map_err(|e| e.to_string())?
+            {
                 return Err("interface life ownership lock identity changed".into());
             }
         }
         Ok(Some(Self { _file: file }))
+    }
+}
+
+/// The supervisor's ownership directory is outside each life's writable VAR.
+/// No spawned-life frame can install or replace this anchor.
+#[cfg(unix)]
+impl InterfaceLifeOwnership {
+    fn anchor(root: &Path, id: &InterfaceId) -> std::path::PathBuf {
+        root.join(".life-ownership").join(format!(
+            "{}.seal",
+            octopus_ledger::ContentHash::of_bytes(id.as_str().as_bytes()).to_hex()
+        ))
+    }
+
+    pub fn read_anchor(root: &Path, id: &InterfaceId) -> Result<Option<String>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let path = Self::anchor(root, id);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other.map_err(|e| e.to_string())?,
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err("invalid life recovery anchor owner".into());
+        }
+        let bytes = octopus_interfaces::read_artifact_carrier_file_bounded(&path, 64)
+            .map_err(|e| e.to_string())?;
+        let digest = String::from_utf8(bytes).map_err(|_| "invalid life anchor encoding")?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid life recovery anchor".into());
+        }
+        Ok(Some(digest))
+    }
+
+    pub fn issue_anchor(
+        root: &Path,
+        id: &InterfaceId,
+        prior: Option<&str>,
+        issue: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _exclusive = Self::try_acquire(root, id)?.ok_or("life still active")?;
+        if Self::read_anchor(root, id)?.as_deref() != prior {
+            return Err("life recovery anchor changed".into());
+        }
+        let digest = issue()?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid issued anchor".into());
+        }
+        let path = Self::anchor(root, id);
+        let staged = path.with_extension(format!("stage-{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)
+            .map_err(|e| e.to_string())?;
+        f.write_all(digest.as_bytes())
+            .and_then(|_| f.sync_all())
+            .and_then(|_| std::fs::rename(&staged, &path))
+            .and_then(|_| octopus_file_storage::sync_directory_all(path.parent().unwrap()))
+            .map_err(|e| e.to_string())?;
+        Ok(digest)
     }
 }

@@ -1385,7 +1385,13 @@ fn fold_history<T>(
     let binding = config.writer_run.as_ref().ok_or("writer Run not selected")?;
     let _phase = crate::HandoffTimer::start("writer_history");
     let mut cache = cache.lock().map_err(|_| "writer evidence cache poisoned")?;
+    let mut anchored = None;
     let mut current = match cache.remove(&binding.run) {
+        None if capture.is_none() && ctx.scan_anchor().is_some() => {
+            let (state, proof) = checkpoint::restore_anchored(ctx, config, ctx.scan_anchor().unwrap())?;
+            anchored = Some(proof);
+            state
+        }
         Some(saved) => saved,
         None => WriterHistory {
             binding: binding.clone(),
@@ -1449,7 +1455,10 @@ fn fold_history<T>(
     }
     let mut last_start = None;
     let declared = writer(config)?;
-    let mut indexed = if let Some(cap) = &capture {
+    let mut indexed = if let Some(cap) = &anchored {
+        reader.prefix_hash = Some(cap.hasher.clone());
+        None
+    } else if let Some(cap) = &capture {
         reader.prefix_hash = Some(cap.hasher.clone());
         None
     } else {
@@ -1660,6 +1669,10 @@ fn fold_history<T>(
     }
     if let Some(cap) = capture {
         cap.finish(reader.prefix_hash.take().ok_or("missing writer checkpoint prefix")?, reader.prefix_metadata);
+    }
+    if let Some(mut cap) = anchored {
+        cap.hasher = reader.prefix_hash.take().ok_or("missing anchored prefix")?;
+        cap.check_end(ctx, &current)?;
     }
     let selected = select(&current);
     cache.insert(binding.run.clone(), current);

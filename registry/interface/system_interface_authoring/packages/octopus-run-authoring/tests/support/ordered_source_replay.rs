@@ -404,6 +404,27 @@ async fn exercise_interrupted_source_order(
         if let Some((bytes,pin)) = &sealed {
             let (_,again)=restore().unwrap();
             assert_eq!(&again,pin);
+            #[cfg(unix)]
+            {
+                let ctx=&attached.ctx;
+                let root=ctx.var_dir.parent().unwrap();
+                let issued=ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,None).unwrap();
+                assert_eq!(&issued,pin);
+                assert!(ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,Some("stale")).is_err());
+                let held=octopus_interface_transport::InterfaceLifeOwnership::try_acquire(root,&ctx.interface).unwrap().unwrap();
+                assert!(ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,Some(pin)).is_err());
+                drop(held);
+                let boot=std::sync::OnceLock::new();
+                boot.set(octopus_interface_transport::InterfaceLifeOwnership::read_anchor(root,&ctx.interface).unwrap()).unwrap();
+                let ctx=ctx.clone().with_local_scan_channel(Default::default(),Default::default(),Arc::new(boot));
+                let recover=||writer_run::last_applied_target(&ctx,&ProviderHandoffSession::new(&ctx).unwrap(),&attached.config);
+                assert!(recover().unwrap().is_some());
+                let file=ctx.var_dir.join(format!("writer-history-{issued}.proof"));
+                std::fs::write(&file,b"replaced").unwrap();
+                assert!(recover().is_err());
+                std::fs::write(&file,bytes).unwrap();
+                assert!(recover().is_ok());
+            }
             let mut corrupt=bytes.clone();
             corrupt[0]^=1;
             assert!(bootstrap(Some((&corrupt,pin))).is_err());
