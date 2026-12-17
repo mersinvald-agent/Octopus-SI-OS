@@ -119,6 +119,9 @@ impl ScopeKey {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Read {
+    // Local to a live reader; never serializable in the supervisor checkpoint.
+    #[serde(skip)]
+    Predicate(Box<Predicate>),
     Artifact(ArtifactRef, ContentHash),
     Snapshot(ContentHash, ContentHash),
     Row(u64, ContentHash),
@@ -130,12 +133,46 @@ pub(crate) enum Read {
     ),
 }
 
+// Canonical typed arguments, not closure captures or a borrowed provider.
+// Re-evaluate against the *current* reader (including the current provider
+// descriptor, mutable private paths and the exact before-sequence bound).
+pub(crate) enum Predicate {
+    Source(Vec<u8>, u64, ContentHash),
+    Rearm(Vec<u8>, u64, bool),
+    Payloads(PathBuf, Vec<u8>, CheckedRunWriter, InterfaceId, u64, bool),
+}
+impl Predicate {
+    fn check(&self, r: &mut dyn CheckedRunEvidenceReader) -> Result<bool, String> {
+        Ok(match self {
+            Self::Source(bytes, seq, expected) => {
+                let (record, config, rebase): (RunRecord, RunAuthoringConfig, Vec<ArtifactRef>) =
+                    serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                digest(&r.source_context_snapshot(&record, &config, *seq, &rebase)?)? == *expected
+            }
+            Self::Rearm(bytes, seq, expected) => {
+                let (record, provider): (RunRecord, InterfaceId) =
+                    serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                r.input_rearm_ready(&record, &provider, *seq)? == *expected
+            }
+            Self::Payloads(path, bytes, writer, source, seq, expected) => {
+                r.input_payloads_ready(path, bytes, writer, source, *seq)? == *expected
+            }
+        })
+    }
+    fn size(&self) -> usize {
+        match self {
+            Self::Source(v, ..) | Self::Rearm(v, ..) => v.capacity(),
+            Self::Payloads(p, v, ..) => v.capacity().saturating_add(p.as_os_str().len()),
+        }
+    }
+}
 fn artifact_digest(v: &(InterfaceArtifactManifest, Vec<u8>)) -> Result<ContentHash, String> {
     digest(&(&v.0, ContentHash::of_bytes(&v.1)))
 }
 impl Read {
     pub(crate) fn check(&self, r: &mut dyn CheckedRunEvidenceReader) -> Result<(), String> {
         let valid = match self {
+            Self::Predicate(predicate) => predicate.check(r)?,
             Self::Artifact(a, d) => artifact_digest(&r.artifact(a)?)? == *d,
             Self::Snapshot(h, d) => ContentHash::of_bytes(&r.snapshot(h)?) == *d,
             Self::Pending(p, a, path, d) => {
@@ -154,14 +191,28 @@ impl Read {
 }
 
 pub(crate) struct Trace<'a> {
+    pub(crate) live: Option<usize>,
     pub(crate) limit: usize,
     pub(crate) inner: &'a mut dyn CheckedRunEvidenceReader,
     pub(crate) reads: Option<Vec<Read>>,
 }
 impl Trace<'_> {
+    fn capture(&mut self, predicate: Predicate) {
+        if let Some(remaining) = self
+            .live
+            .and_then(|limit| limit.checked_sub(predicate.size()))
+        {
+            self.live = Some(remaining);
+            self.note(Read::Predicate(Box::new(predicate)));
+        } else {
+            self.reads = None;
+        }
+    }
+
     fn note(&mut self, r: Read) {
         if let Some(v) = self.reads.as_mut() {
-            if v.len() >= self.limit || matches!(&r,Read::Artifact(a,_) if a.id.as_str().len()>256) {
+            if v.len() >= self.limit || matches!(&r,Read::Artifact(a,_) if a.id.as_str().len()>256)
+            {
                 self.reads = None
             } else {
                 v.push(r)
@@ -244,7 +295,13 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         s: u64,
         b: &[ArtifactRef],
     ) -> Result<(serde_json::Value, Vec<(ArtifactRef, u64)>), String> {
-        self.dynamic().source_context_snapshot(r, c, s, b)
+        if self.live.is_none() {
+            return self.dynamic().source_context_snapshot(r, c, s, b);
+        }
+        let value = self.inner.source_context_snapshot(r, c, s, b)?;
+        let args = serde_json::to_vec(&(r, c, b)).map_err(|e| e.to_string())?;
+        self.capture(Predicate::Source(args, s, digest(&value)?));
+        Ok(value)
     }
     fn visit_admitted_prefix(
         &mut self,
@@ -269,7 +326,16 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         p: &InterfaceId,
         s: u64,
     ) -> Result<bool, String> {
-        self.dynamic().input_rearm_ready(r, p, s)
+        if self.live.is_none() {
+            return self.dynamic().input_rearm_ready(r, p, s);
+        }
+        let ready = self.inner.input_rearm_ready(r, p, s)?;
+        self.capture(Predicate::Rearm(
+            serde_json::to_vec(&(r, p)).map_err(|e| e.to_string())?,
+            s,
+            ready,
+        ));
+        Ok(ready)
     }
     fn input_payloads_ready(
         &mut self,
@@ -279,7 +345,19 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         i: &InterfaceId,
         s: u64,
     ) -> Result<bool, String> {
-        self.dynamic().input_payloads_ready(p, c, w, i, s)
+        if self.live.is_none() || c.len() > self.live.unwrap_or_default() {
+            return self.dynamic().input_payloads_ready(p, c, w, i, s);
+        }
+        let ready = self.inner.input_payloads_ready(p, c, w, i, s)?;
+        self.capture(Predicate::Payloads(
+            p.to_owned(),
+            c.to_vec(),
+            w.clone(),
+            i.clone(),
+            s,
+            ready,
+        ));
+        Ok(ready)
     }
 }
 
@@ -313,13 +391,108 @@ pub(crate) fn prove(
         return Ok(());
     }
     let mut trace = Trace {
+        live: Some(2 << 20),
         limit: 64,
         inner: reader,
         reads: Some(Vec::new()),
     };
     validate(&mut trace, t, path)?;
     if let Some(reads) = trace.reads {
-        scope.with(|p| push(&mut p.edges, (key, Arc::new(reads))))?;
+        scope.with(|p| {
+            push(&mut p.edges, (key, Arc::new(reads)));
+            let mut total = 0usize;
+            let mut keep = 0;
+            for (_, deps) in p.edges.iter().rev() {
+                for dep in deps.iter() {
+                    if let Read::Predicate(predicate) = dep {
+                        total = total.saturating_add(predicate.size());
+                    }
+                }
+                if total > 8 << 20 {
+                    break;
+                }
+                keep += 1;
+            }
+            p.edges.drain(..p.edges.len() - keep);
+        })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Reader(bool);
+    impl CheckedRunEvidenceReader for Reader {
+        fn max_payload_bytes(&self) -> u64 {
+            1000
+        }
+        fn artifact(
+            &mut self,
+            _: &ArtifactRef,
+        ) -> Result<(InterfaceArtifactManifest, Vec<u8>), String> {
+            unreachable!()
+        }
+        fn snapshot(&mut self, _: &ContentHash) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+        fn movement(&mut self, _: u64) -> Result<Option<Movement>, String> {
+            unreachable!()
+        }
+        fn input_payloads_ready(
+            &mut self,
+            path: &Path,
+            current: &[u8],
+            writer: &CheckedRunWriter,
+            source: &InterfaceId,
+            seq: u64,
+        ) -> Result<bool, String> {
+            assert_eq!(path, Path::new("target"));
+            assert_eq!(current, b"record");
+            assert_eq!(writer.owner.as_str(), "owner");
+            assert_eq!(source.as_str(), "input");
+            assert_eq!(seq, 7);
+            Ok(self.0)
+        }
+    }
+    #[test]
+    fn exact_dynamic_arguments_are_rechecked_and_never_exported() {
+        let writer = CheckedRunWriter {
+            owner: InterfaceId::new("owner"),
+            source: InterfaceId::new("from"),
+            door: InterfaceId::new("door"),
+            tool: "write".into(),
+            call_label: "call".into(),
+            result_label: "result".into(),
+        };
+        let mut reader = Reader(true);
+        for live in [None, Some(1), Some(1024)] {
+            let mut trace = Trace {
+                inner: &mut reader,
+                live,
+                limit: 10,
+                reads: Some(vec![]),
+            };
+            assert!(
+                trace
+                    .input_payloads_ready(
+                        Path::new("target"),
+                        b"record",
+                        &writer,
+                        &InterfaceId::new("input"),
+                        7
+                    )
+                    .unwrap()
+            );
+            if live != Some(1024) {
+                assert!(trace.reads.is_none());
+                continue;
+            }
+            let reads = trace.reads.unwrap();
+            assert_eq!(reads.len(), 1);
+            assert!(serde_json::to_vec(&reads).is_err());
+            reads[0].check(&mut Reader(true)).unwrap();
+            assert!(reads[0].check(&mut Reader(false)).is_err());
+        }
+    }
 }
