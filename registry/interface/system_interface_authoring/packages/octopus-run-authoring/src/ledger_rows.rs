@@ -117,6 +117,44 @@ mod tests {
     }
 
     #[test]
+    fn split_grants_match_full_rows_and_reject_replaced_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = LedgerRows::detached(&dir.path().join("movements.jsonl"));
+        std::fs::create_dir(&rows.metadata_dir).unwrap();
+        for seq in 0u64..3 {
+            let row = Movement {
+                seq: octopus_ledger::Seq(seq), lamport: octopus_ledger::Lamport(seq + 1),
+                recorded_at_unix_ms: seq, trace: octopus_ledger::TraceId("scope".to_string()),
+                kind: if seq == 0 { MovementKind::InterfaceArrival } else { MovementKind::InterfaceOutbound },
+                from: Endpoint::Interface("source".into()), to: Endpoint::Interface("owner".into()),
+                artifact: None,
+                invocation_metadata: Some(octopus_ledger::InvocationMetadata::new(octopus_ledger::GrantProjection {
+                    tools: vec![format!("unique-{seq}")], ..Default::default()
+                }).into()),
+            };
+            let mut sidecars = Vec::new();
+            let encoded = octopus_ledger::encode_durable_movement_row(&row, seq as usize, |_, bytes| {
+                let hash = ContentHash::of_bytes(bytes);
+                let file = rows.metadata_dir.join(hash.to_hex());
+                std::fs::write(&file, bytes).unwrap();
+                sidecars.push(file);
+                Ok(hash)
+            }).unwrap();
+            let (mut projected, grant) = rows.decode_for_index(encoded.as_bytes(), seq).unwrap();
+            assert_eq!(grant.is_some(), seq != 0);
+            if let Some(grant) = grant {
+                let Some(octopus_ledger::MovementMetadata::Invocation(meta)) = projected.invocation_metadata.as_mut()
+                    else { panic!("expected invocation metadata") };
+                meta.grant = (*grant).clone();
+            }
+            let full = rows.decoder.decode(encoded.as_bytes(), seq as usize).unwrap();
+            assert_eq!(serde_json::to_value(projected).unwrap(), serde_json::to_value(full).unwrap());
+            std::fs::write(sidecars.last().unwrap(), b"invalid").unwrap();
+            assert!(rows.decode_for_index(encoded.as_bytes(), seq).is_err());
+        }
+    }
+
+    #[test]
     fn cold_provider_index_materializes_only_its_own_grants() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("movements.jsonl");
@@ -276,6 +314,27 @@ impl LedgerRows {
             }
             _ => self.decoder.decode(row, line).map_err(|error| error.to_string()),
         }
+    }
+
+    // Only the recovery index may consume split outbound projections. Arrival
+    // replacement evidence must still carry its full original grant.
+    pub(super) fn decode_for_index(
+        &self, row: &[u8], seq: u64,
+    ) -> Result<(Movement, Option<Arc<octopus_ledger::GrantProjection>>), String> {
+        let line = usize::try_from(seq).map_err(|_| "ledger row sequence overflow".to_string())?;
+        let (mut movement, content) = self.decoder.decode_projection(row, line)
+            .map_err(|error| error.to_string())?;
+        let Some(content) = content else { return Ok((movement, None)); };
+        if let (Some(octopus_ledger::MovementMetadata::Invocation(metadata)), Some(grant)) =
+            (movement.invocation_metadata.as_mut(), self.grant(content)?)
+        {
+            if movement.kind == MovementKind::InterfaceOutbound {
+                return Ok((movement, Some(grant)));
+            }
+            metadata.grant = (*grant).clone();
+            return Ok((movement, None));
+        }
+        self.decoder.decode(row, line).map(|m| (m, None)).map_err(|e| e.to_string())
     }
 
     fn validate_writer_metadata(&self, seq: u64, bytes: &[u8], digest: ContentHash) -> Result<(), String> {

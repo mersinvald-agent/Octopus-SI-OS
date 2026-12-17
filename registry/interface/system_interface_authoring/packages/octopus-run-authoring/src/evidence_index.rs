@@ -291,10 +291,10 @@ impl ProviderLedgerEvidenceIndex {
             durable_end_offset: progress.durable_end_offset,
         };
         let mut pins = Vec::with_capacity(indexed_rows.len());
-        if bounds.read(file, &indexed_rows, false, &mut pins, |_| Ok(()))?.is_none() {
+        if bounds.read(file, &indexed_rows, false, &mut pins, |_, _| Ok(()))?.is_none() {
             return Ok(false);
         }
-        if bounds.read(file, &indexed_rows, true, &mut pins, |movement| self.note(&movement))?.is_none() {
+        if bounds.read(file, &indexed_rows, true, &mut pins, |movement, grant| self.note_projected(&movement, grant.as_deref()))?.is_none() {
             return Err("provider ledger spotlight rows changed while they were indexed".into());
         }
         self.byte_offset = progress.durable_end_offset;
@@ -383,6 +383,12 @@ impl ProviderLedgerEvidenceIndex {
     }
 
     pub(crate) fn note(&mut self, movement: &Movement) -> Result<(), String> {
+        self.note_projected(movement, None)
+    }
+
+    fn note_projected(
+        &mut self, movement: &Movement, projected: Option<&octopus_ledger::GrantProjection>,
+    ) -> Result<(), String> {
         let Some(artifact) = movement.artifact.as_ref() else {
             if movement.kind == MovementKind::InterfaceArrival
                 && movement.from == Endpoint::Interface(self.interface.clone())
@@ -563,16 +569,16 @@ impl ProviderLedgerEvidenceIndex {
             // The same authority commonly accompanies thousands of inputs. Keep
             // one immutable set per distinct read authority, not a deep copy per
             // historical source. Equality is exact; no permissions are merged.
+            let grant = projected.unwrap_or(&metadata.grant);
             let readable_artifacts = if let Some((_, readable)) = self
                 .last_read_authority
                 .as_ref()
-                .filter(|(access, _)| access == &metadata.grant.artifact_access)
+                .filter(|(access, _)| access == &grant.artifact_access)
             {
                 readable.clone()
             } else {
                 let readable = Arc::new(
-                    metadata
-                        .grant
+                    grant
                         .artifact_access
                         .iter()
                         .filter(|(_, access)| access.read)
@@ -588,7 +594,7 @@ impl ProviderLedgerEvidenceIndex {
                         readable
                     });
                 self.last_read_authority =
-                    Some((metadata.grant.artifact_access.clone(), readable.clone()));
+                    Some((grant.artifact_access.clone(), readable.clone()));
                 readable
             };
             self.coordinate_outbounds
@@ -605,7 +611,7 @@ impl ProviderLedgerEvidenceIndex {
                     required_verified_artifacts: metadata.required_verified_artifacts.clone(),
                     artifact_binding_refs: metadata.artifact_binding_refs.clone(),
                     readable_artifacts,
-                    role_artifacts: metadata.grant.role_artifacts.clone(),
+                    role_artifacts: grant.role_artifacts.clone(),
                 });
         }
         Ok(())
@@ -1184,7 +1190,7 @@ impl SpotlightBounds {
         rows: &[octopus_ledger_index::IndexedMovementRowRange],
         materialize_grants: bool,
         pins: &mut Vec<ContentHash>,
-        mut visit: impl FnMut(Movement) -> Result<(), String>,
+        mut visit: impl FnMut(Movement, Option<Arc<octopus_ledger::GrantProjection>>) -> Result<(), String>,
     ) -> Result<Option<()>, String> {
         if rows.is_empty() {
             return Ok(Some(()));
@@ -1218,9 +1224,9 @@ impl SpotlightBounds {
             let hash = ContentHash::of_bytes(&row);
             if materialize_grants {
                 if pins.get(position) != Some(&hash) { return Ok(None); }
-                let movement = self.ledger.decode_with_grant_if(&row, indexed.seq, |_| true)?;
+                let (movement, grant) = self.ledger.decode_for_index(&row, indexed.seq)?;
                 if movement.seq.0 != indexed.seq { return Ok(None); }
-                visit(movement)?;
+                visit(movement, grant)?;
             } else {
                 let Ok(route) = octopus_ledger::decode_durable_movement_route(&row, indexed.seq as usize) else {
                     return Ok(None);
