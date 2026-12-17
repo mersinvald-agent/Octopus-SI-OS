@@ -1,3 +1,4 @@
+mod equality;
 mod prefix;
 use super::*;
 
@@ -163,35 +164,7 @@ pub(crate) fn validate_session_source_payload(
             carrier
         }
     };
-    let mut value: serde_json::Value = serde_json::from_slice(&payload).map_err(|error| {
-        format!("session context artifact[{index}] source payload is not JSON: {error}")
-    })?;
-    if session_snapshot_labels.contains(&entry.label) {
-        let owner = value.get(SESSION_CONTEXT_FIELD)
-            .and_then(|snapshot| snapshot.get("provider_interface"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("session context artifact[{index}] snapshot source has no provider identity"))?;
-        if owner != provider.as_str() {
-            if value != entry.payload {
-                return Err(format!("session context artifact[{index}] foreign snapshot differs from its pinned source artifact"));
-            }
-            return Ok(());
-        }
-        let removed = value
-            .as_object_mut()
-            .and_then(|object| object.remove(SESSION_CONTEXT_FIELD));
-        if removed.is_none() {
-            return Err(format!(
-                "session context artifact[{index}] snapshot source has no session context carrier"
-            ));
-        }
-    }
-    if value != entry.payload {
-        return Err(format!(
-            "session context artifact[{index}] payload differs from its pinned source artifact"
-        ));
-    }
-    Ok(())
+    equality::compare(entry, &payload, session_snapshot_labels.contains(&entry.label), provider, index)
 }
 
 pub(crate) fn bound_session_snapshot(
