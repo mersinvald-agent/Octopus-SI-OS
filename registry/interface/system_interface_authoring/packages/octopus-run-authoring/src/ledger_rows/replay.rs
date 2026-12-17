@@ -246,16 +246,16 @@ pub(crate) fn ancestor(
         }
     }
     let value = decode()?;
-    const LIMIT: usize = 12 << 20;
+    // Cache immutable deltas, never a flattened chain. A cyclic scan of
+    // a chain larger than a FIFO evicts every entry before reuse. Keep the
+    // first hot window instead, falling back to uncached decoding beyond it.
+    // Charge estimated DOM storage, not just bytes on disk.
+    const LIMIT: usize = 192 << 20;
     let cost = bytes.len().saturating_mul(12);
-    if cost <= LIMIT {
-        let mut state = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
-        while state.ancestor_cost + cost > LIMIT || state.ancestors.len() >= 512 {
-            let (_, removed, _) = state
-                .ancestors
-                .pop_front()
-                .ok_or("invalid ancestor budget")?;
-            state.ancestor_cost -= removed;
+    let mut state = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+    if state.ancestors.len() < 4096 && state.ancestor_cost.saturating_add(cost) <= LIMIT {
+        if let Some((_, _, hit)) = state.ancestors.iter().find(|x| x.0 == key) {
+            return Ok(hit.clone());
         }
         state.ancestor_cost += cost;
         state.ancestors.push_back((key, cost, value.clone()));
