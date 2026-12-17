@@ -1,3 +1,4 @@
+mod conflicts;
 pub(crate) mod replay;
 mod sparse;
 pub(crate) use sparse::indexed_calls;
@@ -621,8 +622,25 @@ fn writer_call_facts(evidence: &CheckedRunEvidence<'_>, artifact: &ArtifactRef) 
 pub(crate) fn writer_call_excluded(
     evidence: &CheckedRunEvidence<'_>, artifact: &ArtifactRef, writer: &CheckedRunWriter, before_hash: &str,
 ) -> Result<bool, String> {
+    if let Some(index) = replay::conflicts()? {
+        if index.excludes(evidence, artifact, before_hash)? { return Ok(true); }
+    }
     let facts = writer_call_facts(evidence, artifact)?;
     if facts.label != writer.call_label { return Ok(true); }
     let (tool, ordered) = facts.call?;
     Ok(tool != writer.tool || ordered.is_none_or(|expected| expected.as_deref() != Some(before_hash)))
+}
+
+#[cfg(test)]
+pub(crate) fn test_exclusion(ctx: &InterfaceLiftContext, call: &ArtifactRef, before: &str) -> Result<bool, String> {
+    let limits = ctx.required_host_io_limits()?;
+    let evidence = CheckedRunEvidence {
+        movements_path: &ctx.movements_path, ledger_index_path: &ctx.ledger_index_path,
+        blobs_dir: &ctx.blobs_dir, max_manifest_bytes: limits.max_manifest_bytes,
+        max_payload_bytes: limits.max_payload_bytes, max_control_frame_bytes: limits.max_control_frame_bytes,
+    };
+    match replay::conflicts()? {
+        Some(index) => index.excludes(&evidence, call, before),
+        None => Ok(false),
+    }
 }

@@ -430,6 +430,30 @@ async fn exercise_interrupted_source_order(
                 std::fs::write(&file,bytes).unwrap();
                 writer_run::prepare_writer(&ctx,&cold,&attached.config).unwrap();
                 assert_eq!(cold.writer_history.lock().unwrap().len(),1);
+                let mut doc: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                let key = pinned.content.to_hex();
+                let expected = doc["state"]["conflict_preimages"][&key].as_str().unwrap().to_owned();
+                let other = ContentHash::of_bytes(b"not its preimage").to_hex();
+                assert_ne!(expected, other);
+                doc["state"]["conflict_preimages"][&key] = serde_json::json!(other);
+                assert!(bootstrap(Some((&serde_json::to_vec(&doc).unwrap(), pin))).is_err());
+
+                {
+                    let _guard = cold.replay.enter();
+                    let excluded = |hash: &str| ledger_rows::test_exclusion(&ctx, pinned, hash);
+                    assert!(!excluded(&expected).unwrap());
+                    assert!(excluded(&other).unwrap());
+                    {
+                        let isolated = ledger_rows::replay::Cache::default();
+                        let _isolated = isolated.enter();
+                        assert!(!excluded(&other).unwrap());
+                    }
+                    let data = std::fs::read(&path).unwrap();
+                    std::fs::write(&path, b"altered").unwrap();
+                    assert!(excluded(&other).is_err());
+                    std::fs::write(&path, data).unwrap();
+                    assert!(excluded(&other).unwrap());
+                }
                 assert_eq!(writer_run::last_applied_target(&ctx,&cold,&attached.config).unwrap(), recover().unwrap());
             }
             let mut corrupt=bytes.clone();

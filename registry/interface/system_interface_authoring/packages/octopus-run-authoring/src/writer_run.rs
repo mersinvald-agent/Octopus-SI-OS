@@ -1378,6 +1378,10 @@ fn generation_index_distinguishes_retries_and_retains_unclassified_calls() {
 pub(super) struct WriterHistory {
     #[serde(skip)]
     boot_scope: Option<ContentHash>,
+    // Positive facts about exact ordered calls, not proof of completeness.
+    // Older proofs fall back to full call parsing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    conflict_preimages: BTreeMap<String, String>,
     binding: WriterRunBinding,
     next_seq: u64,
     current: Vec<u8>,
@@ -1459,6 +1463,11 @@ pub(super) fn prepare_writer(
     if cache.contains_key(&binding.run) {
         return Err("duplicate cold writer owner".into());
     }
+    // Only install after successful supervisor-anchored prefix and suffix
+    // verification. Explicit bootstrap sessions cannot publish these facts.
+    if ctx.scan_anchor().is_some() {
+        session.replay.install_conflicts(std::mem::take(&mut state.conflict_preimages))?;
+    }
     cache.insert(binding.run.clone(), state);
     Ok(())
 }
@@ -1499,6 +1508,7 @@ fn fold_history<T>(
         Some(saved) => saved,
         None => WriterHistory {
             boot_scope: None,
+            conflict_preimages: BTreeMap::new(),
             binding: binding.clone(),
             next_seq: 0,
             current: binding.initial_bytes()?,
@@ -1648,9 +1658,23 @@ fn fold_history<T>(
             {
                 return Err("writer call changed its declared route, sequential generation or proven preimage".into());
             }
+            // Match the exact field used by writer_call_excluded. Never infer
+            // the presence of a preimage from an after-hash or receipt.
+            let preimage = if capture.is_some() && call.arguments.get("ordered").is_some() {
+                call.arguments.pointer("/writes/1/expected_before_hash")
+                    .and_then(|v| v.as_str()).filter(|v| ContentHash::from_hex(v).is_some())
+                    .map(str::to_owned)
+            } else { None };
             let args: OrderedArguments =
                 serde_json::from_value(call.arguments).map_err(|e| e.to_string())?;
             let (before, _) = args.checked_call(&declared, &snapshot, &target_path, limits.max_payload_bytes)?;
+            if let Some(preimage) = preimage {
+                if preimage == ContentHash::of_bytes(&before).to_hex()
+                    && current.conflict_preimages.len() < 32768
+                {
+                    current.conflict_preimages.insert(reference.content.to_hex(), preimage);
+                }
+            }
             if current.unresolved.is_some() {
                 let observed = ContentHash::of_bytes(&before).to_hex();
                 if capture.is_some() { return Err("uncertain writer needs full live resolution".into()); }

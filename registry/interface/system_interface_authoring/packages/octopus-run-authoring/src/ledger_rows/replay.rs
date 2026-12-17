@@ -10,6 +10,7 @@ pub(crate) struct Replay {
     proofs: proof::Proofs,
     ancestors: std::collections::VecDeque<(ContentHash, usize, Arc<SessionContextSnapshot>)>,
     ancestor_cost: usize,
+    conflicts: Option<Arc<super::conflicts::Index>>,
     snapshots: std::collections::VecDeque<(ContentHash, InterfaceId, Arc<Coverage>)>,
     valid: std::collections::VecDeque<(Key, CheckedRunWriter)>,
 }
@@ -283,4 +284,19 @@ fn decoded_ancestor_does_not_authorize_a_different_owner_label_or_payload() {
     assert!(read(bytes, &labels, &InterfaceId::new("other")).is_err());
     assert!(read(bytes, &BTreeSet::new(), &owner).is_err());
     assert!(read(b"{}", &labels, &owner).is_err());
+}
+
+
+impl Cache {
+    pub(crate) fn install_conflicts(&self, calls: BTreeMap<String, String>) -> Result<(), String> {
+        let index = super::conflicts::Index::new(calls)?;
+        self.replay.lock().map_err(|_| "poisoned replay cache")?.conflicts = Some(Arc::new(index));
+        Ok(())
+    }
+}
+
+pub(super) fn conflicts() -> Result<Option<Arc<super::conflicts::Index>>, String> {
+    let Some(cache) = ACTIVE.with(|a| a.borrow().clone()) else { return Ok(None); };
+    let replay = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
+    Ok(replay.conflicts.clone())
 }
