@@ -8,8 +8,6 @@ const MAX: usize = 64 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    projection_v1: Option<crate::attested_projection::sparse::Projection>,
     version: u32,
     scope: ContentHash,
     prefix: String,
@@ -356,10 +354,7 @@ impl ProviderHandoffSession {
         if blake3::Hasher::finalize(&prefix(&ctx.movements_path, end)?) != root {
             return Err("writer checkpoint unstable ledger".into());
         }
-        let projection = crate::attested_projection::sparse::Projection::issue(
-            &ctx.movements_path,&ctx.interface,ctx.required_host_io_limits()?.max_control_frame_bytes.max(1024),end,root)?;
         let envelope = Envelope {
-            projection_v1: Some(projection),
             version: VERSION,
             scope: scope(ctx, c)?,
             prefix: root.to_hex().to_string(),
@@ -527,23 +522,6 @@ fn metadata_sidecars_are_hashed_even_after_warm_restore() {
     assert!(verify_blob(root.path(), &hash, 5).is_err());
     std::fs::remove_file(&path).unwrap();
     assert!(verify_blob(root.path(), &hash, 5).is_err());
-}
-
-// The seal must come from ScanGranted, never a user-supplied file.
-pub(crate) fn projection(ctx: &InterfaceLiftContext, trusted: &str)
- -> Result<Option<(crate::attested_projection::sparse::Projection,String)>,String>{
-    #[derive(Deserialize)]
-    struct View {
-        version:u32,
-        prefix:String,
-        projection_v1:Option<crate::attested_projection::sparse::Projection>,
-    }
-    let bytes=octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx,trusted)?,MAX as u64)
-        .map_err(|e|e.to_string())?;
-    if pin(&bytes)!=trusted{return Err("provider projection anchor mismatch".into())}
-    let view:View=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-    if view.version!=VERSION{return Err("incompatible provider projection version".into())}
-    Ok(view.projection_v1.map(|p|(p,view.prefix)))
 }
 
 fn carrier(ctx: &InterfaceLiftContext, digest: &str) -> Result<PathBuf, String> {
