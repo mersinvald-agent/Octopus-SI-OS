@@ -25,10 +25,14 @@ pub(crate) fn revision_attempt_generations(
     let original_config = attempt_config(&original, config)?;
     let path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?).map_err(|error| error.to_string())?
         .join(format!("{}.json", record.id));
-    let chain = checked_selected_run_advance(ctx, &path, &before, current, pending.source_movement_seq, &original_config)?;
+    // Share only content-keyed replay proofs. Always select the chain
+    // again against the current writer closure and evidence interval.
+    let chain = checked_selected_run_advance_state_cached(
+        &session.replay, ctx, &path, &before, current, pending.source_movement_seq, &original_config,
+    ).map_err(String::from)?;
     for transition in chain.iter().rev().filter(|transition| !transition.foreign && transition.writer.owner == config.provider_interface) {
         if !input_revision::checked_revision(transition) { break; }
-        let prior = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
+        let prior = session.replay.parsed(&transition.before)?;
         generations.insert(optional_u64(prior.interface_state.get(&config.provider_interface)
             .ok_or("revision predecessor has no provider state")?, "authoring_generation")?
             .checked_add(1).ok_or("revision predecessor generation overflow")?,
