@@ -204,9 +204,10 @@ class ContractTests(unittest.TestCase):
         private = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))["interface_driver_config"]["private_config"]
         loaded = contract.validate_handlers(catalog.load_catalog(str(ROOT), private, "telegram"))
         self.assertEqual((loaded["catalog_label"], loaded["request_label"], loaded["result_label"]), ("telegram.operation_catalog", "telegram.operation.request", "telegram.operation.result"))
-        self.assertEqual(len(loaded["operations"]), 24)
+        self.assertEqual(len(loaded["operations"]), 25)
         self.assertIn("telegram.send_draft", loaded["operations"])
         self.assertIn("telegram.ask_question", loaded["operations"])
+        self.assertIn("telegram.delete_topic", loaded["operations"])
         for identity, spec in loaded["operations"].items():
             self.assertTrue(spec["description"].endswith("."), identity)
             self.assertFalse({"anyOf", "oneOf", "allOf"} & set(spec["input_schema"]), identity)
