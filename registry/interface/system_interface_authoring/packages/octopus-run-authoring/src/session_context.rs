@@ -1,3 +1,4 @@
+pub(crate) mod shared;
 pub(crate) mod resident;
 mod equality;
 mod prefix;
@@ -463,7 +464,7 @@ pub(crate) fn collect_bound_context_from_cache(
         let covered_artifact_count = resolved_artifacts.len().saturating_sub(1);
         let covered_fingerprint =
             session_snapshot_prefix_fingerprint(&resolved_artifacts[..covered_artifact_count])?;
-        session_context.artifacts = resolved_artifacts;
+        session_context.artifacts = resolved_artifacts.into();
         *session_snapshot_head = Some(SessionSnapshotHead {
             artifact: artifact.clone(),
             covered_artifact_count,
@@ -538,7 +539,7 @@ pub fn resolve_session_snapshot_chain(
     }
     let mut resolved = ResolvedSessionContext {
         provider_interface: provider.clone(),
-        artifacts: Vec::new(),
+        artifacts: Vec::new().into(),
     };
     // Uncached or evicted parents have a single owner. Move their entries;
     // never mutate the shared ancestry held by another proof or session.
@@ -562,7 +563,7 @@ pub fn resolve_session_snapshot_chain(
         source_movement_seq: head_movement_seq,
     });
     validate_resolved_session_context(&resolved, head.id.as_str(), provider)?;
-    Ok(resolved.artifacts)
+    Ok(Arc::unwrap_or_clone(resolved.artifacts.0))
 }
 
 pub(crate) fn decode_session_snapshot_carrier(
@@ -747,6 +748,9 @@ pub(crate) fn reconcile_session_context_order(
             {
                 return Err(mismatch("shared artifacts changed content or order"));
             }
+            // Either acceptance path above compared the complete payload.
+            // Do not retain another parsed JSON tree in the recovered frame.
+            candidate.payload = existing_entry.payload.clone();
             candidate.source_movement_seq = existing_entry.source_movement_seq.or(candidate.source_movement_seq);
             last_shared = Some(index);
             shared.insert(index);
@@ -917,7 +921,7 @@ pub(crate) fn reattach_unpublished_context_inputs(
         }
         kept.push(entry);
     }
-    state.session_context.artifacts = kept;
+    state.session_context.artifacts = kept.into();
     Ok(())
 }
 

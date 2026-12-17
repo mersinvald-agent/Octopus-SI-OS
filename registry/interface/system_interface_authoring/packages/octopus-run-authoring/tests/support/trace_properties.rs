@@ -229,7 +229,7 @@ fn a_snapshot_keeps_what_it_does_not_capture_and_refuses_only_a_second_head() {
     check(256, (some().prop_shuffle(), some(), some()), |(bound, statics, captured)| {
         let captured = ResolvedSessionContext { provider_interface: "provider".into(), artifacts: captured.into_iter().map(|artifact| SessionContextArtifact {
             label: declared[&artifact.id].clone(), payload: serde_json::json!({}).into(), source_artifact: artifact, source_movement_seq: None,
-        }).collect() };
+        }).collect::<Vec<_>>().into() };
         let outside = bound.iter().filter(|artifact| !statics.contains(artifact)
             && !captured.artifacts.iter().any(|held| &held.source_artifact == *artifact)).map(|artifact| artifact.id.clone()).collect::<Vec<_>>();
         let second_head = outside.iter().find(|id| snapshot_labels.contains(&declared[*id]));

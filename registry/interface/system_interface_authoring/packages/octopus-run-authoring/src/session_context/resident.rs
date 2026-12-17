@@ -8,7 +8,7 @@ pub(crate) struct Tip {
     scope: ContentHash,
     record: ContentHash,
     snapshot: Option<ArtifactRef>,
-    entries: Vec<SessionContextArtifact>,
+    entries: super::shared::Entries,
 }
 
 pub(crate) fn validate(

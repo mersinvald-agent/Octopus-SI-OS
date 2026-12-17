@@ -360,7 +360,7 @@ impl ProviderOutputHandoff {
         let mut static_context_artifacts = config.payload_artifact_bindings.iter().filter(|reference| context_artifacts.contains(&reference.id)).map(|reference| reference.id.clone()).collect::<Vec<_>>();
         let mut session_context = ResolvedSessionContext {
             provider_interface: config.provider_interface.clone(),
-            artifacts: Vec::new(),
+            artifacts: Vec::new().into(),
         };
         let mut session_snapshot_head = None;
         let consumes_context = consumed_templates[0].include_context;
@@ -409,6 +409,7 @@ impl ProviderOutputHandoff {
         let standing_static = config.checkpoints.iter()
             .filter(|template| template.role == RunAuthoringCheckpointRole::Stable && template.include_context)
             .flat_map(|template| template.static_artifact_bindings.iter()).collect::<BTreeSet<_>>();
+        let mut selected = Vec::new();
         for bound in &context_payloads {
             if consumes_context && !waited {
                 append_artifact(&mut context_artifacts, bound.artifact.id.clone());
@@ -426,21 +427,38 @@ impl ProviderOutputHandoff {
                 if !left { append_artifact(&mut static_context_artifacts, bound.artifact.id.clone()); }
                 continue;
             }
+            let provenance=bound_provenance.get(&artifact_ref_key(&bound.artifact)).cloned().unwrap_or_default();
+            let bytes=bound.read_bytes().map_err(|error|error.to_string())?;
+            selected.push((&bound.artifact,bytes,provenance));
+        }
+        let input_data=if consumed_verified_input || consumed_context_free_independent_input.is_some() {
+            None
+        } else {
+            Some((input.read_artifact_manifest().map_err(|error| error.to_string())?,
+                input.read_artifact_payload().map_err(|error| error.to_string())?))
+        };
+        let cut=session.current_verified_cut()?;
+        let key=if cut.is_some() {
+            let refs=selected.iter().map(|(a,b,p)|(*a,ContentHash::of_bytes(b),p.movement_seq,p.provider_arrival_seq)).collect::<Vec<_>>();
+            Some(ledger_rows::replay::proof::digest(&(
+                &cut,&ctx.blobs_dir,ctx.required_host_io_limits()?,&config,ContentHash::of_bytes(pinned_run_record),
+                ContentHash::of_bytes(&effective_record_bytes), &context_output_labels,&session_snapshot_labels,
+                &static_context_artifacts,&context_artifacts,refs,source_movement_seq,&input.artifact,
+                input_data.as_ref().map(|(m,b)|(&m.label,ContentHash::of_bytes(b)))
+            ))?)
+        }else{None};
+        let hit=session.frames()?.bound.as_ref().filter(|v|Some(v.frame.key)==key).cloned();
+        let (invocation_session_snapshot,consumed_input)=if let Some(v)=hit {
+            session_context=v.frame.context;
+            session_snapshot_head=v.frame.head;
+            static_context_artifacts=v.static_ids;
+            context_artifacts=v.ids;
+            (v.invocation,v.consumed)
+        }else{
+        for (artifact,bytes,provenance) in selected {
             let _snapshot_scope = session.replay.enter();
-            collect_bound_context(
-                ctx,
-                &mut static_context_artifacts,
-                &mut session_context,
-                &mut session_snapshot_head,
-                &bound.artifact,
-                &bound.read_bytes().map_err(|error| error.to_string())?,
-                bound_provenance
-                    .get(&artifact_ref_key(&bound.artifact))
-                    .cloned()
-                    .unwrap_or_default(),
-                &session_snapshot_labels,
-                &config.provider_interface,
-            )?;
+            collect_bound_context(ctx,&mut static_context_artifacts,&mut session_context,&mut session_snapshot_head,
+                artifact,&bytes,provenance,&session_snapshot_labels,&config.provider_interface)?;
         }
         ground_session_context_movements(&mut session_context, &session, &config.run, &config)?;
         crate::session_context::resident::validate(
@@ -473,12 +491,7 @@ impl ProviderOutputHandoff {
                     .iter()
                     .any(|artifact| artifact == &input.artifact.id);
                 append_artifact(&mut context_artifacts, input.artifact.id.clone());
-                let input_manifest = input
-                    .read_artifact_manifest()
-                    .map_err(|error| error.to_string())?;
-                let input_payload = input
-                    .read_artifact_payload()
-                    .map_err(|error| error.to_string())?;
+                let (input_manifest,input_payload)=input_data.ok_or("missing invocation payload")?;
                 let appended = append_session_payload(
                     &mut session_context,
                     &input_manifest.label,
@@ -489,6 +502,18 @@ impl ProviderOutputHandoff {
                 )?;
                 !already_bound && appended
             };
+        if let Some(key)=key.filter(|_|(128..=8192).contains(&session_context.artifacts.len())) {
+            if session.current_verified_cut()?==cut {
+                use crate::session_context::shared::{Bound,Frame};
+                session.frames()?.bound=Some(Bound {
+                    frame:Frame{key,context:session_context.clone(),head:session_snapshot_head.clone()},
+                    invocation:invocation_session_snapshot.clone(),consumed:consumed_input,
+                    static_ids:static_context_artifacts.clone(),ids:context_artifacts.clone(),
+                });
+            }
+        }
+        (invocation_session_snapshot,consumed_input)
+        };
         let delivery_mode = derive_handoff_delivery_mode(
             input,
             &config,
@@ -686,6 +711,6 @@ impl ProviderOutputHandoff {
     }
 
     pub async fn current_session_context_artifacts(&self) -> Arc<Vec<SessionContextArtifact>> {
-        Arc::new(self.state.lock().await.session_context.artifacts.clone())
+        self.state.lock().await.session_context.artifacts.0.clone()
     }
 }

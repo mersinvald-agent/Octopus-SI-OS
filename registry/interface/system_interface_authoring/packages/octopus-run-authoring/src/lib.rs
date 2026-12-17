@@ -406,7 +406,7 @@ struct HandoffState {
 #[derive(Clone)]
 struct ResolvedSessionContext {
     provider_interface: InterfaceId,
-    artifacts: Vec<SessionContextArtifact>,
+    artifacts: session_context::shared::Entries,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]

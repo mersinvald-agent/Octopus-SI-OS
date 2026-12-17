@@ -585,7 +585,7 @@ pub(crate) fn recover_source_session_context_with_static_correction(
     let mut static_context_artifacts = Vec::new();
     let mut session_context = ResolvedSessionContext {
         provider_interface: config.provider_interface.clone(),
-        artifacts: Vec::new(),
+        artifacts: Vec::new().into(),
     };
     let mut session_snapshot_head = None;
     let bound_provenance = session.index()?.bound_provenance(

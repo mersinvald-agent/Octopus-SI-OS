@@ -748,7 +748,7 @@ impl CompletedInputReplayFixture {
             state:Arc::new(tokio::sync::Mutex::new(HandoffState {
             validated_withdrawal_output: None,
                 context_artifacts:Vec::new(),static_context_artifacts:Vec::new(),session_context:ResolvedSessionContext {
-                    provider_interface:"provider".into(),artifacts:Vec::new(),
+                    provider_interface:"provider".into(),artifacts:Vec::new().into(),
                 },session_snapshot_head:None,run_record_bytes:initial.clone(),run_record_evidence_seq:Some(0),
                 consumed_input:true,consumed_context_free_independent_input:None,consumed_verified_input:false,deferred_context_generations:0,result_rebase:None,
             })),
@@ -900,7 +900,7 @@ async fn a_snapshot_restores_checked_history_before_an_already_replayed_output()
     let pending = persisted_pending_handoff(&record, &fixture.handoff.config.provider_interface).unwrap().unwrap();
     let mut state = fixture.handoff.state.try_lock().unwrap().clone();
     state.run_record_bytes = bytes.clone();
-    state.session_context.artifacts = vec![captured.artifacts[1].clone()];
+    state.session_context.artifacts = vec![captured.artifacts[1].clone()].into();
     fixture.handoff.restore_pending_context(&mut state, &record, &pending).unwrap();
     assert_eq!(state.session_context.artifacts.iter().map(|entry| &entry.source_artifact).collect::<Vec<_>>(), vec![&fixture.input, &reference, &source]);
     assert_eq!(std::fs::read(&fixture.handoff.run_path).unwrap(), bytes);
@@ -1194,7 +1194,7 @@ async fn outstanding_results_preserve_context_and_require_exact_consumption() {
     let snapshot_labels = BTreeSet::from(["reply".to_string()]);
     let admit = |order: &[ArtifactId]| -> Result<Vec<ArtifactId>, String> {
         let mut static_context = Vec::new();
-        let mut session = ResolvedSessionContext { provider_interface: "provider".into(), artifacts: Vec::new() };
+        let mut session = ResolvedSessionContext { provider_interface: "provider".into(), artifacts: Vec::new().into() };
         let mut head = None;
         for id in order {
             let (reference, payload, provenance) = if id == &answer_ref.id {
@@ -1879,7 +1879,7 @@ async fn selected_home_independent_handoff_replays_unconsumed_source() {
         state: Arc::new(tokio::sync::Mutex::new(HandoffState {
             validated_withdrawal_output: None,
             context_artifacts: Vec::new(), static_context_artifacts: Vec::new(),
-            session_context: ResolvedSessionContext { provider_interface: provider.clone(), artifacts: Vec::new() },
+            session_context: ResolvedSessionContext { provider_interface: provider.clone(), artifacts: Vec::new().into() },
             session_snapshot_head: None, run_record_bytes: current.clone(), run_record_evidence_seq: None,
             consumed_input: true, consumed_context_free_independent_input: None, consumed_verified_input: false, deferred_context_generations: 0, result_rebase: None,
         })),

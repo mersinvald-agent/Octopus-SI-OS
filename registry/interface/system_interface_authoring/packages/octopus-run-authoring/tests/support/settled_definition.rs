@@ -125,7 +125,7 @@ async fn selected_home_accepts_new_definition_without_replaying_completed_work()
             static_context_artifacts: Vec::new(),
             session_context: ResolvedSessionContext {
                 provider_interface: provider.clone(),
-                artifacts: Vec::new(),
+                artifacts: Vec::new().into(),
             },
             session_snapshot_head: None,
             run_record_bytes: current.clone(),

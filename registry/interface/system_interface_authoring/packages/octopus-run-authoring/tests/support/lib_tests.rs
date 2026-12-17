@@ -92,7 +92,7 @@
             static_context_artifacts: Vec::new(),
             session_context: ResolvedSessionContext {
                 provider_interface: InterfaceId::new("world_provider_test"),
-                artifacts: vec![entry("operator.message", 3), entry("tool.result", 10), entry("turn.reasoning", 12), entry("turn.agent_message", 14)],
+                artifacts: vec![entry("operator.message", 3), entry("tool.result", 10), entry("turn.reasoning", 12), entry("turn.agent_message", 14)].into(),
             },
             session_snapshot_head: None,
             run_record_bytes: Vec::new(),
@@ -892,7 +892,7 @@
         for order in [[&head, &parent, &input], [&parent, &input, &head], [&input, &head, &parent]] {
             let mut fixed = Vec::new();
             let mut selected = None;
-            let mut context = ResolvedSessionContext { provider_interface: provider.clone(), artifacts: vec![] };
+            let mut context = ResolvedSessionContext { provider_interface: provider.clone(), artifacts: vec![].into() };
             for (entry, bytes) in order {
                 collect_bound_context_from_cache(&blobs, limits, &mut fixed, &mut context, &mut selected,
                     &entry.source_artifact, bytes, BoundArtifactProvenance { movement_seq:entry.source_movement_seq,
@@ -926,7 +926,7 @@
         let local = InterfaceId::new("world_provider_local");
         let peer = InterfaceId::new("world_provider_peer");
         let mut retained = Vec::new();
-        let mut context = ResolvedSessionContext { provider_interface: local.clone(), artifacts: Vec::new() };
+        let mut context = ResolvedSessionContext { provider_interface: local.clone(), artifacts: Vec::new().into() };
         let mut head = None;
         collect_bound_context_from_cache(&blobs, limits, &mut retained, &mut context, &mut head,
             &entry.source_artifact, &serde_json::to_vec(&entry.payload).unwrap(),
@@ -1106,7 +1106,7 @@
                 static_context_artifacts: Vec::new(),
                 session_context: ResolvedSessionContext {
                     provider_interface: InterfaceId::new("world_provider_test"),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: Vec::new(),
@@ -1394,7 +1394,7 @@
                 static_context_artifacts: Vec::new(),
                 session_context: ResolvedSessionContext {
                     provider_interface: InterfaceId::new("world_provider_test"),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: b"not authored".to_vec(),
@@ -1666,7 +1666,7 @@
         let dir = tempfile::tempdir().unwrap();
         let output = InterfaceArtifactFile::write(dir.path(),
             "interface.context.updated", br#"{"label":"interface.context.updated"}"#).unwrap();
-        let context = ResolvedSessionContext { provider_interface: InterfaceId::new("provider"), artifacts: repaired };
+        let context = ResolvedSessionContext { provider_interface: InterfaceId::new("provider"), artifacts: repaired.into() };
         let rebased = materialize_session_snapshot(&output, &context, None).unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&rebased.read_payload_bytes().unwrap()).unwrap();
         let rebased: SessionContextSnapshot = serde_json::from_value(payload[SESSION_CONTEXT_FIELD].clone()).unwrap();
@@ -1748,7 +1748,7 @@
                     serde_json::json!({"text": "second"}),
                     "five",
                 ),
-            ],
+            ].into(),
         };
         let output = InterfaceArtifactFile::write(
             dir.path(),
@@ -1774,7 +1774,7 @@
         let mut static_context = Vec::new();
         let mut restored = ResolvedSessionContext {
             provider_interface: InterfaceId::new("world_provider_test"),
-            artifacts: Vec::new(),
+            artifacts: Vec::new().into(),
         };
         let mut snapshot_head = None;
         let snapshot_labels = BTreeSet::from(["interface.artifact.output".to_string()]);
@@ -1825,7 +1825,7 @@
         }
         let mut foreign = ResolvedSessionContext {
             provider_interface: InterfaceId::new("world_provider_other"),
-            artifacts: Vec::new(),
+            artifacts: Vec::new().into(),
         };
         collect_bound_context(
             &ctx,
@@ -1936,7 +1936,7 @@
             .artifact;
         let mut chained = ResolvedSessionContext {
             provider_interface: InterfaceId::new("world_provider_test"),
-            artifacts: Vec::new(),
+            artifacts: Vec::new().into(),
         };
         let mut chained_head = None;
         collect_bound_context(
@@ -1973,7 +1973,7 @@
         let source = entry.source_artifact.clone();
         let mut context = ResolvedSessionContext {
             provider_interface: InterfaceId::new("world_provider_test"),
-            artifacts: vec![entry],
+            artifacts: vec![entry].into(),
         };
         let pending = PendingHandoff {
             source_movement_seq: 41,
@@ -2073,7 +2073,7 @@
                 payload: serde_json::json!({"text": "proved"}).into(),
                 source_artifact: identity,
                 source_movement_seq: None,
-            }],
+            }].into(),
         };
         let limits = InterfaceHostIoLimits {
             max_control_frame_bytes: 1_048_576,
@@ -2141,7 +2141,7 @@
             artifacts: vec![SessionContextArtifact {
                 label: "tool.call".into(), payload: serde_json::json!({"tool":"new.tool","arguments":{}}).into(),
                 source_artifact: input_ref.clone(), source_movement_seq: Some(0),
-            }],
+            }].into(),
         };
         let mut incoming = movement.clone();
         incoming.kind = MovementKind::InterfaceOutbound;
@@ -5238,7 +5238,7 @@
                 static_context_artifacts: Vec::new(),
                 session_context: ResolvedSessionContext {
                     provider_interface: InterfaceId::new("world_provider_test"),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: run_bytes.clone(),
@@ -5432,7 +5432,7 @@
                 static_context_artifacts: Vec::new(),
                 session_context: ResolvedSessionContext {
                     provider_interface: InterfaceId::new("world_provider_test"),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: run_bytes.clone(),
@@ -5544,7 +5544,7 @@
             &artifact,
             &ResolvedSessionContext {
                 provider_interface: InterfaceId::new("world_provider_test"),
-                artifacts: Vec::new(),
+                artifacts: Vec::new().into(),
             },
             None,
         )
@@ -5741,7 +5741,7 @@
                 static_context_artifacts: vec![ArtifactId::new("context.reference:seed")],
                 session_context: ResolvedSessionContext {
                     provider_interface: InterfaceId::new("world_provider_test"),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: run_bytes.clone(),
@@ -5916,7 +5916,7 @@
             static_context_artifacts: vec![ArtifactId::new("context.reference:seed")],
             session_context: ResolvedSessionContext {
                 provider_interface: InterfaceId::new("world_provider_test"),
-                artifacts: Vec::new(),
+                artifacts: Vec::new().into(),
             },
             session_snapshot_head: None,
             run_record_bytes: rearmed_bytes,
@@ -5949,7 +5949,7 @@
                 payload: serde_json::json!({"text": "already handed"}).into(),
                 source_artifact: identity.artifact.clone(),
                 source_movement_seq: Some(18),
-            }];
+            }].into();
             state.session_snapshot_head = None;
         }
         assert_eq!(

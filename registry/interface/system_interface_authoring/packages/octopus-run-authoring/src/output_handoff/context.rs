@@ -165,7 +165,7 @@ impl ProviderOutputHandoff {
             next.session_context.artifacts = merge_failed_source_context(
                 &next.session_context.artifacts, pinned, &context.artifacts, sequence,
                 Some(self.source_movement_seq), &rebase,
-            )?;
+            )?.into();
             reconcile_resolved_session_snapshot_head(&next.session_context, &mut next.session_snapshot_head)?;
         }
         validate_session_context_evidence(&mut next.session_context, SessionContextEvidenceScope {
@@ -408,6 +408,7 @@ impl ProviderOutputHandoff {
         let mut snapshot_head = state.session_snapshot_head.clone();
         let visible = current_context_artifacts(record, &self.config)?
             .into_iter().collect::<BTreeSet<_>>();
+        let mut selected = Vec::new();
         for item in &pending.items {
             if !self.context_output_labels.contains(&item.artifact_label) {
                 continue;
@@ -421,6 +422,45 @@ impl ProviderOutputHandoff {
             let payload = artifact.read_payload_bytes().map_err(|error| {
                 format!("provider recovered context payload cannot be read: {error}")
             })?;
+            selected.push((item,source,payload));
+        }
+        let cut=self.session.current_verified_cut()?;
+        let key=if cut.is_some() {
+            let refs=selected.iter().map(|(item,a,b)|(&item.artifact_label,a,ContentHash::of_bytes(b))).collect::<Vec<_>>();
+            Some(ledger_rows::replay::proof::digest(&(
+                &cut,&self.ctx.blobs_dir,self.ctx.required_host_io_limits()?,&self.config,&self.session_snapshot_labels,
+                &self.context_output_labels,self.source_movement_seq,ContentHash::of_bytes(&state.run_record_bytes),
+                pending,publications,&visible,refs,
+                snapshot_head.as_ref().map(|h|(&h.artifact,h.covered_artifact_count,h.covered_fingerprint))
+            ))?)
+        }else{None};
+        // Additional publications are not covered by a ledger cut alone.
+        // Re-run the mutable owner proof before using its restored view.
+        let verify_publications=|| -> Result<ContextPublications,String> {
+                    let mut owner = self.clone();
+                    owner.source_carries_context = !self.source_is_context_free(pending.source_movement_seq)?;
+                    owner.source_movement_seq = pending.source_movement_seq;
+                    let chain = owner.completed_source_chain(&state.run_record_bytes)?;
+                    let mut verified = owner.checked_context_publications(&chain, &state.run_record_bytes)?;
+                    self.extend_admitted_context_publications(
+                        record, &self.config, pending, &mut BTreeSet::new(), &mut verified,
+                    )?;
+            Ok(verified)
+        };
+        let hit=self.session.frames()?.pending.as_ref().filter(|(base,v,_)| {
+            Some(v.key)==key && base.exact_base(&context.artifacts)
+        }).map(|(_,v,proof)|(v.clone(),*proof));
+        if let Some((v,proof))=hit {
+            if let Some(expected)=proof {
+                if ledger_rows::replay::proof::digest(&verify_publications()?)?!=expected {
+                    return Err("resident context publication evidence changed".into());
+                }
+            }
+            context=v.context;
+            snapshot_head=v.head;
+        } else {
+        let mut dynamic=None;
+        for (item,source,payload) in selected {
             if self.session_snapshot_labels.contains(&item.artifact_label) {
                 let _snapshot_scope = self.session.replay.enter();
                 let mut recovered = resolve_session_snapshot_chain(
@@ -445,19 +485,16 @@ impl ProviderOutputHandoff {
                     && persisted_pending_handoff(record, &self.config.provider_interface)?
                         .map(|persisted| persisted.with_standing_items()).as_ref() == Some(pending)
                 {
-                    let mut owner = self.clone();
-                    owner.source_carries_context = !self.source_is_context_free(pending.source_movement_seq)?;
-                    owner.source_movement_seq = pending.source_movement_seq;
-                    let chain = owner.completed_source_chain(&state.run_record_bytes)?;
-                    current_publications = std::borrow::Cow::Owned(owner.checked_context_publications(&chain, &state.run_record_bytes)?);
-                    self.extend_admitted_context_publications(
-                        record, &self.config, pending, &mut BTreeSet::new(), current_publications.to_mut(),
-                    )?;
+                    let verified = verify_publications()?;
+                    let hash=ledger_rows::replay::proof::digest(&verified)?;
+                    if dynamic.is_some_and(|prior|prior!=hash) {return Err("context publications changed during replay".into());}
+                    dynamic=Some(hash);
+                    current_publications=std::borrow::Cow::Owned(verified);
                 }
                 if reconcile_recovered_session_snapshot(
                     &context.artifacts, &mut recovered, &current_publications, &source,
                 )? {
-                    context.artifacts = recovered;
+                    context.artifacts = recovered.into();
                     snapshot_head = if context.artifacts.len() == snapshot_artifact_count {
                         Some(session_snapshot_head_after_output(source, &context)?)
                     } else {
@@ -517,6 +554,13 @@ impl ProviderOutputHandoff {
             }
             head.covered_fingerprint =
                 session_snapshot_prefix_fingerprint(&context.artifacts[..head.covered_artifact_count])?;
+        }
+        if let Some(key)=key.filter(|_|(128..=8192).contains(&context.artifacts.len())) {
+            if self.session.current_verified_cut()?==cut {
+                self.session.frames()?.pending=Some((state.session_context.artifacts.clone(),
+                    crate::session_context::shared::Frame{key,context:context.clone(),head:snapshot_head.clone()},dynamic));
+            }
+        }
         }
         state.context_artifacts = self.published_context_artifacts(record, &self.config)?;
         if self.source_carries_context {

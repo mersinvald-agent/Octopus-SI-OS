@@ -301,7 +301,7 @@ impl ProviderHandoffSession {
                 static_context_artifacts,
                 session_context: ResolvedSessionContext {
                     provider_interface: config.provider_interface.clone(),
-                    artifacts: Vec::new(),
+                    artifacts: Vec::new().into(),
                 },
                 session_snapshot_head: None,
                 run_record_bytes: current,

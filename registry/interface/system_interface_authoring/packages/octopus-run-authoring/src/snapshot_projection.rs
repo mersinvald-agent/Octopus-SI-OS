@@ -455,8 +455,8 @@ pub fn resolve_session_snapshot_window(
     artifacts.push(head_entry);
     let resolved = ResolvedSessionContext {
         provider_interface: provider.clone(),
-        artifacts,
+        artifacts: artifacts.into(),
     };
     validate_resolved_session_context(&resolved, head.id.as_str(), provider)?;
-    Ok(resolved.artifacts)
+    Ok(std::sync::Arc::unwrap_or_clone(resolved.artifacts.0))
 }
