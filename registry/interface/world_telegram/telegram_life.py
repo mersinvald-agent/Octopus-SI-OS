@@ -53,6 +53,7 @@ from telegram_contract import validate_args
 from telegram_contract import validate_config
 from telegram_contract import validate_environment
 from telegram_contract import validate_handlers
+from telegram_questions import Questions
 from telegram_render import RICH_MEDIA_BLOCK_FIELDS
 from telegram_render import needs_rich_message
 from telegram_render import prepare_rich_messages
@@ -257,6 +258,7 @@ class Life:
         self.api = api
         self.state_lock = threading.RLock()
         self.typing_lock = threading.Lock()
+        self.questions = Questions(self, boundary, now_ms)
         self.typing = {}
 
     def load_state(self):
@@ -413,14 +415,25 @@ class Life:
     def resolve_topic(self, kind, body, chat):
         message = body.get("message") if kind == "callback_query" else body
         topic = topic_of(message) if isinstance(message, dict) else None
-        if chat and kind in {"callback_query", "message_reaction"}:
-            if kind == "message_reaction":
-                thread = body.get("message_thread_id")
-                topic = thread if is_id(thread) and thread > 0 else None
+        if chat and kind == "callback_query" and isinstance(message, dict) and is_id(message.get("message_id")):
+            key = f"{chat['id']}:{message['message_id']}"
+            remembered = self.questions.callback_topic(body, chat)
+            if remembered is None:
+                remembered = self.load_state()["bot_message_topics"].get(key, UNKNOWN_TOPIC)
+            if "message_thread_id" in message and (topic is None or remembered is not UNKNOWN_TOPIC and remembered != topic):
+                return UNKNOWN_TOPIC
+            if topic is not None:
+                return topic
+            if remembered is not UNKNOWN_TOPIC:
+                return remembered
+            if message.get("date") == 0 or chat.get("is_forum") is True or chat["id"] in self.routing["topic_scoped_chats"]:
+                return UNKNOWN_TOPIC
+        if chat and kind == "message_reaction":
+            thread = body.get("message_thread_id")
+            topic = thread if is_id(thread) and thread > 0 else None
             if topic is None and isinstance(message, dict) and is_id(message.get("message_id")):
                 key = f"{chat['id']}:{message['message_id']}"
-                unknown = UNKNOWN_TOPIC if kind == "message_reaction" or message.get("date") == 0 else None
-                topic = self.load_state()["bot_message_topics"].get(key, unknown)
+                topic = self.load_state()["bot_message_topics"].get(key, UNKNOWN_TOPIC)
         return topic
 
     def chat_key(self, update):
@@ -441,7 +454,10 @@ class Life:
         message = body.get("message") if kind == "callback_query" else body
         topic = self.resolve_topic(kind, body, chat)
         label = route_event(self.config["intake"], self.routing, chat["id"] if chat else None, topic, user)
-        if label is None:
+        if self.questions.intercept(kind, unit[0], chat, topic, label):
+            self.finish(unit)
+            return
+        if label is None or (kind == "callback_query" and topic is UNKNOWN_TOPIC):
             self.finish(unit)
             return
         topic = None if topic is UNKNOWN_TOPIC else topic
@@ -1080,13 +1096,17 @@ class Life:
         if not read_only:
             boundary.record_request(key, {"source_movement_seq": source_seq, "run": run, "operation": spec["id"], "correlation_id": correlation_id, "started_at_unix_ms": now_ms()})
         try:
-            result = self.execute(handler, args)
+            if handler["operation"] == "question.ask":
+                result = self.questions.ask(args, run, source_seq)
+                self.typing_stop(result["chat_id"], result["topic_id"])
+            else:
+                result = self.execute(handler, args)
         except OutboundChatNotAllowed as error:
             respond(error={"code": "outbound_chat_not_allowed", "message": str(error)})
         except ValueError as error:
             respond(error={"code": "rejected", "message": str(error)})
         except OperationFailure as failure:
-            if failure.kind == "not_delivered" and not failure.progress and now_ms() - first_attempt_ms < self.config["outbound"]["unsent_retry_window_ms"]:
+            if handler["operation"] != "question.ask" and failure.kind == "not_delivered" and not failure.progress and now_ms() - first_attempt_ms < self.config["outbound"]["unsent_retry_window_ms"]:
                 boundary.forget_request(key)
                 raise RetryOutbound(failure.error.retry_after)
             respond(error=self.failure(failure, read_only))

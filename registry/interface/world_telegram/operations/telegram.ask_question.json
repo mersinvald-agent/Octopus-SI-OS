@@ -1,0 +1,45 @@
+{
+  "id": "telegram.ask_question",
+  "request_label": "telegram.operation.request",
+  "output_label": "telegram.operation.result",
+  "handler_config": {
+    "operation": "question.ask"
+  },
+  "description": "Ask the author of a recent Telegram forum message one question with inline choices and a custom reply. Use the originating event_key from that message. Returns a question_id; only a later question_answer event represents an answer.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "origin_event_key": {
+        "type": "string",
+        "pattern": "^update-[0-9a-f]{64}$"
+      },
+      "slot": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8,
+        "description": "Omit for one question per origin; use a distinct slot only for an intentional new question."
+      },
+      "text": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1000
+      },
+      "choices": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 6,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "required": [
+      "origin_event_key",
+      "text",
+      "choices"
+    ],
+    "additionalProperties": false
+  }
+}

@@ -2,7 +2,7 @@
   "schema": "octopus.local_package",
   "schema_version": 1,
   "id": "world_telegram",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "product_kind": "application",
   "product_id": "world_telegram",
   "release_status": "optional",

@@ -39,7 +39,7 @@ MEDIA_FIELDS = (
     ("sticker", ".webp", "image/webp"),
 )
 ENVIRONMENT_KEYS = ("bot_token_env", "allowed_user_ids_env", "home_chat_env")
-HANDLERS = {"message.send", "message.edit", "message.draft", "message.delete", "reaction.set", "file.send", "chat.action", "bot_api"}
+HANDLERS = {"message.send", "message.edit", "message.draft", "message.delete", "reaction.set", "file.send", "chat.action", "bot_api", "question.ask"}
 RICH_MEDIA_KINDS = {"animation", "audio", "document", "photo", "video", "voice_note"}
 RICH_MEDIA_PASSTHROUGH_KEYS = {
     "has_spoiler", "show_caption_above_media", "width", "height", "duration",
@@ -301,10 +301,16 @@ def validate_environment(value):
 
 
 def validate_config(config):
-    require_keys(config, {"schema_version", "ledger", "transport", "intake", "authz", "gating", "media", "outbound", "environment"}, set(), "Telegram config")
+    require_keys(config, {"schema_version", "ledger", "transport", "intake", "authz", "gating", "media", "outbound", "environment"}, {"question_pilot"}, "Telegram config")
     if config["schema_version"] != 1:
         raise ValueError("Telegram config schema_version must be 1")
     validate_environment(config["environment"])
+    if "question_pilot" in config:
+        pilot = require_keys(config["question_pilot"], {"chat_id", "topic_id", "actor_id"}, set(), "Telegram question pilot")
+        if not is_id(pilot["chat_id"]) or pilot["chat_id"] >= 0:
+            raise ValueError("Telegram question pilot requires an exact forum chat")
+        require_user_id(pilot["topic_id"], "Telegram question pilot topic")
+        require_user_id(pilot["actor_id"], "Telegram question pilot actor")
     ledger = require_keys(config["ledger"], {"max_row_bytes"}, set(), "Telegram ledger")
     require_int(ledger["max_row_bytes"], "Telegram ledger.max_row_bytes", 256, 16777216)
     transport = require_keys(

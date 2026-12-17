@@ -217,5 +217,5 @@ test("typed allowed users skip pairing, bad input fails clearly and disconnect s
 });
 
 test("the operation catalog declares one precise tool per Telegram action", () => {
-  assertOperationCatalog(ROOT, "telegram", 23);
+  assertOperationCatalog(ROOT, "telegram", 24);
 });

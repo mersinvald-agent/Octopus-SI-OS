@@ -63,6 +63,17 @@ class ContractTests(unittest.TestCase):
         private["transport"]["fallback_ips"] = ["10.0.0.1"]
         with self.assertRaisesRegex(ValueError, "public IPv4"):
             contract.validate_config(private)
+        without_pilot = json.loads(json.dumps(self.config))
+        without_pilot.pop("question_pilot", None)
+        contract.validate_config(without_pilot)
+        bad_pilot = json.loads(json.dumps(self.config))
+        bad_pilot["question_pilot"] = {"chat_id": 100, "topic_id": 1098, "actor_id": 108157884}
+        with self.assertRaisesRegex(ValueError, "exact forum chat"):
+            contract.validate_config(bad_pilot)
+        bad_pilot_keys = json.loads(json.dumps(self.config))
+        bad_pilot_keys["question_pilot"] = {"chat_id": -1005752643077, "topic_id": 1098, "user_id": 108157884}
+        with self.assertRaisesRegex(ValueError, "missing|unknown"):
+            contract.validate_config(bad_pilot_keys)
 
     def test_topic_route_priority_and_default_users(self):
         intake = self.config["intake"]
@@ -193,8 +204,9 @@ class ContractTests(unittest.TestCase):
         private = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))["interface_driver_config"]["private_config"]
         loaded = contract.validate_handlers(catalog.load_catalog(str(ROOT), private, "telegram"))
         self.assertEqual((loaded["catalog_label"], loaded["request_label"], loaded["result_label"]), ("telegram.operation_catalog", "telegram.operation.request", "telegram.operation.result"))
-        self.assertEqual(len(loaded["operations"]), 23)
+        self.assertEqual(len(loaded["operations"]), 24)
         self.assertIn("telegram.send_draft", loaded["operations"])
+        self.assertIn("telegram.ask_question", loaded["operations"])
         for identity, spec in loaded["operations"].items():
             self.assertTrue(spec["description"].endswith("."), identity)
             self.assertFalse({"anyOf", "oneOf", "allOf"} & set(spec["input_schema"]), identity)
