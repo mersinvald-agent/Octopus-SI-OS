@@ -1742,9 +1742,9 @@ fn fold_history<T>(
             } else {
                 if let Some(cap) = &mut capture {
                     let call_seq = attempt.call.seq.0;
-                    let mut trace = ledger_rows::replay::proof::Trace { inner: &mut reader, reads: Some(Vec::new()) };
+                    let mut trace = ledger_rows::replay::proof::Trace { limit: 4096, inner: &mut reader, reads: Some(Vec::new()) };
                     settle_target_attempt(&mut current, &mut trace, &declared, &target_path, limits.max_payload_bytes, attempt, effect, true, image)?;
-                    cap.extend(trace, call_seq, seq, current.result_links.contains_key(&call_seq));
+                    cap.extend(trace, call_seq, seq, current.result_links.contains_key(&call_seq))?;
                 } else {
                     settle_target_attempt(&mut current, &mut reader, &declared, &target_path, limits.max_payload_bytes, attempt, effect, true, image)?;
                 }

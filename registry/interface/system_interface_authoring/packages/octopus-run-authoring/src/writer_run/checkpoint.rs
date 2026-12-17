@@ -28,6 +28,7 @@ struct Dependencies {
 }
 
 pub(super) struct Capture {
+    seen: BTreeSet<ContentHash>,
     pub(super) hasher: blake3::Hasher,
     dependencies: Dependencies,
 }
@@ -54,12 +55,22 @@ impl Capture {
             .push((seq, offset, result_transit::stamp(m)?));
         Ok(())
     }
-    pub(super) fn extend(&mut self, trace: Trace<'_>, call: u64, result: u64, link: bool) {
+    pub(super) fn extend(&mut self, trace: Trace<'_>, call: u64, result: u64, link: bool) -> Result<(), String> {
+        // A long static dependency list is not a dynamic effect. Keep the
+        // same first-occurrence order and exact digest as verify_dependencies.
+        // On budget pressure redo settlement instead of dropping any read.
         if let Some(reads) = trace.reads {
-            self.dependencies.reads.extend(reads);
-        } else {
-            self.dependencies.recheck.push((call, result, link));
+            if self.dependencies.reads.len().saturating_add(reads.len()) <= 65536 {
+                for read in reads {
+                    if self.seen.insert(ledger_rows::replay::proof::digest(&read)?) {
+                        self.dependencies.reads.push(read);
+                    }
+                }
+                return Ok(());
+            }
         }
+        self.dependencies.recheck.push((call, result, link));
+        Ok(())
     }
 }
 
@@ -282,6 +293,7 @@ fn restore(
     Ok((
         e.state,
         Capture {
+            seen: e.dependencies.reads.iter().map(ledger_rows::replay::proof::digest).collect::<Result<_, _>>()?,
             hasher,
             dependencies: e.dependencies,
         },
@@ -322,6 +334,7 @@ impl ProviderHandoffSession {
             cap
         } else {
             Capture {
+                seen: BTreeSet::new(),
                 hasher: blake3::Hasher::new(),
                 dependencies: Dependencies::default(),
             }
@@ -608,4 +621,32 @@ impl Capture {
         }
         Ok(())
     }
+}
+
+#[test]
+fn extended_trace_preserves_every_distinct_dependency_or_rechecks() {
+    struct Reader;
+    impl CheckedRunEvidenceReader for Reader {
+        fn max_payload_bytes(&self) -> u64 { 1024 }
+        fn movement(&mut self, _: u64) -> Result<Option<Movement>, String> { Ok(None) }
+        fn artifact(&mut self, _: &ArtifactRef) -> Result<(InterfaceArtifactManifest, Vec<u8>), String> { unreachable!() }
+        fn snapshot(&mut self, h: &ContentHash) -> Result<Vec<u8>, String> { Ok(h.to_hex().into_bytes()) }
+    }
+    let mut reader = Reader;
+    let mut capture = Capture {
+        seen: Default::default(),
+        hasher: blake3::Hasher::new(),
+        dependencies: Dependencies::default(),
+    };
+    for (i, limit) in [4096, 64, 4096].into_iter().enumerate() {
+        let mut trace = Trace { inner: &mut reader, reads: Some(Vec::new()), limit };
+        for n in 0..130u64 {
+            trace.snapshot(&ContentHash::of_bytes(&(n % 65).to_le_bytes())).unwrap();
+        }
+        if i == 2 { trace.movement(7).unwrap(); }
+        let seq = i as u64 * 2;
+        capture.extend(trace, seq, seq + 1, true).unwrap();
+    }
+    assert_eq!(capture.dependencies.reads.len(), 65);
+    assert_eq!(capture.dependencies.recheck, [(2, 3, true), (4, 5, true)]);
 }

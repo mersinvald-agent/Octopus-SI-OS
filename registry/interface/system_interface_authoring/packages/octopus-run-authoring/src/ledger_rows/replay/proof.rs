@@ -154,13 +154,14 @@ impl Read {
 }
 
 pub(crate) struct Trace<'a> {
+    pub(crate) limit: usize,
     pub(crate) inner: &'a mut dyn CheckedRunEvidenceReader,
     pub(crate) reads: Option<Vec<Read>>,
 }
 impl Trace<'_> {
     fn note(&mut self, r: Read) {
         if let Some(v) = self.reads.as_mut() {
-            if v.len() >= 64 || matches!(&r,Read::Artifact(a,_) if a.id.as_str().len()>256) {
+            if v.len() >= self.limit || matches!(&r,Read::Artifact(a,_) if a.id.as_str().len()>256) {
                 self.reads = None
             } else {
                 v.push(r)
@@ -312,6 +313,7 @@ pub(crate) fn prove(
         return Ok(());
     }
     let mut trace = Trace {
+        limit: 64,
         inner: reader,
         reads: Some(Vec::new()),
     };
