@@ -510,3 +510,86 @@ fn metadata_sidecars_are_hashed_even_after_warm_restore() {
     std::fs::remove_file(&path).unwrap();
     assert!(verify_blob(root.path(), &hash, 5).is_err());
 }
+
+fn carrier(ctx: &InterfaceLiftContext, digest: &str) -> Result<PathBuf, String> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid checkpoint address".into());
+    }
+    Ok(ctx
+        .interface_var_dir()
+        .join(format!("writer-history-{digest}.proof")))
+}
+
+impl ProviderHandoffSession {
+    /// Called by the offline owner with a quiescent ledger. The private
+    /// carrier is made durable before the supervisor's compare-and-swap.
+    #[cfg(unix)]
+    pub fn issue_writer_anchor(
+        ctx: &InterfaceLiftContext,
+        c: &RunAuthoringConfig,
+        prior: Option<&str>,
+    ) -> Result<String, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = ctx.var_dir.parent().ok_or("missing private root")?;
+        octopus_interface_transport::InterfaceLifeOwnership::issue_anchor(
+            root,
+            &ctx.interface,
+            prior,
+            || {
+                let session = Self::new(ctx)?;
+                let (bytes, digest) = session.bootstrap_writer_history(ctx, c, None)?;
+                let path = carrier(ctx, &digest)?;
+                match std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(mut f) => f
+                        .write_all(&bytes)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| e.to_string())?,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if octopus_interfaces::read_artifact_carrier_file_bounded(&path, MAX as u64)
+                            .map_err(|e| e.to_string())?
+                            != bytes
+                        {
+                            return Err("conflicting writer proof carrier".into());
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                octopus_file_storage::sync_directory_all(&ctx.var_dir)
+                    .map_err(|e| e.to_string())?;
+                Ok(digest)
+            },
+        )
+    }
+}
+
+pub(super) fn restore_anchored(
+    ctx: &InterfaceLiftContext,
+    c: &RunAuthoringConfig,
+    digest: &str,
+) -> Result<(WriterHistory, Capture), String> {
+    let _timer = crate::HandoffTimer::start("bootstrap_writer_history");
+    let bytes =
+        octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx, digest)?, MAX as u64)
+            .map_err(|e| e.to_string())?;
+    restore(ctx, c, &bytes, digest)
+}
+
+impl Capture {
+    pub(super) fn check_end(
+        self,
+        ctx: &InterfaceLiftContext,
+        state: &WriterHistory,
+    ) -> Result<(), String> {
+        let (_, end, _) = state.cursor.ok_or("missing anchored writer cursor")?;
+        if self.hasher.finalize() != prefix(&ctx.movements_path, end)?.finalize() {
+            return Err("writer checkpoint unstable ledger".into());
+        }
+        Ok(())
+    }
+}

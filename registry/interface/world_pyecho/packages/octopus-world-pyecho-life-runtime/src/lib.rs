@@ -338,7 +338,7 @@ enum SpawnedLifeEmissionArtifact {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
-    ScanGranted,
+    ScanGranted { anchor: Option<String> },
     LedgerChanged,
     DeliveryVerdict {
         request_id: u64,
@@ -361,7 +361,7 @@ pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), Str
     let host_io_limits = ctx.required_host_io_limits()?;
     let (mut ctx, readiness, publication) = ctx.with_readiness_publication_channel();
     if std::env::var("OCTOPUS_LOCAL_SCAN_PROTOCOL").as_deref()==Ok("1") {
-        ctx=ctx.with_local_scan_channel(pending.scan.clone(), pending.granted.clone());
+        ctx=ctx.with_local_scan_channel(pending.scan.clone(), pending.granted.clone(), pending.anchor.clone());
     }
 
     let output = pump_spawned_life_outputs(
@@ -469,6 +469,7 @@ enum SpawnedReply {
 
 #[derive(Default)]
 struct SpawnedRequests {
+    anchor: Arc<std::sync::OnceLock<Option<String>>>,
     scan: Arc<tokio::sync::Notify>,
     granted: Arc<tokio::sync::Notify>,
     verdicts: tokio::sync::Mutex<BTreeMap<u64, SpawnedReply>>,
@@ -639,7 +640,11 @@ async fn pump_spawned_life_inputs(
 
 async fn accept_spawned_life_input(pending: &PendingRequests, input: SpawnedLifeInput) -> Result<(), String> {
     let request_id = match &input {
-        SpawnedLifeInput::ScanGranted => {pending.granted.notify_one(); return Ok(());}
+        SpawnedLifeInput::ScanGranted { anchor } => {
+            pending.anchor.set(anchor.clone()).map_err(|_|"duplicate local scan permission")?;
+            pending.granted.notify_one();
+            return Ok(());
+        }
         SpawnedLifeInput::LedgerChanged => return pending.ledger.acknowledge(),
         SpawnedLifeInput::DeliveryVerdict { request_id, .. } | SpawnedLifeInput::RetainedDelivery { request_id, .. } => *request_id,
     };
