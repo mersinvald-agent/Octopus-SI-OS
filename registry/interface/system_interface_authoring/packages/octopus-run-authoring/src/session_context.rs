@@ -559,8 +559,19 @@ pub fn resolve_session_snapshot_chain(
         provider_interface: provider.clone(),
         artifacts: Vec::new(),
     };
+    // Uncached or evicted parents have a single owner. Move their entries;
+    // never mutate the shared ancestry held by another proof or session.
+    let capacity = reverse.iter().try_fold(carrier.snapshot.artifacts.len().checked_add(1)
+        .ok_or("session context length overflow")?, |n, delta| {
+        n.checked_add(delta.artifacts.len()).ok_or("session context length overflow")
+    })?;
+    resolved.artifacts.try_reserve_exact(capacity)
+        .map_err(|_| "cannot reserve resolved session context")?;
     for delta in reverse.into_iter().rev() {
-        resolved.artifacts.extend(delta.artifacts.iter().cloned());
+        match std::sync::Arc::try_unwrap(delta) {
+            Ok(owned) => resolved.artifacts.extend(owned.artifacts),
+            Err(shared) => resolved.artifacts.extend(shared.artifacts.iter().cloned()),
+        }
     }
     resolved.artifacts.extend(carrier.snapshot.artifacts);
     resolved.artifacts.push(SessionContextArtifact {

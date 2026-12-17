@@ -19,8 +19,8 @@ pub(super) fn plain_link(
     after_hash: &str,
 ) -> Result<Option<Link>, String> {
     let owner = &edit.writer.owner;
-    let prior = RunRecord::from_bytes(&edit.before).map_err(|e| e.to_string())?;
-    let next = RunRecord::from_bytes(&edit.after).map_err(|e| e.to_string())?;
+    let prior = crate::ledger_rows::replay::record(&edit.before)?;
+    let next = crate::ledger_rows::replay::record(&edit.after)?;
     let topology = |record: &RunRecord| -> Result<Option<BoundRunAuthoringTopology>, String> {
         record
             .interface_state
