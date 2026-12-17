@@ -70,7 +70,6 @@ class QuestionTests(unittest.TestCase):
     def ask(self, topic=4, slot=1, initialize=True):
         if initialize:
             self.origin_fixture(topic)
-        self.config["question_pilot"] = {"chat_id": -400, "topic_id": topic, "actor_id": 111}
         args = {"text": "Что дальше?", "choices": ["Первый", "Второй"], "origin_event_key": self.origin_key, "slot": slot}
         return self.life.questions.ask(args, "run_a", 3)
 
@@ -159,7 +158,6 @@ class QuestionTests(unittest.TestCase):
 
     def test_canonical_origin_and_policy_fail_closed(self):
         self.origin_fixture()
-        self.config["question_pilot"] = {"chat_id": -400, "topic_id": 4, "actor_id": 111}
         args = {"text": "Q?", "choices": ["OK"], "origin_event_key": self.origin_key}
         for run, before in [("run_b", 3), ("run_a", 2)]:
             with self.assertRaisesRegex(ValueError, "admitted to this run"):
@@ -174,26 +172,25 @@ class QuestionTests(unittest.TestCase):
             self.life.questions.ask(args, "run_b", 3)
         self.assertEqual(self.api.calls, [])
 
-    def test_opt_in_fence_refuses_disabled_other_chat_topic_or_actor(self):
+    def test_optional_pilot_fence_restricts_when_configured_and_allows_when_absent(self):
         self.origin_fixture()
         args = {"text": "Q?", "choices": ["OK"], "origin_event_key": self.origin_key}
-        for pilot in (None, {"chat_id": -401, "topic_id": 4, "actor_id": 111},
+        for pilot in ({"chat_id": -401, "topic_id": 4, "actor_id": 111},
                       {"chat_id": -400, "topic_id": 1098, "actor_id": 111},
                       {"chat_id": -400, "topic_id": 4, "actor_id": 222}):
             self.config["question_pilot"] = pilot
             with self.assertRaisesRegex(ValueError, "allowlists"):
                 self.life.questions.ask(args, "run_a", 3)
         self.assertEqual(self.api.calls, [])
-        # Also verify missing key disables questions completely, and repo default pins exact pilot coordinates.
-        self.config.pop("question_pilot", None)
-        with self.assertRaisesRegex(ValueError, "allowlists"):
-            self.life.questions.ask(args, "run_a", 3)
+        # Repo default has no question_pilot restriction and allows authorized forum topics.
         repo_cfg = base.base_config()
-        self.assertEqual(repo_cfg["question_pilot"], {"chat_id": -1005752643077, "topic_id": 1098, "actor_id": 108157884})
+        self.assertNotIn("question_pilot", repo_cfg)
+        self.config.pop("question_pilot", None)
+        result = self.life.questions.ask(args, "run_a", 3)
+        self.assertEqual((result["chat_id"], result["topic_id"]), (-400, 4))
 
     def test_operation_dispatch_uses_runtime_run_and_exposes_ask_in_catalog(self):
         self.origin_fixture()
-        self.config["question_pilot"] = {"chat_id": -400, "topic_id": 4, "actor_id": 111}
         real_materialize = self.boundary.materialize_movement_payload
         args = dict(text="Q?", choices=["OK"], origin_event_key=self.origin_key)
         content = b"x" * 32

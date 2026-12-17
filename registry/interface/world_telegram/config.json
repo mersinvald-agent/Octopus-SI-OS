@@ -1,9 +1,4 @@
 {
-  "question_pilot": {
-    "chat_id": -1005752643077,
-    "topic_id": 1098,
-    "actor_id": 108157884
-  },
   "schema_version": 1,
   "ledger": {
     "max_row_bytes": 1048576

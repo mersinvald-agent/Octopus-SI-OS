@@ -77,7 +77,8 @@ class Questions:
         self.boundary.atomic_json(self.path, {"schema_version": 1, "questions": rows})
 
     def pilot_allowed(self, chat, topic, user):
-        return self.life.config.get("question_pilot") == {"chat_id": chat, "topic_id": topic, "actor_id": user}
+        pilot = self.life.config.get("question_pilot")
+        return pilot is None or pilot == {"chat_id": chat, "topic_id": topic, "actor_id": user}
 
     def policy(self, chat, topic, user, label):
         l = self.life
