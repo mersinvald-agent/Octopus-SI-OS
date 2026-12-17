@@ -1,7 +1,9 @@
 import base64
+import builtins
 import hashlib
 import importlib
 import json
+import mimetypes
 import os
 import shutil
 import sys
@@ -191,17 +193,29 @@ class ContractTests(unittest.TestCase):
         private = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))["interface_driver_config"]["private_config"]
         loaded = contract.validate_handlers(catalog.load_catalog(str(ROOT), private, "telegram"))
         self.assertEqual((loaded["catalog_label"], loaded["request_label"], loaded["result_label"]), ("telegram.operation_catalog", "telegram.operation.request", "telegram.operation.result"))
-        self.assertEqual(len(loaded["operations"]), 22)
+        self.assertEqual(len(loaded["operations"]), 23)
+        self.assertIn("telegram.send_draft", loaded["operations"])
         for identity, spec in loaded["operations"].items():
             self.assertTrue(spec["description"].endswith("."), identity)
             self.assertFalse({"anyOf", "oneOf", "allOf"} & set(spec["input_schema"]), identity)
         send = loaded["operations"]["telegram.send_message"]["input_schema"]
         catalog.validate(send, {"text": "pick", "chat_id": "-100123", "buttons": [[{"text": "Yes", "data": "yes"}]]})
-        for arguments, pattern in (({"chat_id": 1}, "missing text"), ({"text": "x", "buttons": [{"text": "flat", "data": "x"}]}, "must be array"), ({"text": "x", "chat_id": "nobody"}, "none of its allowed forms"), ({"text": "x", "html": True}, "unknown properties")):
+        catalog.validate(send, {"blocks": [{"type": "paragraph", "text": "ok"}], "rich": True, "is_rtl": True, "skip_entity_detection": True, "protect_content": True})
+        catalog.validate(send, {"text": "![p](tg://photo?id=p1)", "media": [{"id": "p1", "kind": "photo", "file_id": "AgAC"}], "rich": "auto"})
+        for arguments, pattern in (({"text": "x", "buttons": [{"text": "flat", "data": "x"}]}, "must be array"), ({"text": "x", "chat_id": "nobody"}, "none of its allowed forms"), ({"text": "x", "html": True}, "unknown properties"), ({"text": "x", "rich": "always"}, "none of its allowed forms")):
             with self.assertRaisesRegex(ValueError, pattern):
                 catalog.validate(send, arguments)
         self.assertEqual(contract.validate_args("message.send", {"text": "pick", "chat_id": "-100123", "buttons": [[{"text": "Docs", "url": "https://example.com"}]]}, self.config), {"text": "pick", "chat_id": -100123, "buttons": [[{"text": "Docs", "url": "https://example.com"}]]})
-        for handler, arguments, pattern in (("message.send", {"text": "x", "buttons": [[{"text": "big", "data": "x" * 65}]]}, "64-byte"), ("file.send", {"blob_id": "a" * 64, "file_id": "f"}, "exactly one"), ("message.edit", {"message_id": 3}, "text, buttons or both")):
+        for handler, arguments, pattern in (
+            ("message.send", {"chat_id": 1}, "needs text or blocks"),
+            ("message.send", {"text": "x", "blocks": [{"type": "divider"}]}, "both text and blocks"),
+            ("message.send", {"text": "x", "rich": False, "is_rtl": True}, "rich=false"),
+            ("message.send", {"text": "x", "buttons": [[{"text": "big", "data": "x" * 65}]]}, "64-byte"),
+            ("file.send", {"blob_id": "a" * 64, "file_id": "f"}, "exactly one"),
+            ("message.edit", {"message_id": 3}, "text, blocks, buttons or both"),
+            ("message.draft", {"draft_id": 1}, "needs text or blocks"),
+            ("message.draft", {"draft_id": 0, "text": "x"}, "at least 1"),
+        ):
             with self.assertRaisesRegex(ValueError, pattern):
                 contract.validate_args(handler, arguments, self.config)
         with tempfile.TemporaryDirectory() as root:
@@ -253,12 +267,18 @@ class FakeApi:
         self.files = {}
         self.next_message = 500
         self.failure = None
+        self.method_failures = {}
 
     def call(self, method, params=None, timeout=None, retry_safe=False):
         self.calls.append((method, params or {}))
-        if self.failure is not None and method == "sendMessage":
+        queued = self.method_failures.get(method)
+        if queued:
+            error = queued.pop(0)
+            if error is not None:
+                raise error
+        if self.failure is not None and method in {"sendMessage", "sendRichMessage", "editMessageText", "sendRichMessageDraft", "sendMessageDraft"}:
             raise self.failure
-        if method == "sendMessage":
+        if method in {"sendMessage", "sendRichMessage"}:
             self.next_message += 1
             return {"message_id": self.next_message, "chat": {"id": params["chat_id"]}}
         if method == "getFile":
@@ -267,7 +287,13 @@ class FakeApi:
 
     def call_multipart(self, method, fields, files):
         self.calls.append((method, fields, files))
-        return {"message_id": 900, "chat": {"id": fields["chat_id"]}}
+        queued = self.method_failures.get(method)
+        if queued:
+            error = queued.pop(0)
+            if error is not None:
+                raise error
+        self.next_message += 1
+        return {"message_id": self.next_message, "chat": {"id": fields["chat_id"]}}
 
     def download(self, file_path, maximum):
         return self.files[file_path]
@@ -500,7 +526,8 @@ class LifeTests(unittest.TestCase):
         return self.handed[-1] if len(self.handed) > handed else None
 
     def test_send_message_answers_once_with_its_result(self):
-        label, result = self.request(1, "telegram.send_message", {"text": "word " * 1700, "reply_to_message_id": 5, "buttons": [[{"text": "OK", "data": "ok"}]]})
+        # Classic multi-chunk mode (explicit rich=False) preserves exact 3.1.1 result contract.
+        label, result = self.request(1, "telegram.send_message", {"text": "word " * 1700, "rich": False, "reply_to_message_id": 5, "buttons": [[{"text": "OK", "data": "ok"}]]})
         sends = [params for method, params in self.api.calls if method == "sendMessage"]
         self.assertEqual(len(sends), 3)
         self.assertEqual({params["chat_id"] for params in sends}, {111})
@@ -508,14 +535,301 @@ class LifeTests(unittest.TestCase):
         self.assertEqual(["reply_markup" in params for params in sends], [False, False, True])
         self.assertEqual((label, result), ("telegram.operation.result", {"label": "telegram.operation.result", "operation": "telegram.send_message", "correlation_id": "call-1", "ok": True, "result": {"chat_id": 111, "message_ids": [501, 502, 503]}}))
         self.assertIn("111:503", self.life.load_state()["bot_messages"])
-        self.assertEqual(self.request(1, "telegram.send_message", {"text": "word " * 1700})[1], result)
+        self.assertEqual(self.request(1, "telegram.send_message", {"text": "word " * 1700, "rich": False})[1], result)
         self.assertEqual(len([call for call in self.api.calls if call[0] == "sendMessage"]), 3)
         self.assertEqual(os.listdir(self.boundary.REQUEST_DIR), [])
+        # Same 8,500-char text in default rich="auto" fits in ONE sendRichMessage call.
+        _, auto_result = self.request(3, "telegram.send_message", {"text": "word " * 1700, "reply_to_message_id": 5, "buttons": [[{"text": "OK", "data": "ok"}]]})
+        rich_sends = [params for method, params in self.api.calls if method == "sendRichMessage"]
+        self.assertEqual(len(rich_sends), 1)
+        self.assertTrue(auto_result["ok"])
+        self.assertEqual(auto_result["result"], {"chat_id": 111, "message_ids": [504], "rich": True})
+        self.assertIn("reply_parameters", rich_sends[0])
+        self.assertIn("reply_markup", rich_sends[0])
+        self.assertNotIn("link_preview_options", rich_sends[0])
         self.assertEqual(self.request(2, "telegram.get_chat", {"chat_id": "@octo_news"})[1]["result"], {"method": "getChat", "result": True})
         with mock.patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "111,222"}):
             access = self.module.resolve_access(self.config)
         with self.assertRaisesRegex(ValueError, "names no chat_id"):
             self.module.Life(self.config, access, BOT, self.api).target({})
+
+    def test_rich_message_auto_selection_overrides_and_options(self):
+        # Simple short Markdown uses classic sendMessage without rich key.
+        _, simple = self.request(101, "telegram.send_message", {"text": "Hello **world** and `code`"})
+        self.assertEqual(self.api.calls[-1][0], "sendMessage")
+        self.assertEqual(simple["result"], {"chat_id": 111, "message_ids": [501]})
+
+        # GFM table triggers automatic sendRichMessage.
+        table_md = "## Metrics\n\n| Service | Status |\n| --- | ---: |\n| API | OK |"
+        _, rich_res = self.request(102, "telegram.send_message", {"text": table_md, "topic_id": 7, "silent": True, "protect_content": True})
+        method, params = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(params["message_thread_id"], 7)
+        self.assertTrue(params["disable_notification"])
+        self.assertTrue(params["protect_content"])
+        self.assertNotIn("link_preview_options", params)
+        self.assertIn("| Service | Status |", params["rich_message"]["markdown"])
+        self.assertEqual(rich_res["result"], {"chat_id": 111, "message_ids": [502], "rich": True})
+
+        # rich=False overrides auto-detection even on tables.
+        _, forced_classic = self.request(103, "telegram.send_message", {"text": table_md, "rich": False})
+        self.assertEqual(self.api.calls[-1][0], "sendMessage")
+        self.assertEqual(forced_classic["result"], {"chat_id": 111, "message_ids": [503]})
+
+        # Explicit rich=True + is_rtl + skip_entity_detection on short text.
+        _, forced_rich = self.request(104, "telegram.send_message", {"text": "שלום עולם", "rich": True, "is_rtl": True, "skip_entity_detection": True})
+        method, params = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(params["rich_message"], {"markdown": "שלום עולם", "is_rtl": True, "skip_entity_detection": True})
+        self.assertTrue(forced_rich["result"]["rich"])
+
+        # Structured Bot API 10.5 blocks (expandable_blockquote.blocks + compact table).
+        blocks = [
+            {"type": "heading", "size": 1, "text": "Release Report"},
+            {
+                "type": "table",
+                "is_bordered": True,
+                "is_striped": True,
+                "is_compact": True,
+                "cells": [
+                    [{"is_header": True, "text": "Pkg"}, {"is_header": True, "text": "Ver"}],
+                    [{"text": {"type": "code", "text": "world_telegram"}}, {"text": "3.2.0"}],
+                ],
+            },
+            {
+                "type": "expandable_blockquote",
+                "blocks": [{"type": "paragraph", "text": "Detailed trace"}],
+            },
+        ]
+        _, blocks_res = self.request(105, "telegram.send_message", {"blocks": blocks})
+        method, params = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(len(params["rich_message"]["blocks"]), 3)
+        self.assertEqual(params["rich_message"]["blocks"][2]["type"], "expandable_blockquote")
+        self.assertTrue(blocks_res["result"]["rich"])
+
+    def test_rich_message_inline_media_blob_multipart_upload(self):
+        png = b"\x89PNG\r\n\x1a\nfake-png"
+        blob_id = octopus_content_hash(png)
+        (Path(os.environ["OCTOPUS_BLOBS_DIR"]) / blob_id).write_bytes(png)
+
+        # Inline media in Markdown via ergonomic shortcut (kind + blob_id + filename).
+        _, res = self.request(110, "telegram.send_message", {
+            "text": "# Chart\n\n![Latency](tg://photo?id=chart1)",
+            "media": [{"id": "chart1", "kind": "photo", "blob_id": blob_id, "filename": "chart.png"}],
+        })
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["result"]["rich"])
+        method, fields, files = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(fields["rich_message"]["media"], [{"id": "chart1", "media": {"type": "photo", "media": "attach://rich_attach_0"}}])
+        self.assertEqual(files, {"rich_attach_0": ("chart.png", "image/png", png)})
+
+        # Structured photo block with blob_id + filename.
+        _, block_res = self.request(111, "telegram.send_message", {
+            "blocks": [{"type": "photo", "photo": {"type": "photo", "blob_id": blob_id, "filename": "plot.png"}}],
+        })
+        self.assertTrue(block_res["ok"])
+        method, fields, files = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(fields["rich_message"]["blocks"][0]["photo"]["media"], "attach://rich_attach_0")
+        self.assertEqual(files["rich_attach_0"][:2], ("plot.png", "image/png"))
+
+    def test_rich_message_graceful_fallback_and_non_fallback_errors(self):
+        table_md = "| A | B |\n| - | - |\n| 1 | 2 |"
+
+        # 1. Auto-rich 400 parse refusal -> classic HTML fallback.
+        self.api.method_failures["sendRichMessage"] = [
+            TelegramWireError("telegram_error", "Bad Request", method="sendRichMessage", status=400, error_code=400, description="Bad Request: can't parse rich markdown")
+        ]
+        _, fb_html = self.request(120, "telegram.send_message", {"text": table_md})
+        self.assertTrue(fb_html["ok"])
+        self.assertEqual(fb_html["result"], {"chat_id": 111, "message_ids": [501], "rich": False, "fallback": "classic_html"})
+        self.assertEqual([c[0] for c in self.api.calls[-2:]], ["sendRichMessage", "sendMessage"])
+        self.assertEqual(self.api.calls[-1][1]["parse_mode"], "HTML")
+
+        # 2. Auto-rich 400 refusal AND classic HTML 400 parse refusal -> lossless plain text fallback.
+        self.api.method_failures["sendRichMessage"] = [
+            TelegramWireError("telegram_error", "Bad Request", method="sendRichMessage", status=400, error_code=400, description="Bad Request: unsupported rich block")
+        ]
+        self.api.method_failures["sendMessage"] = [
+            TelegramWireError("telegram_error", "Bad Request", method="sendMessage", status=400, error_code=400, description="Bad Request: can't parse entities")
+        ]
+        _, fb_text = self.request(121, "telegram.send_message", {"text": table_md})
+        self.assertTrue(fb_text["ok"])
+        self.assertEqual(fb_text["result"], {"chat_id": 111, "message_ids": [502], "rich": False, "fallback": "classic_text"})
+        self.assertNotIn("parse_mode", self.api.calls[-1][1])
+        self.assertIn("| A | B |", self.api.calls[-1][1]["text"])
+
+        # 3. Auto-rich 404 Not Found (older local Bot API server) -> classic HTML fallback.
+        self.api.method_failures["sendRichMessage"] = [
+            TelegramWireError("unauthorized", "Not Found", method="sendRichMessage", status=404, error_code=404, description="Not Found")
+        ]
+        _, fb_404 = self.request(122, "telegram.send_message", {"text": table_md})
+        self.assertTrue(fb_404["ok"])
+        self.assertEqual(fb_404["result"]["fallback"], "classic_html")
+
+        # 4. Explicit rich=True NEVER falls back.
+        self.api.method_failures["sendRichMessage"] = [
+            TelegramWireError("telegram_error", "Bad Request", method="sendRichMessage", status=400, error_code=400, description="Bad Request: can't parse rich markdown")
+        ]
+        _, explicit_fail = self.request(123, "telegram.send_message", {"text": table_md, "rich": True})
+        self.assertFalse(explicit_fail["ok"])
+        self.assertEqual(explicit_fail["error"]["code"], "telegram_refused")
+
+        # 5. transport_uncertain NEVER falls back (no duplicate sends!).
+        self.api.method_failures["sendRichMessage"] = [
+            TelegramWireError("transport_uncertain", "reset after send", method="sendRichMessage")
+        ]
+        before_calls = len(self.api.calls)
+        _, uncertain = self.request(124, "telegram.send_message", {"text": table_md})
+        self.assertEqual(uncertain["error"]["code"], "indeterminate_external_effect")
+        self.assertEqual(len(self.api.calls), before_calls + 1)
+
+        # 6. 401 Unauthorized and 400 chat not found NEVER fall back.
+        for seq, err in (
+            (125, TelegramWireError("unauthorized", "Unauthorized", method="sendRichMessage", status=401, error_code=401, description="Unauthorized")),
+            (126, TelegramWireError("telegram_error", "chat not found", method="sendRichMessage", status=400, error_code=400, description="Bad Request: chat not found")),
+        ):
+            self.api.method_failures["sendRichMessage"] = [err]
+            before_calls = len(self.api.calls)
+            _, refused = self.request(seq, "telegram.send_message", {"text": table_md})
+            self.assertEqual(refused["error"]["code"], "telegram_refused")
+            self.assertEqual(len(self.api.calls), before_calls + 1)
+
+    def test_rich_edit_message_and_fallback(self):
+        table_md = "| Col |\n| --- |\n| Val |"
+        _, edited = self.request(130, "telegram.edit_message", {"message_id": 42, "text": table_md})
+        method, params = self.api.calls[-1]
+        self.assertEqual(method, "editMessageText")
+        self.assertIn("rich_message", params)
+        self.assertNotIn("text", params)
+        self.assertNotIn("parse_mode", params)
+        self.assertNotIn("link_preview_options", params)
+        self.assertEqual(edited["result"], {"chat_id": 111, "message_id": 42, "rich": True})
+
+        # Unchanged rich edit.
+        self.api.method_failures["editMessageText"] = [
+            TelegramWireError("telegram_error", "not modified", method="editMessageText", status=400, error_code=400, description="Bad Request: message is not modified")
+        ]
+        _, unchanged = self.request(131, "telegram.edit_message", {"message_id": 42, "text": table_md})
+        self.assertEqual(unchanged["result"], {"chat_id": 111, "message_id": 42, "unchanged": True, "rich": True})
+
+        # Auto-rich edit fallback to classic editMessageText on parse refusal.
+        self.api.method_failures["editMessageText"] = [
+            TelegramWireError("telegram_error", "can't parse rich", method="editMessageText", status=400, error_code=400, description="Bad Request: can't parse rich markdown")
+        ]
+        _, fb_edit = self.request(132, "telegram.edit_message", {"message_id": 42, "text": table_md})
+        self.assertEqual(fb_edit["result"], {"chat_id": 111, "message_id": 42, "rich": False, "fallback": "classic_html"})
+        self.assertEqual(self.api.calls[-1][1]["parse_mode"], "HTML")
+
+    def test_send_draft_rich_classic_and_guards(self):
+        # Rich draft with <tg-thinking> and stop controls.
+        _, rich_draft = self.request(140, "telegram.send_draft", {
+            "draft_id": 7,
+            "text": "<tg-thinking>Checking logs...</tg-thinking>\n# Status\nWorking...",
+            "can_stop": True,
+            "keep_on_stop": True,
+        })
+        self.assertTrue(rich_draft["ok"])
+        self.assertEqual(rich_draft["result"], {"chat_id": 111, "draft_id": 7, "rich": True})
+        method, params = self.api.calls[-1]
+        self.assertEqual(method, "sendRichMessageDraft")
+        self.assertEqual((params["draft_id"], params["can_stop"], params["keep_on_stop"]), (7, True, True))
+        self.assertIn("<tg-thinking>", params["rich_message"]["markdown"])
+
+        # Draft with explicit thinking block.
+        _, block_draft = self.request(141, "telegram.send_draft", {
+            "draft_id": 8,
+            "blocks": [{"type": "thinking", "text": "Reasoning..."}],
+        })
+        self.assertTrue(block_draft["ok"])
+        self.assertEqual(self.api.calls[-1][0], "sendRichMessageDraft")
+
+        # Simple short draft uses classic sendMessageDraft.
+        _, classic_draft = self.request(142, "telegram.send_draft", {"draft_id": 9, "text": "Working on it..."})
+        self.assertTrue(classic_draft["ok"])
+        self.assertEqual(classic_draft["result"], {"chat_id": 111, "draft_id": 9, "rich": False})
+        self.assertEqual(self.api.calls[-1][0], "sendMessageDraft")
+
+        # Draft rejects direct blob upload and URL media inside blocks.
+        _, bad_upload = self.request(143, "telegram.send_draft", {
+            "draft_id": 10,
+            "blocks": [{"type": "photo", "photo": {"type": "photo", "media": "https://example.com/a.png"}}],
+        })
+        self.assertFalse(bad_upload["ok"])
+        self.assertEqual(bad_upload["error"]["code"], "rejected")
+
+    def test_send_file_apparmor_without_etc_mime_types(self):
+        raw_open = builtins.open
+        opened_etc = []
+
+        def guarded_open(file, *args, **kwargs):
+            if str(file) == "/etc/mime.types":
+                opened_etc.append(str(file))
+                raise PermissionError(13, "Permission denied", "/etc/mime.types")
+            return raw_open(file, *args, **kwargs)
+
+        samples = [
+            ("photo", "chart.png", b"\x89PNG\r\n\x1a\ndata", "image/png"),
+            ("document", "report.pdf", b"%PDF-1.7\nbody", "application/pdf"),
+            ("document", "data.octopusunknownext", b"raw-bytes", "application/octet-stream"),
+        ]
+        with mock.patch.object(builtins, "open", side_effect=guarded_open), mock.patch.object(mimetypes, "inited", False):
+            for seq, (kind, filename, payload, expected_mime) in enumerate(samples, start=150):
+                blob_id = octopus_content_hash(payload)
+                (Path(os.environ["OCTOPUS_BLOBS_DIR"]) / blob_id).write_bytes(payload)
+                _, res = self.request(seq, "telegram.send_file", {"kind": kind, "blob_id": blob_id, "filename": filename})
+                self.assertTrue(res["ok"], f"send_file failed for {filename}: {res}")
+                _, _, files = self.api.calls[-1]
+                uploaded = next(iter(files.values()))
+                self.assertEqual(uploaded, (filename, expected_mime, payload))
+        self.assertEqual(opened_etc, [])
+
+    def test_incoming_rich_message_and_quote_rich_texts_intake(self):
+        chat = {"id": -400, "type": "supergroup", "is_forum": True}
+        self.configure_routes(rules=[{"chat_id": -400, "topic_id": 7, "event_label": "telegram.event.ops"}])
+        self.config["media"]["download_enabled"] = False
+        incoming = {
+            "message_id": 77,
+            "date": 1730000000,
+            "chat": chat,
+            "from": {"id": 111, "first_name": "Ann", "is_bot": False},
+            "message_thread_id": 7,
+            "is_topic_message": True,
+            "quote": {"rich_texts": ["quoted rich cell"]},
+            "rich_message": {
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "text": [
+                            "😀 ",
+                            {"type": "mention", "text": "@octo_bot"},
+                            " check ",
+                            {"type": "url", "text": "spec", "url": "https://example.com/spec"},
+                        ],
+                    },
+                    {
+                        "type": "expandable_blockquote",
+                        "blocks": [{"type": "paragraph", "text": "stack trace line"}],
+                    },
+                    {
+                        "type": "document",
+                        "document": {"file_id": "doc_1", "file_unique_id": "udoc_1", "file_name": "trace.log", "mime_type": "text/plain", "file_size": 120},
+                    },
+                ]
+            },
+        }
+        self.deliver({"update_id": 300, "message": incoming})
+        self.assertEqual(len(self.handed), 1)
+        label, event = self.handed[0]
+        self.assertEqual(label, "telegram.event.ops")
+        self.assertEqual(event["addressed_by"], "mention")
+        self.assertIn("@octo_bot", event["message"]["text"])
+        self.assertIn("https://example.com/spec", event["message"]["text"])
+        self.assertIn("stack trace line", event["message"]["text"])
+        self.assertEqual(event["message"]["quote"], "quoted rich cell")
+        self.assertEqual(event["message"]["files"][0]["file_id"], "doc_1")
 
     def test_requests_fail_closed_and_uncertain_effects_are_not_repeated(self):
         refusals = (
@@ -571,6 +885,215 @@ class LifeTests(unittest.TestCase):
         self.boundary._LEDGER_FALLBACK.update({"offset": 0, "size": 0, "identity": None})
         with self.assertRaisesRegex(RuntimeError, "partial"):
             self.boundary.read_ledger(0, 16, 1024)
+
+
+class RichTextRenderTests(unittest.TestCase):
+    def test_auto_detection_positive_and_negative_cases(self):
+        positives = [
+            ("markdown", "# Heading 1\nBody"),
+            ("markdown", "#### Heading 4\nBody"),
+            ("markdown", "---\nSection"),
+            ("markdown", "| A | B |\n| - | - |\n| 1 | 2 |"),
+            ("markdown", "- [x] Done\n- [ ] Todo"),
+            ("markdown", "Highlight ==important== text"),
+            ("markdown", "Inline formula $x^2 + y^2 = z^2$"),
+            ("markdown", "Block formula:\n$$E = mc^2$$"),
+            ("markdown", "```math\n\\int_0^1 x^2 dx\n```"),
+            ("markdown", "<details><summary>More</summary>\nHidden\n</details>"),
+            ("markdown", "<blockquote expandable>Long quote</blockquote>"),
+            ("markdown", "H<sub>2</sub>O and x<sup>2</sup> and <mark>note</mark>"),
+            ("markdown", "Footnote[^1]\n\n[^1]: Source"),
+            ("markdown", "> outer\n> > nested"),
+            ("markdown", "![pic](tg://photo?id=p1)"),
+            ("markdown", '<tg-button url="https://example.com">Open</tg-button>'),
+            ("markdown", "a " * 2500),
+            ("html", "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>"),
+            ("html", "<h2>Title</h2><p>Body</p>"),
+            ("html", "<details><summary>S</summary>Body</details>"),
+            ("text", "x" * 4500),
+        ]
+        for fmt, sample in positives:
+            with self.subTest(fmt=fmt, sample=sample[:40]):
+                self.assertTrue(render.needs_rich_message(sample, fmt, 4096))
+
+        # Draft-only <tg-thinking> triggers only when allow_draft_tags=True.
+        self.assertFalse(render.needs_rich_message("<tg-thinking>step</tg-thinking>", "markdown", 4096, allow_draft_tags=False))
+        self.assertTrue(render.needs_rich_message("<tg-thinking>step</tg-thinking>", "markdown", 4096, allow_draft_tags=True))
+
+        negatives = [
+            ("markdown", "Simple **bold**, _italic_, ~~strike~~, ||spoiler||, `code`, [link](https://example.com)."),
+            ("markdown", "Price is $5 or $10 and total $1,200 today."),
+            ("markdown", "- bullet one\n- bullet two\n1. step one"),
+            ("markdown", "> single quote line"),
+            ("markdown", "Inline code `| a | b |` and `$x^2$` and `<sub>2</sub>`."),
+            ("markdown", "```md\n# Heading inside code\n| A | B |\n| - | - |\n| 1 | 2 |\n```"),
+            ("html", "<b>bold</b> and <i>italic</i> and <a href=\"https://example.com\">link</a>"),
+            ("text", "Short plain message."),
+        ]
+        for fmt, sample in negatives:
+            with self.subTest(fmt=fmt, sample=sample[:40]):
+                self.assertFalse(render.needs_rich_message(sample, fmt, 4096))
+
+    def test_rich_html_validation_normalization_and_limits(self):
+        # Spoiler span normalization + unsupported named entity replacement.
+        raw = '<h1>Title</h1><p><span class="tg-spoiler">secret</span> &rarr; H<sub>2</sub>O &mdash; &#128512;</p>'
+        out = render.prepare_rich_messages(text=raw, text_format="html")[0]["html"]
+        self.assertIn("<tg-spoiler>secret</tg-spoiler>", out)
+        self.assertNotIn("tg-spoiler\"", out)
+        self.assertIn("→", out)
+        self.assertIn("&mdash;", out)
+        self.assertIn("&#128512;", out)
+
+        # Full Bot API 10.5 Rich HTML tags pass validation.
+        full_html = (
+            '<a name="top"></a><h1>H1</h1><h4>H4</h4><hr>'
+            '<table bordered striped compact><tr><th align="left" colspan="2">Hdr</th></tr>'
+            '<tr><td><mark>M</mark></td><td><tg-math>x^2</tg-math></td></tr></table>'
+            '<details open><summary>More</summary><blockquote expandable>Inner</blockquote></details>'
+            '<figure><img src="tg://photo?id=p1" alt="Chart"><figcaption>Cap</figcaption></figure>'
+            '<tg-button type="url" url="https://example.com" style="primary">Go</tg-button>'
+            '<tg-emoji emoji-id="5368324170671202286">👍</tg-emoji>'
+            '<tg-time unix="1730000000" format="wDT">now</tg-time>'
+            '<a href="#top">Back</a><footer>Foot</footer>'
+        )
+        validated = render.prepare_rich_messages(text=full_html, text_format="html")
+        self.assertEqual(len(validated), 1)
+
+        # Reject > 20 table columns, unknown tags, unclosed tags, and <tg-thinking> outside drafts.
+        too_wide = "<table><tr>" + "".join(f"<th>c{i}</th>" for i in range(21)) + "</tr></table>"
+        with self.assertRaisesRegex(ValueError, "20"):
+            render.prepare_rich_messages(text=too_wide, text_format="html")
+        with self.assertRaisesRegex(ValueError, "script"):
+            render.prepare_rich_messages(text="<script>alert(1)</script>", text_format="html")
+        with self.assertRaisesRegex(ValueError, "unclosed|open"):
+            render.prepare_rich_messages(text="<table><tr><td>open", text_format="html")
+        with self.assertRaisesRegex(ValueError, "tg-thinking"):
+            render.prepare_rich_messages(text="<tg-thinking>hmm</tg-thinking>", text_format="html", allow_draft=False)
+        self.assertEqual(len(render.prepare_rich_messages(text="<tg-thinking>hmm</tg-thinking>", text_format="html", allow_draft=True)), 1)
+
+    def test_rich_markdown_normalization_and_structure_preserving_chunking(self):
+        # Escapes generic brackets outside code while preserving valid tags and code spans.
+        norm = render.normalize_rich_markdown("Use Vec<String> and `Map<K, V>` and <details><summary>S</summary>x</details> and <https://example.com>")
+        self.assertIn("Vec&lt;String&gt;", norm)
+        self.assertIn("`Map<K, V>`", norm)
+        self.assertIn("<details><summary>S</summary>x</details>", norm)
+        self.assertIn("<https://example.com>", norm)
+
+        # Giant GFM table (> 32,768 chars) splits cleanly repeating header & separator in every chunk.
+        header = "| ID | Payload | Notes |\n| --- | --- | ---: |\n"
+        rows = "\n".join(f"| {i:04d} | {'data_' * 18}{i} | ok |" for i in range(420))
+        chunks = render.prepare_rich_messages(text=header + rows, text_format="markdown")
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            md = chunk["markdown"]
+            self.assertLessEqual(len(md), render.RICH_MAX_CHARS)
+            self.assertIn("| ID | Payload | Notes |", md)
+            self.assertIn("| --- | --- | ---: |", md)
+        combined = "\n".join(c["markdown"] for c in chunks)
+        self.assertIn("| 0000 |", combined)
+        self.assertIn("| 0419 |", combined)
+
+        # Giant fenced code block (> 32,768 chars) re-opens and re-closes with language.
+        big_code = "```python\n" + "\n".join(f"x_{i} = {'value' * 16}  # line {i}" for i in range(450)) + "\n```"
+        code_chunks = render.prepare_rich_messages(text=big_code, text_format="markdown")
+        self.assertGreaterEqual(len(code_chunks), 2)
+        for chunk in code_chunks:
+            md = chunk["markdown"]
+            self.assertLessEqual(len(md), render.RICH_MAX_CHARS)
+            self.assertTrue(md.startswith("```python\n"))
+            self.assertTrue(md.endswith("\n```"))
+
+        # Giant HTML table (> 32,768 chars) repeats header row across chunks and stays valid HTML.
+        html_table = "<table><tr><th>K</th><th>V</th></tr>" + "".join(f"<tr><td>{i}</td><td>{'x' * 90}</td></tr>" for i in range(420)) + "</table>"
+        html_chunks = render.prepare_rich_messages(text=html_table, text_format="html")
+        self.assertGreaterEqual(len(html_chunks), 2)
+        for chunk in html_chunks:
+            self.assertLessEqual(len(chunk["html"]), render.RICH_MAX_CHARS)
+            self.assertIn("<th>K</th>", chunk["html"])
+            render.validate_rich_html(chunk["html"])
+
+    def test_structured_blocks_all_bot_api_10_5_types_and_limits(self):
+        rich_text_samples = [
+            "plain",
+            {"type": "bold", "text": "b"},
+            {"type": "italic", "text": "i"},
+            {"type": "underline", "text": "u"},
+            {"type": "strikethrough", "text": "s"},
+            {"type": "spoiler", "text": "sp"},
+            {"type": "code", "text": "c"},
+            {"type": "subscript", "text": "2"},
+            {"type": "superscript", "text": "3"},
+            {"type": "marked", "text": "m"},
+            {"type": "url", "text": "lnk", "url": "https://example.com"},
+            {"type": "anchor", "name": "top"},
+            {"type": "anchor_link", "text": "top", "anchor_name": "top"},
+            {"type": "reference", "name": "fn1", "text": "Note 1"},
+            {"type": "reference_link", "text": "1", "reference_name": "fn1"},
+            {"type": "custom_emoji", "alternative_text": "👍", "custom_emoji_id": "5368324170671202286"},
+            {"type": "date_time", "text": "now", "unix_time": 1730000000, "date_time_format": "wDT"},
+            {"type": "mathematical_expression", "expression": "x^2"},
+            {"type": "ton_address", "text": "EQD123", "address": "EQD123"},
+            {"type": "button", "button": {"text": "Go", "url": "https://example.com", "style": "primary"}},
+        ]
+        all_blocks = [
+            {"type": "anchor", "name": "sec1"},
+            {"type": "heading", "size": 1, "text": "Title"},
+            {"type": "paragraph", "text": rich_text_samples},
+            {"type": "mathematical_expression", "expression": "E = mc^2"},
+            {
+                "type": "list",
+                "items": [
+                    {"value": 1, "type": "1", "blocks": [{"type": "paragraph", "text": "item"}]},
+                    {"has_checkbox": True, "is_checked": True, "blocks": [{"type": "paragraph", "text": "done"}]},
+                ],
+            },
+            {"type": "blockquote", "blocks": [{"type": "paragraph", "text": "quote"}], "credit": "author"},
+            {"type": "expandable_blockquote", "blocks": [{"type": "paragraph", "text": "folded"}]},
+            {"type": "pullquote", "text": "pull", "credit": "speaker"},
+            {"type": "pre", "text": "print(1)", "language": "python"},
+            {"type": "details", "summary": "Details", "blocks": [{"type": "paragraph", "text": "body"}], "is_open": True},
+            {"type": "divider"},
+            {"type": "table", "is_bordered": True, "is_striped": True, "is_compact": True, "cells": [[{"is_header": True, "text": "A"}]]},
+            {"type": "buttons", "buttons": [{"text": "Yes", "callback_data": "yes", "style": "success"}]},
+            {"type": "photo", "photo": {"type": "photo", "media": "file_photo_1"}},
+            {"type": "video", "video": {"type": "video", "media": "file_video_1"}},
+            {"type": "animation", "animation": {"type": "animation", "media": "file_anim_1"}},
+            {"type": "audio", "audio": {"type": "audio", "media": "file_audio_1"}},
+            {"type": "voice_note", "voice_note": {"type": "voice_note", "media": "file_voice_1"}},
+            {"type": "document", "document": {"type": "document", "media": "file_doc_1"}},
+            {"type": "collage", "blocks": [{"type": "photo", "photo": {"type": "photo", "media": "p1"}}, {"type": "photo", "photo": {"type": "photo", "media": "p2"}}]},
+            {"type": "slideshow", "blocks": [{"type": "photo", "photo": {"type": "photo", "media": "s1"}}, {"type": "photo", "photo": {"type": "photo", "media": "s2"}}]},
+            {"type": "map", "location": {"latitude": 51.5074, "longitude": -0.1278}, "zoom": 12, "width": 600, "height": 400},
+            {"type": "footer", "text": "Footer"},
+        ]
+        msgs = render.prepare_rich_messages(blocks=all_blocks)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(len(msgs[0]["blocks"]), len(all_blocks))
+
+        # Draft-only thinking block rejected in regular send, accepted in draft.
+        with self.assertRaisesRegex(ValueError, r"(?i)draft"):
+            render.prepare_rich_messages(blocks=[{"type": "thinking", "text": "step"}], allow_draft=False)
+        self.assertEqual(len(render.prepare_rich_messages(blocks=[{"type": "thinking", "text": "step"}], allow_draft=True)), 1)
+
+        # Output-only RichBlockListItem.label is rejected on InputRichBlockListItem.
+        with self.assertRaisesRegex(ValueError, r"label"):
+            render.prepare_rich_messages(
+                blocks=[{"type": "list", "items": [{"label": "1.", "blocks": [{"type": "paragraph", "text": "x"}]}]}]
+            )
+
+        # Rejects > 8 buttons per row, map width+height > 10000, > 20 table cols.
+        with self.assertRaisesRegex(ValueError, "8"):
+            render.prepare_rich_messages(blocks=[{"type": "buttons", "buttons": [{"text": f"B{i}", "callback_data": f"b{i}"} for i in range(9)]}])
+        with self.assertRaisesRegex(ValueError, "10000"):
+            render.prepare_rich_messages(blocks=[{"type": "map", "location": {"latitude": 0, "longitude": 0}, "zoom": 5, "width": 6000, "height": 5000}])
+        with self.assertRaisesRegex(ValueError, "20"):
+            render.prepare_rich_messages(blocks=[{"type": "table", "cells": [[{"text": str(i)} for i in range(21)]]}])
+
+        # Block chunking splits > 460 blocks across multiple InputRichMessage payloads.
+        many_blocks = [{"type": "paragraph", "text": f"Line {i}"} for i in range(520)]
+        chunked = render.prepare_rich_messages(blocks=many_blocks)
+        self.assertEqual(len(chunked), 2)
+        self.assertEqual(sum(len(m["blocks"]) for m in chunked), 520)
 
 
 if __name__ == "__main__":

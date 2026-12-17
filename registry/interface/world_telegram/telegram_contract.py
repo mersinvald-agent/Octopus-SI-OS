@@ -7,7 +7,13 @@ import re
 from datetime import datetime, timezone
 
 from octopus_content_hash import octopus_content_hash
+from telegram_render import RICH_MAX_DEPTH
+from telegram_render import RICH_MAX_MEDIA
+from telegram_render import RICH_MEDIA_ID_RE
+from telegram_render import rich_message_to_text
+from telegram_render import rich_text_to_plain
 from telegram_render import safe_link_url
+from telegram_render import validate_rich_blocks
 
 
 TOKEN_RE = re.compile(r"^[0-9]{1,20}:[A-Za-z0-9_-]{20,128}$")
@@ -33,7 +39,13 @@ MEDIA_FIELDS = (
     ("sticker", ".webp", "image/webp"),
 )
 ENVIRONMENT_KEYS = ("bot_token_env", "allowed_user_ids_env", "home_chat_env")
-HANDLERS = {"message.send", "message.edit", "message.delete", "reaction.set", "file.send", "chat.action", "bot_api"}
+HANDLERS = {"message.send", "message.edit", "message.draft", "message.delete", "reaction.set", "file.send", "chat.action", "bot_api"}
+RICH_MEDIA_KINDS = {"animation", "audio", "document", "photo", "video", "voice_note"}
+RICH_MEDIA_PASSTHROUGH_KEYS = {
+    "has_spoiler", "show_caption_above_media", "width", "height", "duration",
+    "supports_streaming", "performer", "title", "disable_content_type_detection",
+    "start_timestamp",
+}
 
 
 def require_object(value, name):
@@ -469,6 +481,8 @@ def message_body(message):
     if isinstance(message.get("caption"), str):
         entities = message.get("caption_entities")
         return message["caption"], [entity for entity in entities if isinstance(entity, dict)] if isinstance(entities, list) else []
+    if isinstance(message.get("rich_message"), dict):
+        return rich_message_to_text(message["rich_message"])
     return "", []
 
 
@@ -610,28 +624,69 @@ def message_address(config, access, bot, message):
 
 def media_items(message, max_bytes):
     items = []
-    photos = message.get("photo")
-    if isinstance(photos, list):
-        sizes = [size for size in photos if isinstance(size, dict) and isinstance(size.get("file_id"), str)]
-        fitting = [size for size in sizes if isinstance(size.get("file_size"), int) and size["file_size"] <= max_bytes]
-        number = lambda value: value if isinstance(value, int) and not isinstance(value, bool) else 0
-        if sizes:
-            chosen = max(fitting or sizes, key=lambda size: (number(size.get("width")) * number(size.get("height")), number(size.get("file_size"))))
-            items.append({"kind": "photo", "blob": chosen, "suffix": ".jpg", "mime_type": "image/jpeg"})
-    seen = {item["blob"].get("file_unique_id") for item in items}
-    for field, suffix, mime_type in MEDIA_FIELDS:
-        blob = message.get(field)
+    seen = set()
+
+    def collect_photo(photos):
+        if isinstance(photos, list):
+            sizes = [size for size in photos if isinstance(size, dict) and isinstance(size.get("file_id"), str)]
+            fitting = [size for size in sizes if isinstance(size.get("file_size"), int) and size["file_size"] <= max_bytes]
+            number = lambda value: value if isinstance(value, int) and not isinstance(value, bool) else 0
+            if sizes:
+                chosen = max(fitting or sizes, key=lambda size: (number(size.get("width")) * number(size.get("height")), number(size.get("file_size"))))
+                unique = chosen.get("file_unique_id")
+                if unique is None or unique not in seen:
+                    if unique is not None:
+                        seen.add(unique)
+                    items.append({"kind": "photo", "blob": chosen, "suffix": ".jpg", "mime_type": "image/jpeg"})
+
+    def collect_blob(kind, blob, suffix, mime_type):
         if not isinstance(blob, dict) or not isinstance(blob.get("file_id"), str):
-            continue
+            return
         unique = blob.get("file_unique_id")
         if unique is not None and unique in seen:
-            continue
-        seen.add(unique)
-        if field == "sticker" and blob.get("is_animated") is True:
+            return
+        if unique is not None:
+            seen.add(unique)
+        if kind == "sticker" and blob.get("is_animated") is True:
             suffix, mime_type = ".tgs", "application/x-tgsticker"
-        elif field == "sticker" and blob.get("is_video") is True:
+        elif kind == "sticker" and blob.get("is_video") is True:
             suffix, mime_type = ".webm", "video/webm"
-        items.append({"kind": field, "blob": blob, "suffix": suffix, "mime_type": blob.get("mime_type") if isinstance(blob.get("mime_type"), str) else mime_type})
+        items.append({"kind": kind, "blob": blob, "suffix": suffix, "mime_type": blob.get("mime_type") if isinstance(blob.get("mime_type"), str) else mime_type})
+
+    collect_photo(message.get("photo"))
+    for field, suffix, mime_type in MEDIA_FIELDS:
+        collect_blob(field, message.get(field), suffix, mime_type)
+
+    rich = message.get("rich_message")
+    if isinstance(rich, dict) and isinstance(rich.get("blocks"), list):
+        rich_map = {
+            "animation": ("animation", ".mp4", "video/mp4"),
+            "video": ("video", ".mp4", "video/mp4"),
+            "voice_note": ("voice", ".ogg", "audio/ogg"),
+            "audio": ("audio", ".mp3", "audio/mpeg"),
+            "document": ("document", ".bin", "application/octet-stream"),
+        }
+
+        def walk_blocks(blocks, depth=0):
+            if depth > RICH_MAX_DEPTH + 4 or not isinstance(blocks, list):
+                return
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "photo":
+                    collect_photo(block.get("photo"))
+                elif btype in rich_map:
+                    kind, suffix, mime_type = rich_map[btype]
+                    collect_blob(kind, block.get(btype), suffix, mime_type)
+                if isinstance(block.get("blocks"), list):
+                    walk_blocks(block["blocks"], depth + 1)
+                if isinstance(block.get("items"), list):
+                    for item in block["items"]:
+                        if isinstance(item, dict) and isinstance(item.get("blocks"), list):
+                            walk_blocks(item["blocks"], depth + 1)
+
+        walk_blocks(rich["blocks"])
     return items
 
 
@@ -699,8 +754,12 @@ def message_content(message, bot, files, config):
             view["file_kinds"] = kinds
         content["reply_to"] = view
     quote = message.get("quote")
-    if isinstance(quote, dict) and isinstance(quote.get("text"), str) and quote["text"]:
-        content["quote"] = quote["text"]
+    if isinstance(quote, dict):
+        quote_text = quote.get("text") if isinstance(quote.get("text"), str) and quote["text"] else ""
+        if not quote_text and isinstance(quote.get("rich_texts"), list):
+            quote_text = rich_text_to_plain(quote["rich_texts"]).strip()
+        if quote_text:
+            content["quote"] = quote_text
     origin = forward_origin(message.get("forward_origin"))
     if origin:
         content["forwarded_from"] = origin
@@ -820,6 +879,78 @@ def validate_handlers(catalog):
     return catalog
 
 
+def _require_plain_filename(value, name):
+    filename = require_string(value, name, maximum=255)
+    if "/" in filename or "\\" in filename or filename in {".", ".."} or any(ord(character) < 32 for character in filename):
+        raise ValueError(f"{name} must be a plain file name")
+    return filename
+
+
+def validate_rich_media(entries):
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Telegram media must be a non-empty array")
+    if len(entries) > RICH_MAX_MEDIA:
+        raise ValueError(f"Telegram media exceeds {RICH_MAX_MEDIA} attachments")
+    seen_ids = set()
+    normalized = []
+    for index, entry in enumerate(entries):
+        path = f"Telegram media[{index}]"
+        entry = require_object(entry, path)
+        media_id = require_string(entry.get("id"), f"{path}.id", maximum=64)
+        if not RICH_MEDIA_ID_RE.fullmatch(media_id):
+            raise ValueError(f"{path}.id must contain only A-Z, a-z, 0-9, _ and - (1..64 chars)")
+        if media_id in seen_ids:
+            raise ValueError(f"{path}.id repeats {media_id!r}")
+        seen_ids.add(media_id)
+        if "media" in entry:
+            require_keys(entry, {"id", "media"}, set(), path)
+            media_obj = require_object(entry["media"], f"{path}.media")
+            mtype = media_obj.get("type")
+            if mtype not in RICH_MEDIA_KINDS:
+                raise ValueError(f"{path}.media.type must be one of {', '.join(sorted(RICH_MEDIA_KINDS))}")
+            if "blob_id" in media_obj:
+                if not isinstance(media_obj["blob_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", media_obj["blob_id"]):
+                    raise ValueError(f"{path}.media.blob_id must be a 64-character hex blob id")
+                _require_plain_filename(media_obj.get("filename"), f"{path}.media.filename")
+            else:
+                ref = require_string(media_obj.get("media"), f"{path}.media.media", maximum=2048)
+                if ref.startswith("http://") or ref.startswith("https://"):
+                    if safe_link_url(ref) is None:
+                        raise ValueError(f"{path}.media.media URL is invalid")
+            normalized.append({"id": media_id, "media": dict(media_obj)})
+        else:
+            allowed = {"id", "kind", "blob_id", "filename", "file_id", "url"} | RICH_MEDIA_PASSTHROUGH_KEYS
+            require_keys(entry, {"id", "kind"}, allowed - {"id", "kind"}, path)
+            kind = entry["kind"]
+            if kind not in RICH_MEDIA_KINDS:
+                raise ValueError(f"{path}.kind must be one of {', '.join(sorted(RICH_MEDIA_KINDS))}")
+            sources = [key for key in ("blob_id", "file_id", "url") if key in entry]
+            if len(sources) != 1:
+                raise ValueError(f"{path} needs exactly one of blob_id, file_id or url")
+            media_obj = {"type": kind}
+            for extra in RICH_MEDIA_PASSTHROUGH_KEYS:
+                if extra in entry:
+                    media_obj[extra] = entry[extra]
+            if "blob_id" in entry:
+                if not isinstance(entry["blob_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["blob_id"]):
+                    raise ValueError(f"{path}.blob_id must be a 64-character hex blob id")
+                media_obj["blob_id"] = entry["blob_id"]
+                media_obj["filename"] = _require_plain_filename(entry.get("filename"), f"{path}.filename")
+            elif "file_id" in entry:
+                if "filename" in entry:
+                    raise ValueError(f"{path} takes filename only with blob_id")
+                media_obj["media"] = require_string(entry["file_id"], f"{path}.file_id", maximum=256)
+            else:
+                if "filename" in entry:
+                    raise ValueError(f"{path} takes filename only with blob_id")
+                url = safe_link_url(entry["url"])
+                if url is None or not (url.startswith("http://") or url.startswith("https://")):
+                    raise ValueError(f"{path}.url must be an http or https URL")
+                media_obj["media"] = url
+            normalized.append({"id": media_id, "media": media_obj})
+    return normalized
+
+
 def validate_args(handler, args, config):
     for key in ("chat_id", "from_chat_id"):
         if key in args:
@@ -832,17 +963,43 @@ def validate_args(handler, args, config):
             require_text(args[key], f"Telegram {key}", outbound["max_text_chars"])
     if "buttons" in args:
         args["buttons"] = validate_buttons(args["buttons"], config)
-    if handler == "message.edit" and "text" not in args and "buttons" not in args:
-        raise ValueError("Telegram edit_message needs text, buttons or both")
+    if handler in {"message.send", "message.edit", "message.draft"}:
+        if "rich" in args:
+            rich_val = args["rich"]
+            if rich_val != "auto" and not isinstance(rich_val, bool):
+                raise ValueError('Telegram rich must be "auto", true or false')
+        for flag in ("is_rtl", "skip_entity_detection", "protect_content", "can_stop", "keep_on_stop"):
+            if flag in args:
+                require_bool(args[flag], f"Telegram {flag}")
+        if "text" in args and "blocks" in args:
+            raise ValueError("Telegram message cannot specify both text and blocks")
+        if "blocks" in args:
+            args["blocks"], _ = validate_rich_blocks(args["blocks"], allow_draft_blocks=(handler == "message.draft"))
+        if "media" in args:
+            if handler == "message.draft":
+                raise ValueError("Telegram send_draft does not support media uploads")
+            if "blocks" in args:
+                raise ValueError("Telegram media array is only used with markdown or html text, not blocks")
+            if args.get("format", "markdown") == "text":
+                raise ValueError("Telegram media array requires markdown or html format")
+            args["media"] = validate_rich_media(args["media"])
+        if args.get("rich") is False and any(key in args for key in ("blocks", "media", "is_rtl", "skip_entity_detection")):
+            raise ValueError("Telegram rich-only options (blocks, media, is_rtl, skip_entity_detection) cannot be used with rich=false")
+        if handler == "message.send" and "text" not in args and "blocks" not in args:
+            raise ValueError("Telegram send_message needs text or blocks")
+        if handler == "message.edit" and "text" not in args and "blocks" not in args and "buttons" not in args:
+            raise ValueError("Telegram edit_message needs text, blocks, buttons or both")
+        if handler == "message.draft":
+            require_int(args.get("draft_id"), "Telegram draft_id", 1, MAX_ID)
+            if "text" not in args and "blocks" not in args:
+                raise ValueError("Telegram send_draft needs text or blocks")
     if handler == "chat.action":
         args.setdefault("action", "typing")
     if handler == "file.send":
         if ("blob_id" in args) == ("file_id" in args):
             raise ValueError("Telegram send_file needs exactly one of blob_id or file_id")
         if "blob_id" in args:
-            filename = require_string(args.get("filename"), "Telegram send_file filename", maximum=255)
-            if "/" in filename or "\\" in filename or filename in {".", ".."} or any(ord(character) < 32 for character in filename):
-                raise ValueError("Telegram send_file filename must be a plain file name")
+            _require_plain_filename(args.get("filename"), "Telegram send_file filename")
         elif "filename" in args:
             raise ValueError("Telegram send_file takes filename only with blob_id")
         if args.setdefault("kind", "document") not in FILE_KINDS:
