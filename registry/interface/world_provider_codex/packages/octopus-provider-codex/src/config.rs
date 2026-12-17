@@ -118,6 +118,8 @@ pub struct CodexInstanceConfig {
     pub connect_on_ready: bool,
     #[serde(default)]
     pub idle_disconnect_ms: Option<u64>,
+    #[serde(default)]
+    pub life_idle_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -129,6 +131,7 @@ pub enum InstanceConfigError {
     EmptyHomeEnv,
     UnsupportedHomeEnv(String),
     EmptyIsolatedCwd,
+    InvalidLifeIdle,
     ZeroIdleDisconnect,
     ReadyTransportMayNotExpire,
 }
@@ -167,6 +170,10 @@ impl std::fmt::Display for InstanceConfigError {
                 "codex instance config `{RESIDUAL_AMBIENT_SPAWN_KEY}.isolated_cwd` must be a \
                  non-empty path"
             ),
+            Self::InvalidLifeIdle => write!(
+                f,
+                "spawn.life_idle_ms must be between 120000 and 3600000 for a sleepable life"
+            ),
             Self::ZeroIdleDisconnect => write!(
                 f,
                 "codex instance config `{RESIDUAL_AMBIENT_SPAWN_KEY}.idle_disconnect_ms` must be positive"
@@ -191,6 +198,7 @@ impl std::error::Error for InstanceConfigError {
             | Self::EmptyHomeEnv
             | Self::UnsupportedHomeEnv(_)
             | Self::EmptyIsolatedCwd
+            | Self::InvalidLifeIdle
             | Self::ZeroIdleDisconnect
             | Self::ReadyTransportMayNotExpire => None,
         }
@@ -243,6 +251,12 @@ impl CodexInstanceConfig {
         if matches!(self.isolated_cwd.as_deref(), Some(s) if s.trim().is_empty()) {
             return Err(InstanceConfigError::EmptyIsolatedCwd);
         }
+        if self
+            .life_idle_ms
+            .is_some_and(|ms| self.connect_on_ready || !(120_000..=3_600_000).contains(&ms))
+        {
+            return Err(InstanceConfigError::InvalidLifeIdle);
+        }
         if self.idle_disconnect_ms == Some(0) {
             return Err(InstanceConfigError::ZeroIdleDisconnect);
         }
@@ -294,6 +308,10 @@ impl CodexInstanceConfig {
 
     pub fn connect_on_ready(&self) -> bool {
         self.connect_on_ready
+    }
+
+    pub fn life_idle(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.life_idle_ms.unwrap_or(120_000))
     }
 
     pub fn idle_disconnect(&self) -> Option<std::time::Duration> {
@@ -1919,6 +1937,27 @@ mod tests {
             transport: None,
             supported_reasoning_efforts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn process_residency_is_bounded_and_independent_of_driver_expiry() {
+        use std::time::Duration;
+        let read =
+            |value| CodexInstanceConfig::from_driver_config(Some(&driver_config_with_spawn(value)));
+        assert_eq!(
+            CodexInstanceConfig::default().life_idle(),
+            Duration::from_secs(120)
+        );
+        let config =
+            read(serde_json::json!({"idle_disconnect_ms":300000, "life_idle_ms":1800000})).unwrap();
+        assert_eq!(config.idle_disconnect(), Some(Duration::from_secs(300)));
+        assert_eq!(config.life_idle(), Duration::from_secs(1800));
+        for value in [0, 119999, 3600001, u64::MAX] {
+            assert!(read(serde_json::json!({"life_idle_ms":value})).is_err());
+        }
+        assert!(
+            read(serde_json::json!({"life_idle_ms":1800000, "connect_on_ready":true})).is_err()
+        );
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub(crate) async fn codex_life(
     let instance_config =
         CodexInstanceConfig::from_descriptor(&descriptor).map_err(|error| error.to_string())?;
     let idle_disconnect = instance_config.idle_disconnect();
+    let life_idle = instance_config.life_idle();
     let keep_ready_connected = instance_config.connect_on_ready();
     if keep_ready_connected
         && matches!(
@@ -348,7 +349,7 @@ pub(crate) async fn codex_life(
                                 .map(|idle| tokio::time::Instant::now() + idle);
                         }
                     }
-                    _ = tokio::time::sleep_until(last_work + IDLE_BEFORE_SLEEP), if !keep_ready_connected => {
+                    _ = tokio::time::sleep_until(last_work + life_idle), if !keep_ready_connected => {
                         if provider_may_sleep(&ctx, &deferred_turns, &active_controls, &mut driver).await? {
                             control_task.abort();
                             let _ = control_task.await;
@@ -376,7 +377,7 @@ pub(crate) async fn codex_life(
                         return Ok(());
                     }
                     _ = late_call_arrival(&mut late_arrivals) => {}
-                    _ = tokio::time::sleep_until(last_work + IDLE_BEFORE_SLEEP), if !keep_ready_connected => {
+                    _ = tokio::time::sleep_until(last_work + life_idle), if !keep_ready_connected => {
                         if provider_may_sleep(&ctx, &deferred_turns, &active_controls, &mut driver).await? {
                             control_task.abort();
                             let _ = control_task.await;
