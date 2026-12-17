@@ -63,7 +63,9 @@ from telegram_wire import BotApi
 from telegram_wire import TelegramWireError
 
 # Avoid reading /etc/mime.types (denied under AppArmor sandboxes) while keeping
-# Python's built-in MIME extension table intact.
+# Python's built-in MIME extension table intact. In Python 3.12+, mimetypes.init([])
+# still prepends mimetypes.knownfiles unless knownfiles is cleared first.
+mimetypes.knownfiles = []
 mimetypes.init([])
 _MIME_TYPES = mimetypes.MimeTypes(filenames=())
 

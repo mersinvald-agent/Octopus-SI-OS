@@ -775,7 +775,15 @@ class LifeTests(unittest.TestCase):
             ("document", "report.pdf", b"%PDF-1.7\nbody", "application/pdf"),
             ("document", "data.octopusunknownext", b"raw-bytes", "application/octet-stream"),
         ]
-        with mock.patch.object(builtins, "open", side_effect=guarded_open), mock.patch.object(mimetypes, "inited", False):
+        with (
+            mock.patch.object(builtins, "open", side_effect=guarded_open),
+            mock.patch.object(mimetypes, "inited", False),
+            mock.patch.object(mimetypes, "_db", None),
+            mock.patch.object(mimetypes, "knownfiles", ["/etc/mime.types"]),
+        ):
+            import importlib
+            import telegram_life as _tl
+            importlib.reload(_tl)
             for seq, (kind, filename, payload, expected_mime) in enumerate(samples, start=150):
                 blob_id = octopus_content_hash(payload)
                 (Path(os.environ["OCTOPUS_BLOBS_DIR"]) / blob_id).write_bytes(payload)
