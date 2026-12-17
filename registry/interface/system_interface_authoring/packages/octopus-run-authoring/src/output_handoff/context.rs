@@ -422,7 +422,7 @@ impl ProviderOutputHandoff {
                 format!("provider recovered context payload cannot be read: {error}")
             })?;
             if self.session_snapshot_labels.contains(&item.artifact_label) {
-                let _snapshot_scope = self.session.replay.enter();
+                let _snapshot_scope = self.session.snapshot_scope()?;
                 let mut recovered = resolve_session_snapshot_chain(
                     &self.ctx.blobs_dir,
                     self.ctx.required_host_io_limits()?,

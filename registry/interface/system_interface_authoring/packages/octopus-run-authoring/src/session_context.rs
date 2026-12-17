@@ -1,4 +1,5 @@
 pub(crate) mod resident;
+pub(crate) mod parents;
 mod equality;
 mod prefix;
 use super::*;
@@ -524,12 +525,26 @@ pub fn resolve_session_snapshot_chain(
     )?;
     let mut seen = BTreeSet::from([artifact_ref_key(head)]);
     let mut parent = carrier.snapshot.parent;
+    let window = parents::Window::current(blobs_dir, limits, session_snapshot_labels, provider)?;
     let mut reverse = Vec::new();
+    let mut refs = Vec::new();
+    let mut prefix = None;
+    let mut cost = 0usize;
     while let Some(artifact) = parent {
         if !seen.insert(artifact_ref_key(&artifact)) {
             return Err(format!("session snapshot '{}' contains a parent cycle", head.id.as_str()));
         }
+        if let Some(hit) = window.as_ref().and_then(|w| w.parent(&artifact)) {
+            if hit.refs.iter().skip(1).any(|a| seen.contains(&artifact_ref_key(a))) {
+                return Err("cached snapshot prefix creates a parent cycle".into());
+            }
+            cost = cost.saturating_add(hit.cost);
+            prefix = Some(hit);
+            break;
+        }
+        if window.is_some() { refs.push(artifact.clone()); }
         let (manifest, payload) = read_pinned_artifact_from_cache(blobs_dir, limits, &artifact)?;
+        cost = cost.saturating_add(payload.len().saturating_mul(12));
         let delta = ledger_rows::replay::ancestor(
             &artifact, &payload, &manifest.label, session_snapshot_labels, provider,
         )?;
@@ -546,6 +561,10 @@ pub fn resolve_session_snapshot_chain(
         .ok_or("session context length overflow")?, |n, delta| {
         n.checked_add(delta.artifacts.len()).ok_or("session context length overflow")
     })?;
+    if let Some(hit) = prefix {
+        resolved.artifacts.try_reserve_exact(hit.entries.len()).map_err(|_| "cannot reserve verified parent context")?;
+        resolved.artifacts.extend_from_slice(&hit.entries);
+    }
     resolved.artifacts.try_reserve_exact(capacity)
         .map_err(|_| "cannot reserve resolved session context")?;
     for delta in reverse.into_iter().rev() {
@@ -554,6 +573,7 @@ pub fn resolve_session_snapshot_chain(
             Err(shared) => resolved.artifacts.extend(shared.artifacts.iter().cloned()),
         }
     }
+    let count = resolved.artifacts.len();
     resolved.artifacts.extend(carrier.snapshot.artifacts);
     resolved.artifacts.push(SessionContextArtifact {
         label: carrier.label,
@@ -562,6 +582,12 @@ pub fn resolve_session_snapshot_chain(
         source_movement_seq: head_movement_seq,
     });
     validate_resolved_session_context(&resolved, head.id.as_str(), provider)?;
+    if let Some(window) = &window {
+        if !refs.is_empty() {
+            if let Some(hit) = prefix { refs.extend_from_slice(&hit.refs); }
+            window.save(refs, &resolved.artifacts[..count], cost)?;
+        }
+    }
     Ok(resolved.artifacts)
 }
 

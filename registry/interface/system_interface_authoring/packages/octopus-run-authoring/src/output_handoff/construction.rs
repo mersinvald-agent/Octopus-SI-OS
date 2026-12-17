@@ -426,7 +426,7 @@ impl ProviderOutputHandoff {
                 if !left { append_artifact(&mut static_context_artifacts, bound.artifact.id.clone()); }
                 continue;
             }
-            let _snapshot_scope = session.replay.enter();
+            let _snapshot_scope = session.snapshot_scope()?;
             collect_bound_context(
                 ctx,
                 &mut static_context_artifacts,
