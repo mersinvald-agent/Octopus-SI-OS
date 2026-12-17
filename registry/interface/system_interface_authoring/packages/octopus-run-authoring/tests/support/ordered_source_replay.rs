@@ -422,8 +422,15 @@ async fn exercise_interrupted_source_order(
                 let file=ctx.var_dir.join(format!("writer-history-{issued}.proof"));
                 std::fs::write(&file,b"replaced").unwrap();
                 assert!(recover().is_err());
+                let cold=ProviderHandoffSession::new(&ctx).unwrap();
+                assert!(writer_run::prepare_writer(&ctx,&cold,&attached.config).is_err());
+                assert!(cold.writer_history.lock().unwrap().is_empty());
+                assert!(writer_run::last_applied_target(&ctx,&cold,&attached.config).is_err());
+                assert!(ProviderHandoffSession::issue_writer_anchor(&ctx,&attached.config,Some(pin)).is_err());
                 std::fs::write(&file,bytes).unwrap();
-                assert!(recover().is_ok());
+                writer_run::prepare_writer(&ctx,&cold,&attached.config).unwrap();
+                assert_eq!(cold.writer_history.lock().unwrap().len(),1);
+                assert_eq!(writer_run::last_applied_target(&ctx,&cold,&attached.config).unwrap(), recover().unwrap());
             }
             let mut corrupt=bytes.clone();
             corrupt[0]^=1;

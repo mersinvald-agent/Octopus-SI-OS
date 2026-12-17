@@ -1324,6 +1324,8 @@ struct UnresolvedTarget {
 
 #[derive(Clone,Serialize,Deserialize)]
 pub(super) struct WriterHistory {
+    #[serde(skip)]
+    boot_scope: Option<ContentHash>,
     binding: WriterRunBinding,
     next_seq: u64,
     current: Vec<u8>,
@@ -1366,6 +1368,49 @@ fn history(
     with_history(ctx, cache, config, WriterHistory::clone)
 }
 
+impl RunAuthoringResultIdentity {
+    /// Only local work under the supervisor scan permit. Recovery reselects
+    /// sources and validates the handoff after Ready, including on cache misses.
+    pub fn prepare_completed_writers(
+        &self,
+        ctx: &InterfaceLiftContext,
+        session: &ProviderHandoffSession,
+    ) -> Result<(), String> {
+        session.validate_context(ctx)?;
+        for (run, source) in session.completed_source_candidates(ctx)? {
+            let prepared = self.current_writer_config(ctx, run.as_str())
+                .and_then(|config| prepare_writer(ctx, session, &config));
+            if prepared.is_err() {
+                // Don't let speculative work kill unrelated runs or consume an
+                // error. No failed state was cached. The mandatory path must
+                // still validate the pin and report any failure on its source.
+                tracing::warn!(source, "cold writer preparation deferred to source recovery");
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare_writer(
+    ctx: &InterfaceLiftContext,
+    session: &ProviderHandoffSession,
+    config: &RunAuthoringConfig,
+) -> Result<(), String> {
+    let Some(binding) = &config.writer_run else { return Ok(()) };
+    let scope = checkpoint::scope(ctx, config)?;
+    let cold = Mutex::new(BTreeMap::new());
+    with_history(ctx, &cold, config, |_| ())?;
+    let mut state = cold.into_inner().map_err(|_| "cold writer cache poisoned")?
+        .remove(&binding.run).ok_or("missing cold writer")?;
+    state.boot_scope = Some(scope);
+    let mut cache = session.writer_history.lock().map_err(|_| "writer cache poisoned")?;
+    if cache.contains_key(&binding.run) {
+        return Err("duplicate cold writer owner".into());
+    }
+    cache.insert(binding.run.clone(), state);
+    Ok(())
+}
+
 fn with_history<T>(
     ctx: &InterfaceLiftContext,
     cache: &Mutex<BTreeMap<RunId, WriterHistory>>,
@@ -1386,7 +1431,14 @@ fn fold_history<T>(
     let _phase = crate::HandoffTimer::start("writer_history");
     let mut cache = cache.lock().map_err(|_| "writer evidence cache poisoned")?;
     let mut anchored = None;
-    let mut current = match cache.remove(&binding.run) {
+    let mut saved = cache.remove(&binding.run);
+    if let Some(scope) = saved.as_mut().and_then(|state| state.boot_scope.take()) {
+        if scope != checkpoint::scope(ctx, config)? {
+            // A declaration changed between boot selection and actual recovery.
+            saved = None;
+        }
+    }
+    let mut current = match saved {
         None if capture.is_none() && ctx.scan_anchor().is_some() => {
             let (state, proof) = checkpoint::restore_anchored(ctx, config, ctx.scan_anchor().unwrap())?;
             anchored = Some(proof);
@@ -1394,6 +1446,7 @@ fn fold_history<T>(
         }
         Some(saved) => saved,
         None => WriterHistory {
+            boot_scope: None,
             binding: binding.clone(),
             next_seq: 0,
             current: binding.initial_bytes()?,

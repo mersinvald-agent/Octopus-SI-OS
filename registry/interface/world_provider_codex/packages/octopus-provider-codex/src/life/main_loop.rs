@@ -76,6 +76,10 @@ pub(crate) async fn codex_life(
     // Keep the local cold scan inside the lifecycle's bounded waking phase.
     // Later handoff recovery may await writer lives, so it follows readiness.
     handoff_session.prepare_recovery()?;
+    {
+        let _phase = octopus_run_authoring::HandoffTimer::start("boot_completed_writers");
+        authoring_result.prepare_completed_writers(&ctx, &handoff_session)?;
+    }
     drop(timer);
     ctx.signal_ready().await?;
     let timer = octopus_run_authoring::HandoffTimer::start("boot_consumed");
