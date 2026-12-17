@@ -267,7 +267,10 @@ enum UniqueArrivalCoordinate {
     Repeated,
 }
 
+mod attested_projection;
+
 struct ProviderLedgerEvidenceIndex {
+    verified: Option<(octopus_ledger::frontier::Cut,blake3::Hasher)>,
     interface: InterfaceId,
     movements_path: PathBuf,
     ledger: Arc<ledger_rows::LedgerRows>,

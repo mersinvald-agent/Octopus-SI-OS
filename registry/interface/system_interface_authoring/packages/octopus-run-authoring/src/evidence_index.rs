@@ -89,9 +89,9 @@ impl ProviderHandoffSession {
     }
 
     pub(crate) fn index(&self) -> Result<std::sync::MutexGuard<'_, ProviderLedgerEvidenceIndex>, String> {
-        self.evidence
-            .lock()
-            .map_err(|_| "provider handoff ledger index lock is poisoned".to_string())
+        let index = self.evidence.lock().map_err(|_| "provider handoff ledger index lock is poisoned".to_string())?;
+        if let Some(error) = &index.poison {return Err(error.clone());}
+        Ok(index)
     }
 
     /// POLICY.md §5: a run's place changes only through a write by another run whose
@@ -129,6 +129,7 @@ impl ProviderLedgerEvidenceIndex {
     pub(crate) fn new(interface: InterfaceId, movements_path: PathBuf, max_row_bytes: u64) -> Self {
         let retained_delivery = pending_delivery::Ledger::new(interface.clone(), movements_path.clone(), max_row_bytes);
         Self {
+            verified: None,
             interface,
             ledger: if movements_path.as_os_str().is_empty() { ledger_rows::LedgerRows::detached(&movements_path) } else { ledger_rows::LedgerRows::shared(&movements_path) },
             movements_path,
@@ -386,7 +387,7 @@ impl ProviderLedgerEvidenceIndex {
         self.note_projected(movement, None)
     }
 
-    fn note_projected(
+    pub(super) fn note_projected(
         &mut self, movement: &Movement, projected: Option<&octopus_ledger::GrantProjection>,
     ) -> Result<(), String> {
         let Some(artifact) = movement.artifact.as_ref() else {

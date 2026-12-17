@@ -75,6 +75,7 @@ pub(crate) async fn codex_life(
     let mut deferred_turns = load_deferred_provider_turns(&ctx, &descriptor)?;
     // Keep the local cold scan inside the lifecycle's bounded waking phase.
     // Later handoff recovery may await writer lives, so it follows readiness.
+    handoff_session.advance_owner_frontier(&ctx).await?;
     handoff_session.prepare_recovery()?;
     {
         let _phase = octopus_run_authoring::HandoffTimer::start("boot_completed_writers");

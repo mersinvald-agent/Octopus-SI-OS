@@ -443,7 +443,7 @@ impl ProviderOutputHandoff {
             )?;
         }
         ground_session_context_movements(&mut session_context, &session, &config.run, &config)?;
-        validate_session_context_evidence(
+        crate::session_context::resident::validate(
             &mut session_context,
             SessionContextEvidenceScope {
                 blobs_dir: &ctx.blobs_dir,
@@ -454,6 +454,7 @@ impl ProviderOutputHandoff {
                 session_snapshot_labels: &session_snapshot_labels,
             },
             &session,
+            pinned_run_record,
         )?;
         let invocation_snapshot_head = session_snapshot_head.clone();
         reconcile_resolved_session_snapshot_head(&session_context, &mut session_snapshot_head)?;

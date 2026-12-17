@@ -488,7 +488,7 @@ impl ProviderOutputHandoff {
                 }
             }
         }
-        validate_session_context_evidence(
+        crate::session_context::resident::validate(
             &mut context,
             SessionContextEvidenceScope {
                 blobs_dir: &self.ctx.blobs_dir,
@@ -499,6 +499,7 @@ impl ProviderOutputHandoff {
                 session_snapshot_labels: &self.session_snapshot_labels,
             },
             &self.session,
+            &state.run_record_bytes,
         )?;
         if let Some(head) = snapshot_head.as_mut() {
             if context

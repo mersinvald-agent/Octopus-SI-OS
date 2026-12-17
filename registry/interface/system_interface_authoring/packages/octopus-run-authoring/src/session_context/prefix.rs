@@ -77,7 +77,7 @@ impl Prefix {
             }
         }
         hash.update(b"]");
-        ContentHash::from_hex(hash.finalize().to_hex().as_str())
+        ContentHash::from_hex(blake3::Hasher::finalize(&hash).to_hex().as_str())
             .ok_or_else(|| "invalid prefix digest".into())
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) mod resident;
 mod equality;
 mod prefix;
 use super::*;
@@ -27,14 +28,20 @@ pub(crate) fn validate_session_context_evidence(
         return Ok(());
     }
     validate_resolved_session_context(context, "bound provider history", scope.provider)?;
-    let sources = context
-        .artifacts
-        .iter()
+    validate_suffix(context, &scope, session, 0)
+}
+
+fn validate_suffix(
+    context: &mut ResolvedSessionContext, scope: &SessionContextEvidenceScope<'_>,
+    session: &ProviderHandoffSession, offset: usize,
+) -> Result<(), String> {
+    if offset == context.artifacts.len() { return Ok(()); }
+    let sources = context.artifacts.iter().skip(offset)
         .map(|entry| artifact_ref_key(&entry.source_artifact));
     let evidence = session
         .index()?
         .session_evidence(scope.run, scope.provider, sources)?;
-    for (index, entry) in context.artifacts.iter_mut().enumerate() {
+    for (index, entry) in context.artifacts.iter_mut().enumerate().skip(offset) {
         validate_session_source_payload(
             entry,
             scope.blobs_dir,

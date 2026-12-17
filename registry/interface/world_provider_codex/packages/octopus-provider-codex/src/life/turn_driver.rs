@@ -27,6 +27,7 @@ pub(crate) async fn drive_turn_with_retries_inner(
         control,
         interrupted_effects,
     } = scope;
+    handoff_session.advance_owner_frontier(ctx).await?;
     let current_descriptor = load_current_own_descriptor(ctx)?;
     if current_descriptor != *descriptor {
         return Err(format!(

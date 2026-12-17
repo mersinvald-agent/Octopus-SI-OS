@@ -145,6 +145,24 @@ impl Ledger {
                     && movement.invocation_metadata.as_ref().and_then(|metadata| metadata.invocation())
                         .is_some_and(|metadata| !metadata.required_verified_artifacts.is_empty())
             })?;
+        self.observe_decoded(&movement)
+    }
+
+    pub(super) fn needs_row(&self, seq:u64, start:u64) -> Result<bool,String> {
+        if self.next_sequence < seq || (self.next_sequence == seq && self.offset != start) {
+            return Err("retained delivery cursor mismatch".into());
+        }
+        Ok(self.next_sequence == seq)
+    }
+
+    pub(super) fn advance_row(&mut self, seq:u64, end:u64) {
+        self.boot = None;
+        self.next_sequence = seq + 1;
+        self.offset = end;
+        self.observed_length = self.observed_length.max(end);
+    }
+
+    pub(super) fn observe_decoded(&mut self, movement:&Movement) -> Result<(),String> {
         if let Some(artifact) = movement.artifact.as_ref().filter(|_| {
             movement.from == Endpoint::Interface(self.interface.clone())
                 && matches!(
@@ -614,4 +632,9 @@ mod sparse_tests {
             assert_eq!(staged.unattributed, sequential.unattributed);
         }
     }
+}
+
+#[cfg(test)]
+impl Ledger {
+    pub(super) fn test_emission(&self) -> bool { !self.unattributed.is_empty() }
 }

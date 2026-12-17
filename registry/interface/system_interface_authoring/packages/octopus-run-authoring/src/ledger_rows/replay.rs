@@ -25,6 +25,7 @@ type Key = (
 
 #[derive(Default, Clone)]
 pub(crate) struct Cache {
+    pub(crate) resident: Arc<Mutex<Option<crate::session_context::resident::Tip>>>,
     replay: Arc<Mutex<Replay>>,
 }
 
