@@ -129,7 +129,7 @@ impl ProviderLedgerEvidenceIndex {
     pub(crate) fn new(interface: InterfaceId, movements_path: PathBuf, max_row_bytes: u64) -> Self {
         let retained_delivery = pending_delivery::Ledger::new(interface.clone(), movements_path.clone(), max_row_bytes);
         Self {
-            projected_chain: None,
+            projected_chain: None, last_outbound: None, revision_proof: None,
             verified: None,
             interface,
             ledger: if movements_path.as_os_str().is_empty() { ledger_rows::LedgerRows::detached(&movements_path) } else { ledger_rows::LedgerRows::shared(&movements_path) },

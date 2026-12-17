@@ -272,6 +272,8 @@ mod attested_projection;
 struct ProviderLedgerEvidenceIndex {
     // Extends verified.cut.chain over every raw row consumed by local catch_up.
     projected_chain: Option<[u8; 32]>,
+    last_outbound: Option<u64>,
+    revision_proof: Option<Arc<authoring_attempt::RevisionProof>>,
     verified: Option<(octopus_ledger::frontier::Cut,blake3::Hasher)>,
     interface: InterfaceId,
     movements_path: PathBuf,

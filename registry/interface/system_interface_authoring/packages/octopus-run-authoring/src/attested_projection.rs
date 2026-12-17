@@ -118,6 +118,11 @@ impl ProviderLedgerEvidenceIndex {
             if route.seq.0 != seq || end > head.end {
                 return Err("owner delta has a gap or misplaced row".into());
             }
+            // Even an unrelated writer may install a foreign edit.
+            if route.kind == MovementKind::InterfaceOutbound {
+                self.last_outbound = Some(seq);
+                self.revision_proof = None;
+            }
             digest.update(&row);
             chain = octopus_ledger::frontier::extend(chain, seq, &row);
             check_cursor(local, seq + 1, end, chain)?;

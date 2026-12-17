@@ -639,7 +639,7 @@ fn extended_trace_preserves_every_distinct_dependency_or_rechecks() {
         dependencies: Dependencies::default(),
     };
     for (i, limit) in [4096, 64, 4096].into_iter().enumerate() {
-        let mut trace = Trace { live: None, inner: &mut reader, reads: Some(Vec::new()), limit };
+        let mut trace = Trace { bound: None, live: None, inner: &mut reader, reads: Some(Vec::new()), limit };
         for n in 0..130u64 {
             trace.snapshot(&ContentHash::of_bytes(&(n % 65).to_le_bytes())).unwrap();
         }

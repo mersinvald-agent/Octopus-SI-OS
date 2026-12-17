@@ -191,6 +191,7 @@ impl Read {
 }
 
 pub(crate) struct Trace<'a> {
+    pub(crate) bound: Option<u64>,
     pub(crate) live: Option<usize>,
     pub(crate) limit: usize,
     pub(crate) inner: &'a mut dyn CheckedRunEvidenceReader,
@@ -255,7 +256,27 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         w: &[CheckedRunWriter],
         r: Option<&RunId>,
     ) -> Result<Option<Movement>, String> {
-        self.dynamic().movement_for_chain(s, w, r)
+        // Only the outer revision observer may rely on the owner cut for
+        // row completeness. All hydrated writer grants remain dependencies.
+        let Some(end) = self.bound else {
+            return self.dynamic().movement_for_chain(s, w, r);
+        };
+        let row = self.inner.movement_for_chain(s, w, r)?;
+        if r.is_some() || row.is_some() != (s < end) {
+            self.reads = None;
+        } else if let Some(m) = &row {
+            if m.kind == MovementKind::InterfaceOutbound
+                && w.iter().any(|writer| {
+                    (m.from == Endpoint::Interface(writer.source.clone())
+                        && m.to == Endpoint::Interface(writer.door.clone()))
+                        || (m.from == Endpoint::Interface(writer.door.clone())
+                            && m.to == Endpoint::Interface(writer.owner.clone()))
+                })
+            {
+                self.note(Read::Row(s, digest(&row)?));
+            }
+        }
+        Ok(row)
     }
     fn capability_payload_proof(
         &mut self,
@@ -391,6 +412,7 @@ pub(crate) fn prove(
         return Ok(());
     }
     let mut trace = Trace {
+        bound: None,
         live: Some(2 << 20),
         limit: 64,
         inner: reader,
@@ -469,6 +491,7 @@ mod tests {
         for live in [None, Some(1), Some(1024)] {
             let mut trace = Trace {
                 inner: &mut reader,
+                bound: None,
                 live,
                 limit: 10,
                 reads: Some(vec![]),
