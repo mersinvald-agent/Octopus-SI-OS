@@ -121,17 +121,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rows = LedgerRows::detached(&dir.path().join("movements.jsonl"));
         std::fs::create_dir(&rows.metadata_dir).unwrap();
-        for seq in 0u64..3 {
-            let row = Movement {
+        for seq in 0u64..4 {
+            let mut row = Movement {
                 seq: octopus_ledger::Seq(seq), lamport: octopus_ledger::Lamport(seq + 1),
                 recorded_at_unix_ms: seq, trace: octopus_ledger::TraceId("scope".to_string()),
-                kind: if seq == 0 { MovementKind::InterfaceArrival } else { MovementKind::InterfaceOutbound },
+                kind: if seq != 1 { MovementKind::InterfaceArrival } else { MovementKind::InterfaceOutbound },
                 from: Endpoint::Interface("source".into()), to: Endpoint::Interface("owner".into()),
                 artifact: None,
                 invocation_metadata: Some(octopus_ledger::InvocationMetadata::new(octopus_ledger::GrantProjection {
                     tools: vec![format!("unique-{seq}")], ..Default::default()
                 }).into()),
             };
+            if seq >= 2 {
+                let Some(octopus_ledger::MovementMetadata::Invocation(meta)) = row.invocation_metadata.as_mut()
+                    else { panic!("expected invocation metadata") };
+                if seq == 2 {
+                    meta.replaces_arrival_seq = Some(0);
+                } else {
+                    meta.required_verified_artifacts = serde_json::from_value(serde_json::json!([{
+                        "artifact_label":"message","mark":"allowed","verifier":"verify"
+                    }])).unwrap();
+                }
+            }
             let mut sidecars = Vec::new();
             let encoded = octopus_ledger::encode_durable_movement_row(&row, seq as usize, |_, bytes| {
                 let hash = ContentHash::of_bytes(bytes);
@@ -141,7 +152,7 @@ mod tests {
                 Ok(hash)
             }).unwrap();
             let (mut projected, grant) = rows.decode_for_index(encoded.as_bytes(), seq).unwrap();
-            assert_eq!(grant.is_some(), seq != 0);
+            assert_eq!(grant.is_some(), seq < 2);
             if let Some(grant) = grant {
                 let Some(octopus_ledger::MovementMetadata::Invocation(meta)) = projected.invocation_metadata.as_mut()
                     else { panic!("expected invocation metadata") };
@@ -316,7 +327,7 @@ impl LedgerRows {
         }
     }
 
-    // Only the recovery index may consume split outbound projections. Arrival
+    // Only the recovery index may consume split projections. Arrival
     // replacement evidence must still carry its full original grant.
     pub(super) fn decode_for_index(
         &self, row: &[u8], seq: u64,
@@ -328,7 +339,15 @@ impl LedgerRows {
         if let (Some(octopus_ledger::MovementMetadata::Invocation(metadata)), Some(grant)) =
             (movement.invocation_metadata.as_mut(), self.grant(content)?)
         {
-            if movement.kind == MovementKind::InterfaceOutbound {
+            // Only arrivals capable of proving a pending requirement can
+            // enter pending_arrival_proofs. Keep all verified/replacement
+            // arrivals hydrated for retains_required_admission_contract.
+            // The sidecar has already passed the same grant() validation.
+            if movement.kind == MovementKind::InterfaceOutbound
+                || (movement.kind == MovementKind::InterfaceArrival
+                    && metadata.required_verified_artifacts.is_empty()
+                    && metadata.replaces_arrival_seq.is_none())
+            {
                 return Ok((movement, Some(grant)));
             }
             metadata.grant = (*grant).clone();
