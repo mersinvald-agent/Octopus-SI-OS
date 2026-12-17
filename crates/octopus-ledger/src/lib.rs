@@ -1,3 +1,4 @@
+pub mod frontier;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 use std::time::{SystemTime, UNIX_EPOCH};

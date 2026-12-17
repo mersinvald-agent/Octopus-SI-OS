@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod owner;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 #[cfg(not(windows))]
@@ -383,6 +385,8 @@ impl DurableMovementDecoder {
 }
 
 pub struct DurableLog {
+    #[cfg(unix)]
+    owner: Option<Arc<Mutex<owner::State>>>,
     path: PathBuf,
     file: File,
     metadata: DurableMovementDecoder,
@@ -432,6 +436,8 @@ impl DurableLog {
         Ok(Self {
             path,
             file,
+            #[cfg(unix)]
+            owner: None,
             metadata,
             offsets,
             grant_contents,
@@ -649,11 +655,18 @@ impl DurableLog {
             .blobs
             .finish_staged_dir_sync(&pending_metadata_sync)?;
         json.push('\n');
+        #[cfg(unix)]
+        let mut owner = self.owner.as_ref().map(|state| state.lock()
+            .map_err(|_| LedgerError::Io { path:self.path.display().to_string(),message:"poisoned ledger owner".into() })).transpose()?;
+        #[cfg(unix)]
+        if let Some(state) = &owner { state.verify()?; }
         self.file
             .write_all(json.as_bytes())
             .map_err(|e| io_err(&self.path, &e))?;
         self.file.flush().map_err(|e| io_err(&self.path, &e))?;
         self.file.sync_all().map_err(|e| io_err(&self.path, &e))?;
+        #[cfg(unix)]
+        if let Some(state) = &mut owner { state.publish(json.as_bytes())?; }
         self.clock = clock;
         self.offsets.push(self.end_offset);
         self.grant_contents.push(grant_content);
