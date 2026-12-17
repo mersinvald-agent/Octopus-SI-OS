@@ -1035,12 +1035,41 @@ pub(crate) fn validate_session_snapshot(
     Ok(())
 }
 
+// Preserve the exact legacy serde_json stream without allocating a complete
+// serialized history or invoking the hasher for every punctuation byte.
+fn digest_stream(
+    encode: impl FnOnce(&mut std::io::BufWriter<blake3::Hasher>) -> serde_json::Result<()>,
+) -> Result<ContentHash, String> {
+    use std::io::Write;
+    let mut output = std::io::BufWriter::with_capacity(32768, blake3::Hasher::new());
+    encode(&mut output).map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())?;
+    ContentHash::from_hex(blake3::Hasher::finalize(output.get_ref()).to_hex().as_str())
+        .ok_or_else(|| "BLAKE3 digest encoding failed".to_string())
+}
+
+#[test]
+fn streaming_fingerprints_match_both_legacy_encodings() {
+    let mut entries = Vec::new();
+    for i in 0..4 {
+        let full = serde_json::to_vec(&entries).unwrap();
+        assert_eq!(session_artifacts_fingerprint(&entries).unwrap(), ContentHash::of_bytes(&full));
+        let prefix: Vec<_> = entries.iter().map(|e| (&e.label, &e.payload, &e.source_artifact)).collect();
+        assert_eq!(session_snapshot_prefix_fingerprint(&entries).unwrap(),
+            ContentHash::of_bytes(&serde_json::to_vec(&prefix).unwrap()));
+        entries.push(SessionContextArtifact {
+            source_artifact: ArtifactRef { id: ArtifactId::new("x"), content: ContentHash::of_bytes(&full) },
+            label: "label".into(), source_movement_seq: Some(i),
+            payload: serde_json::json!({"s":"λ\\\"".repeat(12000), "i":i}).into(),
+        });
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn session_artifacts_fingerprint(
     artifacts: &[SessionContextArtifact],
 ) -> Result<ContentHash, String> {
-    serde_json::to_vec(artifacts)
-        .map(|bytes| ContentHash::of_bytes(&bytes))
+    digest_stream(|out| serde_json::to_writer(out, artifacts))
         .map_err(|error| format!("session context fingerprint could not be encoded: {error}"))
 }
 
@@ -1050,13 +1079,10 @@ pub(crate) fn session_snapshot_prefix_fingerprint(
     // Movement coordinates are grounded independently against the ledger on
     // every read. Filling an absent coordinate must not invalidate the immutable
     // payload prefix and turn each incremental snapshot into a full-history copy.
-    let mut digest = blake3::Hasher::new();
-    serde::Serializer::collect_seq(
-        &mut serde_json::Serializer::new(&mut digest),
+    digest_stream(|out| serde::Serializer::collect_seq(
+        &mut serde_json::Serializer::new(out),
         artifacts.iter().map(|entry| (&entry.label, &entry.payload, &entry.source_artifact)),
-    ).map_err(|error| format!("session snapshot prefix could not be encoded: {error}"))?;
-    Ok(ContentHash::from_hex(blake3::Hasher::finalize(&digest).to_hex().as_str())
-        .expect("BLAKE3 encodes a content hash"))
+    )).map_err(|error| format!("session snapshot prefix could not be encoded: {error}"))
 }
 
 pub(crate) fn reconcile_resolved_session_snapshot_head(
