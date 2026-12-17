@@ -259,6 +259,7 @@ impl ProviderOutputHandoff {
                 .eq(current_topology.checkpoints.iter().filter(|template| template.role == RunAuthoringCheckpointRole::OwnerInput))
             && bound_topology.checkpoints.iter().filter(|template| template.role == RunAuthoringCheckpointRole::ResultInput)
                 .eq(current_topology.checkpoints.iter().filter(|template| template.role == RunAuthoringCheckpointRole::ResultInput));
+        let mut verdicts=checked_chain::frontier::Generations::default();
         let (coauthor_chain, run_record_evidence_seq, proved_result) = stable_run_observation(
             &run_path, &current_run_record, ctx.required_host_io_limits()?.max_payload_bytes, || {
                 if independent_input_unchanged {
@@ -307,7 +308,7 @@ impl ProviderOutputHandoff {
                         Vec::new()
                     } else {
                         checked_chain::checked_advance_observed(&session.replay, ctx, &run_path,
-                            pinned_run_record, &current_run_record, source_movement_seq, &config, Some(&session),None)?
+                            pinned_run_record, &current_run_record, source_movement_seq, &config, Some(&session),Some(&mut verdicts))?
                     };
                     let evidence_seq = chain.last().map(|transition| transition.call.seq.0).unwrap_or(source_movement_seq);
                     Ok((chain, evidence_seq, false))
@@ -326,13 +327,19 @@ impl ProviderOutputHandoff {
         let changed_outputs = output_connections::is_extension(&bound_topology, &current_topology)
             || output_connections::is_withdrawal(&bound_topology, &current_topology);
         let revised_inputs = input_revision::is_revision(&bound_topology, &current_topology);
-        let revised_payloads = coauthor_chain.iter().any(|transition| {
-            !transition.foreign && transition.writer.owner == config.provider_interface
-                && input_revision::validate_payload_revision(&transition.before, &transition.after, &transition.writer).is_ok()
-        });
-        let amended_capabilities = !authored_edit && capability_amendment::checked_topology_advance(
-            &config.provider_interface, &bound_topology, &current_topology, &coauthor_chain,
-        )?;
+        let classification = crate::ledger_rows::replay::proof::digest(&(
+            &config.provider_interface,&bound_topology,&current_topology,authored_edit,
+        ))?;
+        let (revised_payloads,amended_capabilities) = verdicts.classify(classification, || {
+            let revised_payloads = coauthor_chain.iter().any(|transition| {
+                !transition.foreign && transition.writer.owner == config.provider_interface
+                    && input_revision::validate_payload_revision(&transition.before, &transition.after, &transition.writer).is_ok()
+            });
+            let amended_capabilities = !authored_edit && capability_amendment::checked_topology_advance(
+                &config.provider_interface, &bound_topology, &current_topology, &coauthor_chain,
+            )?;
+            Ok((revised_payloads,amended_capabilities))
+        })?;
         let advanced_result_inputs = proved_result || !authored_edit && result_inputs::checked_topology_advance(
             &initial_record, &current_record, &bound_topology, &current_topology,
             &consumed_templates[0], &runtime.checkpoint, source_movement_seq, &coauthor_chain,

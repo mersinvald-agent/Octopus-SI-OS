@@ -3,7 +3,58 @@ use super::*;
 use octopus_ledger::frontier::Cut;
 use std::sync::OnceLock;
 
-pub(crate) type Generations = Arc<OnceLock<BTreeMap<u64, String>>>;
+pub(crate) type Generations = Arc<Verdicts>;
+
+// Memoize only the two deterministic classifiers. Selection of this slot
+// still requires the exact checked chain and every dynamic read in select().
+#[derive(Default)]
+pub(crate) struct Verdicts {
+    attempts: OnceLock<BTreeMap<u64, String>>,
+    topology: OnceLock<(ContentHash, bool, bool)>,
+}
+impl std::ops::Deref for Verdicts {
+    type Target = OnceLock<BTreeMap<u64, String>>;
+    fn deref(&self) -> &Self::Target {
+        &self.attempts
+    }
+}
+impl Verdicts {
+    pub(crate) fn classify(
+        &self,
+        key: ContentHash,
+        prove: impl FnOnce() -> Result<(bool, bool), String>,
+    ) -> Result<(bool, bool), String> {
+        if let Some((bound, payload, amended)) = self.topology.get() {
+            if *bound == key {
+                return Ok((*payload, *amended));
+            }
+        }
+        let (payload, amended) = prove()?;
+        let _ = self.topology.set((key, payload, amended));
+        Ok((payload, amended))
+    }
+}
+
+#[test]
+fn topology_verdict_is_local_success_only_and_keyed() {
+    let cache = Verdicts::default();
+    let key = ContentHash::of_bytes(b"input");
+    assert!(cache.classify(key, || Err("missing".into())).is_err());
+    assert_eq!(
+        cache.classify(key, || Ok((false, true))).unwrap(),
+        (false, true)
+    );
+    assert_eq!(
+        cache.classify(key, || panic!("proof replayed")).unwrap(),
+        (false, true)
+    );
+    assert!(cache
+        .classify(ContentHash::of_bytes(b"changed"), || Err("changed".into()))
+        .is_err());
+    assert!(Verdicts::default()
+        .classify(key, || Err("new chain".into()))
+        .is_err());
+}
 
 #[derive(Default)]
 pub(crate) struct Store {
