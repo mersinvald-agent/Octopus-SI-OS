@@ -25,8 +25,6 @@ type Key = (
 
 #[derive(Default, Clone)]
 pub(crate) struct Cache {
-    pub(crate) snapshot_cut: Option<octopus_ledger::frontier::Cut>,
-    parents: Arc<Mutex<crate::session_context::parents::Parents>>,
     pub(crate) resident: Arc<Mutex<Option<crate::session_context::resident::Tip>>>,
     replay: Arc<Mutex<Replay>>,
 }
@@ -302,12 +300,4 @@ pub(super) fn conflicts() -> Result<Option<Arc<super::conflicts::Index>>, String
     let Some(cache) = ACTIVE.with(|a| a.borrow().clone()) else { return Ok(None); };
     let replay = cache.replay.lock().map_err(|_| "poisoned replay cache")?;
     Ok(replay.conflicts.clone())
-}
-
-pub(crate) fn parent_store()->Option<(octopus_ledger::frontier::Cut,Arc<Mutex<crate::session_context::parents::Parents>>)> {
-    ACTIVE.with(|slot|{
-        let active=slot.borrow();
-        let cache=active.as_ref()?;
-        Some((cache.snapshot_cut.clone()?,cache.parents.clone()))
-    })
 }
