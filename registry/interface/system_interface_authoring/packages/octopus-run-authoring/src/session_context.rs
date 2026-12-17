@@ -1,3 +1,4 @@
+mod prefix;
 use super::*;
 
 #[derive(Default)]
@@ -1037,6 +1038,7 @@ pub(crate) fn validate_session_snapshot(
 
 // Preserve the exact legacy serde_json stream without allocating a complete
 // serialized history or invoking the hasher for every punctuation byte.
+#[cfg(test)]
 fn digest_stream(
     encode: impl FnOnce(&mut std::io::BufWriter<blake3::Hasher>) -> serde_json::Result<()>,
 ) -> Result<ContentHash, String> {
@@ -1079,10 +1081,7 @@ pub(crate) fn session_snapshot_prefix_fingerprint(
     // Movement coordinates are grounded independently against the ledger on
     // every read. Filling an absent coordinate must not invalidate the immutable
     // payload prefix and turn each incremental snapshot into a full-history copy.
-    digest_stream(|out| serde::Serializer::collect_seq(
-        &mut serde_json::Serializer::new(out),
-        artifacts.iter().map(|entry| (&entry.label, &entry.payload, &entry.source_artifact)),
-    )).map_err(|error| format!("session snapshot prefix could not be encoded: {error}"))
+    prefix::digest(artifacts)
 }
 
 pub(crate) fn reconcile_resolved_session_snapshot_head(
