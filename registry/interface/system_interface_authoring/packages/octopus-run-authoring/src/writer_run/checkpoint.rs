@@ -3,7 +3,7 @@ use crate::ledger_rows::replay::proof::{Read as Dependency, Trace};
 
 // The verifier revision is part of the external pin policy. A digest in the
 // checkpoint directory (or computed from the candidate) is NOT a trust root.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX: usize = 64 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +64,7 @@ impl Capture {
 }
 
 fn pin(bytes: &[u8]) -> String {
-    let mut h = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v2");
+    let mut h = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v3");
     blake3::Hasher::finalize(h.update(bytes))
         .to_hex()
         .to_string()

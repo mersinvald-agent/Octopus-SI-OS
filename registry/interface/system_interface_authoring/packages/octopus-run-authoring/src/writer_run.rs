@@ -1322,6 +1322,58 @@ struct UnresolvedTarget {
     writer_advanced: bool,
 }
 
+// Derived only during the checked writer fold. A negative lookup concerns
+// ledger admission only, never absence of a private attempt or its refusal.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterAdmissions {
+    by_generation: BTreeMap<u64, BTreeSet<ContentHash>>,
+    unclassified: BTreeSet<ContentHash>,
+    all: BTreeSet<ContentHash>,
+}
+
+impl WriterAdmissions {
+    fn record(&mut self, hash: ContentHash, correlation: &str, run: &RunId) {
+        self.all.insert(hash);
+        let prefix = format!("provider-writer-run:{}:",run.as_str());
+        match correlation.strip_prefix(&prefix)
+            .and_then(|s| s.split(':').next()?.parse::<u64>().ok())
+        {
+            Some(generation) => { self.by_generation.entry(generation).or_default().insert(hash); }
+            None => { self.unclassified.insert(hash); }
+        }
+    }
+
+    fn contains(&self, hash: &ContentHash) -> bool { self.all.contains(hash) }
+
+    fn candidates(&self, generation: u64) -> BTreeSet<ContentHash> {
+        self.by_generation.get(&generation).into_iter().flatten()
+            .chain(self.unclassified.iter()).copied().collect()
+    }
+}
+
+#[test]
+fn generation_index_distinguishes_retries_and_retains_unclassified_calls() {
+    let run = RunId::new("r");
+    let mut admissions = WriterAdmissions::default();
+    let hashes = [1u8, 2, 3, 4, 5].map(|n| ContentHash::of_bytes(&[n]));
+    for (hash, label) in hashes.into_iter().zip([
+        "provider-writer-run:r:7:1",
+        "provider-writer-run:r:7:2",
+        "provider-writer-run:r:8:3",
+        "provider-writer-run:other:8:1",
+        "legacy",
+    ]) {
+        admissions.record(hash, label, &run);
+    }
+    let restored: WriterAdmissions =
+        serde_json::from_slice(&serde_json::to_vec(&admissions).unwrap()).unwrap();
+    assert_eq!(restored.candidates(7), BTreeSet::from([hashes[0],hashes[1],hashes[3],hashes[4]]));
+    assert_eq!(restored.candidates(8), BTreeSet::from([hashes[2],hashes[3],hashes[4]]));
+    assert_eq!(restored.candidates(9), BTreeSet::from([hashes[3],hashes[4]]));
+    assert!(hashes.iter().all(|hash| restored.contains(hash)));
+}
+
 #[derive(Clone,Serialize,Deserialize)]
 pub(super) struct WriterHistory {
     #[serde(skip)]
@@ -1330,7 +1382,7 @@ pub(super) struct WriterHistory {
     next_seq: u64,
     current: Vec<u8>,
     pending: Option<(String, OrderedArguments, Movement)>,
-    admitted_calls: BTreeSet<ContentHash>,
+    admitted_calls: WriterAdmissions,
     last_admission: Option<(CheckpointId, u64)>,
     completed: BTreeMap<String, (u64, bool)>,
     applied_calls: BTreeMap<String, u64>,
@@ -1451,7 +1503,7 @@ fn fold_history<T>(
             next_seq: 0,
             current: binding.initial_bytes()?,
             pending: None,
-            admitted_calls: BTreeSet::new(),
+            admitted_calls: WriterAdmissions::default(),
             last_admission: None,
             completed: BTreeMap::new(),
             applied_calls: BTreeMap::new(),
@@ -1587,7 +1639,6 @@ fn fold_history<T>(
             return Err("writer snapshot integrity failed".into());
         }
         if call_edge {
-            current.admitted_calls.insert(reference.content);
             let call: octopus_tool_handlers::ToolCallArtifact =
                 serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
             if manifest.label != declared.call_label
@@ -1652,9 +1703,10 @@ fn fold_history<T>(
                 );
             }
             current.last_admission = Some((cp.id.clone(), runtime.epoch));
+            let correlation = call.correlation_id.ok_or("writer call correlation absent")?;
+            current.admitted_calls.record(reference.content, &correlation, &config.run);
             current.pending = Some((
-                call.correlation_id
-                    .ok_or("writer call correlation absent")?,
+                correlation,
                 args,
                 movement,
             ));
@@ -1967,7 +2019,7 @@ impl ProviderOutputHandoff {
             &self.ctx,
             &self.session.writer_history,
             &self.config,
-            |history| (history.binding.run.clone(), history.admitted_calls.clone()),
+            |history| (history.binding.run.clone(), history.admitted_calls.candidates(authoring_generation)),
         )?;
         let paths = self.session.writer_call_generations.lock()
             .map_err(|_| "provider writer call index is poisoned".to_string())?
