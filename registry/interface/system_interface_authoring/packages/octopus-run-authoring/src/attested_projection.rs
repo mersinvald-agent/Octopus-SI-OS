@@ -1,5 +1,6 @@
 //! One ordered pass for both provider evidence and retained delivery.
 //! Never use a SQLite absence to certify a negative lookup.
+pub(crate) mod sparse;
 use super::*;
 use octopus_ledger::frontier::Cut;
 
@@ -10,6 +11,26 @@ impl ProviderHandoffSession {
             return Ok(());
         };
         let mut index = self.index()?;
+        if index.verified.is_none() {
+            if let Some(pin) = ctx.scan_anchor() {
+                let restored = writer_run::checkpoint::projection(ctx, pin).and_then(|item| {
+                    item.map(|(projection, expected)| projection.open(&index, &head, &expected))
+                        .transpose()
+                });
+                match restored {
+                    Ok(Some(mut staged)) => {
+                        staged.accept_cut(head)?;
+                        *index = staged;
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        index.poison = Some(reason.clone());
+                        return Err(reason);
+                    }
+                }
+            }
+        }
         index.accept_cut(head)?;
         index.retained_delivery.set_boot_prefix(ctx);
         Ok(())
@@ -273,5 +294,54 @@ mod tests {
                 assert!(index.catch_up().is_err());
             }
         }
+    }
+
+    #[test]
+    fn pinned_projection_restores_delivery_and_verifies_gaps_and_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger");
+        let mut writer = DurableLog::open(&path).unwrap();
+        append(&mut writer, "other");
+        append(&mut writer, "provider");
+        append(&mut writer, "other");
+        let owner = writer.start_frontier().unwrap();
+        let prefix = owner.head(None).unwrap();
+        let hash = blake3::Hash::from_bytes(prefix.prefix);
+        let issue = || {
+            sparse::Projection::issue(&path, &"provider".into(), 65536, prefix.end, hash).unwrap()
+        };
+        let fresh = || ProviderLedgerEvidenceIndex::new("provider".into(), path.clone(), 65536);
+        let saved = issue();
+        assert!(issue().open(&fresh(), &prefix, "forged").is_err());
+        let other = ProviderLedgerEvidenceIndex::new("another".into(), path.clone(), 65536);
+        assert!(
+            issue()
+                .open(&other, &prefix, hash.to_hex().as_str())
+                .is_err()
+        );
+        let tampered = issue();
+        let truncated = issue();
+        append(&mut writer, "provider");
+        let head = owner.head(Some(&prefix)).unwrap();
+        let mut restored = saved.open(&fresh(), &head, hash.to_hex().as_str()).unwrap();
+        assert!(restored.retained_delivery.test_emission());
+        assert_eq!(restored.next_seq, 3);
+        restored.accept_cut(head.clone()).unwrap();
+        assert_eq!(restored.retained_delivery.cursor(), (4, head.end));
+        assert!(restored.accept_cut(prefix.clone()).is_err());
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            tampered
+                .open(&fresh(), &head, hash.to_hex().as_str())
+                .is_err()
+        );
+        std::fs::write(&path, &bytes[..2]).unwrap();
+        assert!(
+            truncated
+                .open(&fresh(), &head, hash.to_hex().as_str())
+                .is_err()
+        );
     }
 }
