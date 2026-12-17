@@ -5887,6 +5887,7 @@ name = "octopus-run-authoring"
 version = "0.1.2"
 dependencies = [
  "blake3",
+ "flate2",
  "futures",
  "hex",
  "json-patch",

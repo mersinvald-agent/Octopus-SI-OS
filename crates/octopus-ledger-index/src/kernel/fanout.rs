@@ -2,6 +2,7 @@ use super::*;
 use octopus_ledger::{ContentHash, DeliveryVerdict, RefusedReason};
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum RetainedArrivalState {
     Unseen,
     Pending(Arc<Movement>),
@@ -9,13 +10,16 @@ pub enum RetainedArrivalState {
 }
 
 #[derive(Debug, Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub(super) struct FanoutIndex {
+    #[serde(with="super::pairs")]
     identities: BTreeMap<(InterfaceId, String), u64>,
     scopes: BTreeMap<u64, Scope>,
     invalid: BTreeSet<u64>,
 }
 
 #[derive(Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Scope {
     movement: Box<Movement>,
     edges: Box<[(RuntimeInvocationMetadata, RetainedArrivalState)]>,

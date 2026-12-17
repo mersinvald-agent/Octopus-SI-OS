@@ -644,3 +644,38 @@ mod sparse_tests {
 impl Ledger {
     pub(super) fn test_emission(&self) -> bool { !self.unattributed.is_empty() }
 }
+
+// Private reader state only. Paths, ledger handles, boot proofs and cursors
+// come from the freshly authenticated owner, never from the serialized view.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Image {
+    index: InterfaceArrivalProjection,
+    submitted: Vec<(String, RuntimeCoordinateKey)>,
+    scoped: Vec<(String, RuntimeCoordinateKey)>,
+    unattributed: BTreeSet<String>,
+    arrival_scopes: std::collections::BTreeMap<u64, (u64, String, RuntimeCoordinateKey)>,
+}
+impl Ledger {
+    pub(super) fn into_image(self)->Image{
+        let sorted=|set: HashSet<(String, RuntimeCoordinateKey)>| {
+            let mut items:Vec<_>=set.into_iter().collect();
+            items.sort_unstable_by(|(a,x),(b,y)| (a,&x.run,&x.interface,&x.checkpoint,x.epoch).cmp(&(b,&y.run,&y.interface,&y.checkpoint,y.epoch)));
+            items
+        };
+        Image {index:self.index,submitted:sorted(self.submitted),scoped:sorted(self.scoped),
+            unattributed:self.unattributed,arrival_scopes:self.arrival_scopes.into_iter().collect()}
+    }
+    pub(super) fn install(&mut self, image:Image, rows:u64, end:u64, chain:[u8;32]) {
+        self.index=image.index;
+        self.submitted=image.submitted.into_iter().collect();
+        self.scoped=image.scoped.into_iter().collect();
+        self.unattributed=image.unattributed;
+        self.arrival_scopes=image.arrival_scopes.into_iter().collect();
+        self.boot=None;
+        self.projected_chain=Some(chain);
+        self.observed_length=end;
+        self.offset=end;
+        self.next_sequence=rows;
+    }
+}

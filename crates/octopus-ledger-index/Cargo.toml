@@ -15,7 +15,7 @@ octopus-descriptors = { path = "../octopus-descriptors" }
 octopus-interfaces = { path = "../octopus-interfaces" }
 octopus-ledger = { path = "../octopus-ledger" }
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

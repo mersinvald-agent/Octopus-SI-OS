@@ -56,7 +56,67 @@ pub struct ArrivalDedupIndex {
     fanout: fanout::FanoutIndex,
 }
 
+// Serialize the retained view, not the runtime admission index API.
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(remote="ArrivalDedupIndex",deny_unknown_fields)]
+struct ArrivalImage {
+    watermark: u64,
+    arrival_artifacts: BTreeSet<ArtifactId>,
+    #[serde(with="pairs")]
+    admitted_emissions: BTreeMap<(CheckpointIdentity, InterfaceId, ArtifactId), u64>,
+    admitted_checkpoints: BTreeSet<CheckpointIdentity>,
+    admitted_route_artifacts: BTreeSet<(CheckpointIdentity, ArtifactId)>,
+    admitted_requirements: BTreeSet<(CheckpointIdentity, String)>,
+    #[serde(with="pairs")]
+    pending_required_arrivals: HashMap<InterfaceArrivalMarkProofKey, Arc<Movement>>,
+    #[serde(with="pairs")]
+    pending_requirement_sequences: BTreeMap<(CheckpointIdentity, String), Seq>,
+    #[serde(with="pairs")]
+    completion_requirements: BTreeMap<CheckpointIdentity, BTreeSet<String>>,
+    malformed_runs: BTreeSet<RunId>,
+    malformed_arrival: bool,
+    relay_sources: BTreeMap<u64, (InterfaceId, ArtifactRef)>,
+    relay_source_sequences: BTreeMap<InterfaceId, BTreeSet<u64>>,
+    #[serde(with="receipts")]
+    relay_receipts:
+        BTreeMap<(u64, RunId), BTreeMap<CheckpointIdentity, (Option<String>, RelayArrivalState)>>,
+    #[serde(with="pairs")]
+    unattributed_arrivals: BTreeMap<(RunId, InterfaceId, ArtifactId), Seq>,
+    fanout: fanout::FanoutIndex,
+}
+
+mod pairs {
+    use serde::{Serialize,Deserialize,Serializer,Deserializer};
+    pub(super) fn serialize<'a,K:'a+Serialize,V:'a+Serialize,M,S:Serializer>(map:&'a M,s:S)->Result<S::Ok,S::Error>
+    where &'a M: IntoIterator<Item=(&'a K,&'a V)> {
+        let mut entries=map.into_iter().map(|(k,v)| {
+            serde_json::to_vec(k).map(|bytes|(bytes,(k,v))).map_err(serde::ser::Error::custom)
+        }).collect::<Result<Vec<_>,S::Error>>()?;
+        entries.sort_unstable_by(|a,b|a.0.cmp(&b.0));
+        s.collect_seq(entries.into_iter().map(|(_,pair)|pair))
+    }
+    pub(super) fn deserialize<'de,K:Deserialize<'de>,V:Deserialize<'de>,M:FromIterator<(K,V)>,D:Deserializer<'de>>(d:D)->Result<M,D::Error>{
+        Ok(Vec::<(K,V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+mod receipts {
+    use super::*;
+    use serde::{Deserialize,Serializer,Deserializer};
+    type Entry=(Option<String>,RelayArrivalState);
+    type Map=BTreeMap<(u64,RunId),BTreeMap<CheckpointIdentity,Entry>>;
+    pub(super) fn serialize<S:Serializer>(map:&Map,s:S)->Result<S::Ok,S::Error> {
+        s.collect_seq(map.iter().map(|(k,v)|(k,v.iter().collect::<Vec<_>>())))
+    }
+    pub(super) fn deserialize<'de,D:Deserializer<'de>>(d:D)->Result<Map,D::Error>{
+        type Wire=Vec<((u64,RunId),Vec<(CheckpointIdentity,Entry)>)>;
+        Ok(Wire::deserialize(d)?.into_iter().map(|(k,v)|(k,v.into_iter().collect())).collect())
+    }
+}
+
+
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum RelayArrivalState {
     Unseen,
     Pending(Arc<Movement>),
@@ -64,6 +124,7 @@ pub enum RelayArrivalState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct CheckpointIdentity {
     run: RunId,
     checkpoint: String,
@@ -84,9 +145,11 @@ impl CheckpointIdentity {
 /// The reader validates its complete ledger cursor; this projection receives
 /// only that interface's real movements, in their original sequence order.
 /// It exposes no kernel admission decisions.
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct InterfaceArrivalProjection {
     interface: InterfaceId,
     last_sequence: Option<u64>,
+    #[serde(with="ArrivalImage")]
     index: ArrivalDedupIndex,
 }
 

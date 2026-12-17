@@ -105,7 +105,7 @@ pub(super) fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Resul
     ))
 }
 
-fn verify_blob(dir: &Path, hash: &ContentHash, limit: u64) -> Result<(), String> {
+pub(crate) fn verify_blob(dir: &Path, hash: &ContentHash, limit: u64) -> Result<(), String> {
     let bytes =
         octopus_interfaces::read_artifact_carrier_file_bounded(&dir.join(hash.to_hex()), limit)
             .map_err(|e| e.to_string())?;
@@ -276,7 +276,7 @@ fn restore(
     if bytes.len() > MAX || pin(bytes) != trusted {
         return Err("writer checkpoint does not match the independently trusted pin".into());
     }
-    let e: Envelope = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let e: Envelope = serde_json::from_slice(split(bytes)?.0).map_err(|e| e.to_string())?;
     if e.version != VERSION
         || e.scope != scope(ctx, c)?
         || e.state.pending.is_some()
@@ -365,7 +365,10 @@ impl ProviderHandoffSession {
         if bytes.len() > MAX {
             return Err("writer checkpoint over budget".into());
         }
-        let digest = pin(&bytes);
+        #[cfg(unix)]
+        let (bytes,digest)=package(ctx,bytes)?;
+        #[cfg(not(unix))]
+        let digest=pin(&bytes);
         let mut destination = self
             .writer_history
             .lock()
@@ -568,6 +571,7 @@ impl ProviderHandoffSession {
                     c,
                     old.as_ref().map(|(data, pin)| (data.as_slice(), *pin)),
                 )?;
+
                 let path = carrier(ctx, &digest)?;
                 match std::fs::OpenOptions::new()
                     .create_new(true)
@@ -649,4 +653,67 @@ fn extended_trace_preserves_every_distinct_dependency_or_rechecks() {
     }
     assert_eq!(capture.dependencies.reads.len(), 65);
     assert_eq!(capture.dependencies.recheck, [(2, 3, true), (4, 5, true)]);
+}
+
+// One independently pinned byte string. The writer proof and projection
+// cannot be mixed, even across two valid generations for the same interface.
+const FORMAT: &[u8;8] = b"OCTP4901";
+pub(crate) fn split(bytes:&[u8])->Result<(&[u8],Option<&[u8]>),String>{
+    if bytes.first()==Some(&b'{') { return Ok((bytes,None)); }
+    if bytes.len()<16 || !bytes.starts_with(FORMAT){return Err("unknown writer proof format".into())}
+    let n=usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap())).map_err(|_|"oversized writer proof")?;
+    if n==0 || n>=bytes.len()-16 {return Err("truncated writer image".into())}
+    let (a,b)=bytes[16..].split_at(n);
+    Ok((a,Some(b)))
+}
+fn authenticated<'a>(bytes:&'a [u8],trusted:&str)->Result<(&'a [u8],Option<&'a [u8]>),String>{
+    if bytes.len()>MAX || pin(bytes)!=trusted {return Err("invalid pinned writer image".into())}
+    split(bytes)
+}
+
+#[cfg(unix)]
+fn package(ctx:&InterfaceLiftContext,writer:Vec<u8>)->Result<(Vec<u8>,String),String>{
+    let envelope:Envelope=serde_json::from_slice(&writer).map_err(|e|e.to_string())?;
+    let (_,end,_)=envelope.state.cursor.ok_or("no checkpoint position")?;
+    let mut bytes=FORMAT.to_vec();
+    bytes.extend_from_slice(&(writer.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&writer);
+    let max_row=ctx.required_host_io_limits()?.max_control_frame_bytes.max(1024);
+    let bytes=crate::checkpoint_image::issue(ctx,end,&envelope.prefix,max_row,bytes)?;
+    if bytes.len()>MAX{return Err("writer image over budget".into())}
+    let digest=pin(&bytes);
+    Ok((bytes,digest))
+}
+#[cfg(unix)]
+pub(crate) fn load_projection(ctx:&InterfaceLiftContext, trusted:&str,head:&octopus_ledger::frontier::Cut,index:&mut crate::ProviderLedgerEvidenceIndex)->Result<bool,String>{
+    let data=octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx,trusted)?,MAX as u64).map_err(|e|e.to_string())?;
+    let (writer,Some(bytes))=authenticated(&data,trusted)? else {return Ok(false)};
+    let e:Envelope=serde_json::from_slice(writer).map_err(|e|e.to_string())?;
+    if e.version!=VERSION{return Err("writer image version mismatch".into())}
+    let expected=e.prefix;
+    let dir=ctx.movements_path.parent().ok_or("ledger parent absent")?.join("metadata");
+    let limit=ctx.required_host_io_limits()?.max_payload_bytes;
+    for item in &e.dependencies.metadata {verify_blob(&dir,item,limit)?;}
+    crate::checkpoint_image::restore(index,head,&expected,bytes)?;
+    Ok(true)
+}
+
+#[test]
+fn image_requires_exact_independent_pin_and_complete_frame(){
+    let mut bytes=FORMAT.to_vec();
+    bytes.extend_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(b"{}data");
+    let prior=pin(&bytes);
+    assert_eq!(authenticated(&bytes,&prior).unwrap().1.unwrap(),b"data");
+    for i in 0..bytes.len(){
+        assert!(authenticated(&bytes[..i],&prior).is_err());
+        let mut bad=bytes.clone();bad[i]^=1;
+        assert!(authenticated(&bad,&prior).is_err());
+    }
+    bytes.push(0);
+    assert!(authenticated(&bytes,&prior).is_err());
+    assert!(authenticated(&bytes[..bytes.len()-1],&pin(&bytes)).is_err());
+    bytes[8..16].fill(255);
+    assert!(split(&bytes).is_err());
+    assert!(authenticated(b"{}",&pin(b"{}")).unwrap().1.is_none());
 }

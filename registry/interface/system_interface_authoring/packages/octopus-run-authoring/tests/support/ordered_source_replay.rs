@@ -430,13 +430,21 @@ async fn exercise_interrupted_source_order(
                 std::fs::write(&file,bytes).unwrap();
                 writer_run::prepare_writer(&ctx,&cold,&attached.config).unwrap();
                 assert_eq!(cold.writer_history.lock().unwrap().len(),1);
-                let mut doc: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                let (body,projection) = writer_run::checkpoint::split(bytes).unwrap();
+                assert!(projection.is_some());
+                let mut doc: serde_json::Value = serde_json::from_slice(body).unwrap();
                 let key = pinned.content.to_hex();
                 let expected = doc["state"]["conflict_preimages"][&key].as_str().unwrap().to_owned();
                 let other = ContentHash::of_bytes(b"not its preimage").to_hex();
                 assert_ne!(expected, other);
-                doc["state"]["conflict_preimages"][&key] = serde_json::json!(other);
-                assert!(bootstrap(Some((&serde_json::to_vec(&doc).unwrap(), pin))).is_err());
+                doc["state"]["conflict_preimages"][&key] = serde_json::json!(&other);
+                let mut forged=bytes.clone();
+                let needle=format!("\"{key}\":\"{expected}\"");
+                let start=body.windows(needle.len()).position(|v|v==needle.as_bytes()).unwrap()+needle.len()-1-expected.len();
+                let offset=body.as_ptr() as usize - bytes.as_ptr() as usize + start;
+                forged[offset..offset+expected.len()].copy_from_slice(other.as_bytes());
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(writer_run::checkpoint::split(&forged).unwrap().0).unwrap(), doc);
+                assert!(bootstrap(Some((&forged,pin))).is_err());
 
                 {
                     let _guard = cold.replay.enter();

@@ -1,5 +1,5 @@
 mod result_transit;
-mod checkpoint;
+pub(super) mod checkpoint;
 pub(super) use result_transit::checked_standing_result_advance;
 use super::*;
 use serde::{Deserialize, Serialize};

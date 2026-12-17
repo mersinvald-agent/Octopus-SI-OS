@@ -1046,7 +1046,7 @@ pub fn decode_durable_movement_row(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InterfaceArrivalMarkProofKey {
     from: InterfaceId,
     to: InterfaceId,

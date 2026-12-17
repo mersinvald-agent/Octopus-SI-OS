@@ -233,6 +233,7 @@ struct OneShotAdmittedArtifact {
 /// LEDGER_INDEX.md: a checkpoint generation is `(run, checkpoint, epoch)` on its interface.
 /// The worker a movement names is its provenance, not part of that identity.
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct RuntimeCoordinateKey {
     run: String,
     worker: String,
@@ -256,18 +257,21 @@ impl std::hash::Hash for RuntimeCoordinateKey {
 }
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 enum UniqueEvidence {
     One(u64),
     Repeated,
 }
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 enum UniqueArrivalCoordinate {
     One(RuntimeCoordinateKey),
     Repeated,
 }
 
 mod attested_projection;
+mod checkpoint_image;
 
 struct ProviderLedgerEvidenceIndex {
     // Extends verified.cut.chain over every raw row consumed by local catch_up.

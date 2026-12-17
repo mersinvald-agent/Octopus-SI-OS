@@ -10,6 +10,28 @@ impl ProviderHandoffSession {
             return Ok(());
         };
         let mut index = self.index()?;
+        #[cfg(unix)]
+        if index.verified.is_none()
+            && index.poison.is_none()
+            && index.through_seq.is_none()
+            && index.next_seq == 0
+            && index.byte_offset == 0
+            && index.retained_delivery.cursor() == (0, 0)
+            && ctx.scan_anchor().is_some()
+        {
+            let trusted = ctx.scan_anchor().ok_or("missing supervisor anchor")?;
+            match writer_run::checkpoint::load_projection(ctx, trusted, &head, &mut index) {
+                Ok(true) => {
+                    index.retained_delivery.set_boot_prefix(ctx);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    index.poison = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
         index.accept_cut(head)?;
         index.retained_delivery.set_boot_prefix(ctx);
         Ok(())
@@ -17,7 +39,7 @@ impl ProviderHandoffSession {
 }
 
 impl ProviderLedgerEvidenceIndex {
-    fn accept_cut(&mut self, head: Cut) -> Result<(), String> {
+    pub(super) fn accept_cut(&mut self, head: Cut) -> Result<(), String> {
         if let Some(reason) = &self.poison {
             return Err(reason.clone());
         }
@@ -271,6 +293,49 @@ mod tests {
             } else {
                 assert!(index.accept_cut(b).unwrap_err().contains("speculative"));
                 assert!(index.catch_up().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_projection_restores_delivery_and_checks_prefix_and_delta() {
+        for damage in 0..5 {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("log");
+            let mut log = DurableLog::open(&path).unwrap();
+            append(&mut log, "provider");
+            let owner = log.start_frontier().unwrap();
+            let a = owner.head(None).unwrap();
+            let fresh = || ProviderLedgerEvidenceIndex::new("provider".into(), path.clone(), 65536);
+            let mut old = fresh();
+            old.accept_cut(a.clone()).unwrap();
+            let mut bytes = checkpoint_image::encode(old, &a, Vec::new()).unwrap();
+            let expected = blake3::Hash::from_bytes(a.prefix).to_hex();
+            append(&mut log, "other");
+            let mut b = owner.head(Some(&a)).unwrap();
+            match damage {
+                1 => {
+                    bytes.truncate(bytes.len() / 2);
+                }
+                2 => b.chain[0] ^= 1,
+                3 => b.prefix[0] ^= 1,
+                4 => {
+                    let mut contents = std::fs::read(&path).unwrap();
+                    contents[0] ^= 1;
+                    std::fs::write(&path, &contents).unwrap();
+                }
+                _ => {}
+            }
+            let mut index = fresh();
+            let result = checkpoint_image::restore(&mut index, &b, expected.as_str(), &bytes);
+            if damage == 0 {
+                result.unwrap();
+                assert_eq!(index.next_seq, 2);
+                assert_eq!(index.retained_delivery.cursor(), (2, b.end));
+                assert!(index.retained_delivery.test_emission());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(index.next_seq, 0);
             }
         }
     }
