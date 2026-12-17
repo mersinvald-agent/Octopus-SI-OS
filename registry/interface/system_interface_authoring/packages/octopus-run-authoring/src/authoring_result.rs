@@ -276,6 +276,28 @@ impl RunAuthoringResultIdentity {
         Ok(())
     }
 
+    /// Resolve the declared owner of a writer from the current target, not from
+    /// a caller-supplied grant or an untrusted checkpoint.
+    pub fn current_writer_config(
+        &self,
+        ctx: &InterfaceLiftContext,
+        run: &str,
+    ) -> Result<RunAuthoringConfig, String> {
+        if ctx.interface != self.provider_interface || run.is_empty()
+            || !run.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err("invalid provider writer owner".into());
+        }
+        let path = ctx.root_slot("run_records_root")?.join(format!("{run}.json"));
+        let bytes = crate::read_current_run(&path, ctx.required_host_io_limits()?.max_payload_bytes)
+            .map_err(|e| e.to_string())?;
+        let record = RunRecord::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if record.id.as_str() != run {
+            return Err("provider writer owner identity changed".into());
+        }
+        self.config_for_record(&record)
+    }
+
     pub(crate) fn config_for_record(&self, record: &RunRecord) -> Result<RunAuthoringConfig, String> {
         config_from_persisted_profile(record, &self.provider_interface, &self.profile)
     }

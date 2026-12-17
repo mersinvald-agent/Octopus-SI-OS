@@ -80,7 +80,7 @@ fn prefix(path: &Path, end: u64) -> Result<blake3::Hasher, String> {
     Ok(h)
 }
 
-fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Result<ContentHash, String> {
+pub(super) fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Result<ContentHash, String> {
     let l = ctx.required_host_io_limits()?;
     let root = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
         .map_err(|e| e.to_string())?;
@@ -538,7 +538,23 @@ impl ProviderHandoffSession {
             prior,
             || {
                 let session = Self::new(ctx)?;
-                let (bytes, digest) = session.bootstrap_writer_history(ctx, c, None)?;
+                // CAS checks ownership, not the integrity of the old carrier.
+                // Rotation must extend the attested prefix, never re-bless a fork.
+                let old = prior
+                    .map(|pin| {
+                        let path = carrier(ctx, pin)?;
+                        let data = octopus_interfaces::read_artifact_carrier_file_bounded(
+                            path, MAX as u64,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok::<_, String>((data, pin))
+                    })
+                    .transpose()?;
+                let (bytes, digest) = session.bootstrap_writer_history(
+                    ctx,
+                    c,
+                    old.as_ref().map(|(data, pin)| (data.as_slice(), *pin)),
+                )?;
                 let path = carrier(ctx, &digest)?;
                 match std::fs::OpenOptions::new()
                     .create_new(true)

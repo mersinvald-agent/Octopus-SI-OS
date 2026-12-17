@@ -471,6 +471,23 @@ async fn exercise_interrupted_source_order(
             write(&extended);
             let (_,advanced)=restore().unwrap();
             assert_ne!(advanced,sealed.as_ref().unwrap().1);
+            #[cfg(unix)]
+            {
+                let ctx=&attached.ctx;
+                let old=&sealed.as_ref().unwrap().1;
+                let issue=|pin:&str|ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,Some(pin));
+                assert_eq!(issue(old).unwrap(),advanced);
+                assert!(issue(old).is_err());
+                let boot=std::sync::OnceLock::new();
+                boot.set(octopus_interface_transport::InterfaceLifeOwnership::read_anchor(ctx.var_dir.parent().unwrap(),&ctx.interface).unwrap()).unwrap();
+                let ctx=ctx.clone().with_local_scan_channel(Default::default(),Default::default(),Arc::new(boot));
+                assert_eq!(ctx.scan_anchor(),Some(advanced.as_str()));
+                let recover=||writer_run::last_applied_target(&ctx,&ProviderHandoffSession::new(&ctx).unwrap(),&attached.config);
+                assert!(recover().unwrap().is_some());
+                write(&proof);
+                assert!(recover().is_err());
+                assert!(issue(&advanced).is_err());
+            }
             write(&proof);
         }
         drop(_scope);
