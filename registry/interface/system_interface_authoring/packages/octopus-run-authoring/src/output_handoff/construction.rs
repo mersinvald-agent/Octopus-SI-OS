@@ -114,7 +114,7 @@ impl ProviderOutputHandoff {
                 hand_in_root.display()
             ).into());
         }
-        let initial_record = RunRecord::from_bytes(pinned_run_record).map_err(|error| {
+        let initial_record = session.replay.parsed(pinned_run_record).map_err(|error| {
             format!(
                 "provider run '{}' pinned record is malformed: {error}",
                 run.as_str()
@@ -224,7 +224,7 @@ impl ProviderOutputHandoff {
                 run_path.display()
             )
         })?;
-        let current_record = RunRecord::from_bytes(&current_run_record).map_err(|error| {
+        let current_record = session.replay.parsed(&current_run_record).map_err(|error| {
             format!(
                 "provider run '{}' current record is malformed: {error}",
                 run.as_str()
@@ -303,7 +303,7 @@ impl ProviderOutputHandoff {
                             return Ok((Vec::new(), tip, true));
                         }
                     }
-                    let chain = if preserves_provider_evidence(pinned_run_record,&current_run_record,&config.provider_interface)? {
+                    let chain = if run_write::preserves_provider_records(&initial_record,&current_record,&config.provider_interface) {
                         Vec::new()
                     } else {
                         checked_chain::checked_advance_observed(&session.replay, ctx, &run_path,

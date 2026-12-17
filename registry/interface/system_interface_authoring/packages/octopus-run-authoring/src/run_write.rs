@@ -163,18 +163,50 @@ pub(crate) fn validate_write_result_evidence(
 }
 
 pub(crate) fn preserves_provider_evidence(before: &[u8], after: &[u8], provider: &InterfaceId) -> Result<bool, String> {
-    let before = RunRecord::from_bytes(before).map_err(|error| error.to_string())?;
-    let after = RunRecord::from_bytes(after).map_err(|error| error.to_string())?;
-    if before.id != after.id || before.ee != after.ee { return Ok(false); }
-    let execution = |record: &RunRecord| {
-        record.interface_state.get(provider).map(|state| {
-            let mut state = state.clone();
-            state.remove(RUN_AUTHORING_BINDING);
-            state.remove(FRONTIER_CHECKPOINT_IDS);
-            state
-        })
-    };
-    Ok(execution(&before) == execution(&after))
+    let before = ledger_rows::replay::record(before)?;
+    let after = ledger_rows::replay::record(after)?;
+    Ok(preserves_provider_records(&before, &after, provider))
+}
+
+pub(crate) fn preserves_provider_records(before: &RunRecord, after: &RunRecord, provider: &InterfaceId) -> bool {
+    before.id == after.id && before.ee == after.ee &&
+        same_execution(before.interface_state.get(provider), after.interface_state.get(provider))
+}
+
+fn same_execution(
+    left: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    right: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let keep = |(key, _): &(&String, &serde_json::Value)| {
+                key.as_str() != RUN_AUTHORING_BINDING && key.as_str() != FRONTIER_CHECKPOINT_IDS
+            };
+            a.iter().filter(keep).eq(b.iter().filter(keep))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn borrowed_execution_matches_the_previous_clone_and_remove() {
+    use std::collections::BTreeMap;
+    let states = [None, Some(BTreeMap::new()), Some(BTreeMap::from([
+        (RUN_AUTHORING_BINDING.to_owned(), serde_json::json!(42)),
+        (FRONTIER_CHECKPOINT_IDS.to_owned(), serde_json::json!(["old"])),
+    ])), Some(BTreeMap::from([("pending".into(), serde_json::json!(false))])),
+    Some(BTreeMap::from([("pending".into(), serde_json::json!(true))]))];
+    let old = |value: &Option<BTreeMap<String,serde_json::Value>>| value.clone().map(|mut v| {
+        v.remove(RUN_AUTHORING_BINDING);
+        v.remove(FRONTIER_CHECKPOINT_IDS);
+        v
+    });
+    for left in &states {
+        for right in &states {
+            assert_eq!(same_execution(left.as_ref(),right.as_ref()), old(left)==old(right));
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]

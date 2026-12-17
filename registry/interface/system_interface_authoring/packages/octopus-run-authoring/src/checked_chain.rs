@@ -1088,7 +1088,7 @@ pub(crate) fn checked_advance_observed(
     let limits = ctx.required_host_io_limits()?;
     let evidence = CheckedRunEvidence { movements_path:&ctx.movements_path,ledger_index_path:&ctx.ledger_index_path,blobs_dir:&ctx.blobs_dir,max_control_frame_bytes:limits.max_control_frame_bytes,max_manifest_bytes:limits.max_manifest_bytes,max_payload_bytes:limits.max_payload_bytes };
     if ContentHash::of_bytes(before) == ContentHash::of_bytes(after) { return Ok(Vec::new()); }
-    let record = RunRecord::from_bytes(before).map_err(|error| error.to_string())?;
+    let record = cache.parsed(before)?;
     let writers = declared_writer_closure(&record, writers)?;
     let chain=frontier::select(session,ctx,&evidence,path,&record,before,after,after_seq,&writers,config,generations)?;
     let _phase = crate::HandoffTimer::start("validate_transitions");

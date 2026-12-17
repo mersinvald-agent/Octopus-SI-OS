@@ -26,7 +26,7 @@ pub(crate) fn revision_attempt_generations(
     let original_config = attempt_config(&original, config)?;
     let path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?).map_err(|error| error.to_string())?
         .join(format!("{}.json", record.id));
-    if preserves_provider_evidence(&before,current,&original_config.provider_interface)? { return Ok(generations); }
+    if run_write::preserves_provider_records(&original,session.replay.parsed(current)?.as_ref(),&original_config.provider_interface) { return Ok(generations); }
     let mut slot=checked_chain::frontier::Generations::default();
     let chain = checked_chain::checked_advance_observed(
         &session.replay, ctx, &path, &before, current, pending.source_movement_seq, &original_config,Some(session),Some(&mut slot),
