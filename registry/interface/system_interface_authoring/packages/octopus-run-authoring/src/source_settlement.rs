@@ -605,20 +605,8 @@ impl ProviderOutputHandoff {
         let chain =
             stable_run_observation(&self.run_path, current, limits.max_payload_bytes, || {
                 if bytes == current { return Ok(Vec::new()); }
-                let start = concurrent_writer_evidence_start(
-                    &evidence,
-                    &self.run_path,
-                    &original,
-                    &bytes,
-                    self.source_movement_seq,
-                    &writers,
-                )?;
-                let mut reader = FileCheckedRunReader::open(&evidence, Some(start))?
-                    .with_provider_context(&self.ctx);
-                let scan_start = reader.next_sequence();
-                checked_run_file_chain_with_reader(&mut reader, &self.run_path, &bytes,
-                    CheckedRunTarget::Snapshot(current), start, scan_start, None, &writers,
-                    &[], Some(&config), None)
+                checked_chain::frontier::select(Some(&self.session),&self.ctx,&evidence,&self.run_path,
+                    &original,&bytes,current,self.source_movement_seq,&writers,&config,None)
             })
             .map_err(String::from)?;
         for transition in &chain {

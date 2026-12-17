@@ -1,3 +1,4 @@
+pub(crate) mod frontier;
 use super::*;
 use ledger_rows::replay::proof;
 
@@ -1068,13 +1069,13 @@ pub(crate) fn checked_provider_run_advance_state_cached(
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
     config: &RunAuthoringConfig,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
-    checked_advance_observed(cache,ctx,path,before,after,after_seq,config,None)
+    checked_advance_observed(cache,ctx,path,before,after,after_seq,config,None,None)
 }
 
 pub(crate) fn checked_advance_observed(
     cache: &ledger_rows::replay::Cache,
     ctx: &InterfaceLiftContext, path: &Path, before: &[u8], after: &[u8], after_seq: u64,
-    config: &RunAuthoringConfig, probe: Option<&mut authoring_attempt::RevisionProbe>,
+    config: &RunAuthoringConfig, session: Option<&ProviderHandoffSession>, generations: Option<&mut frontier::Generations>,
 ) -> Result<Vec<CheckedRunTransition>, CheckedRunError> {
     let _scope = cache.enter();
     let mut writers = config.checkpoints.iter().filter_map(|cp| cp.owner_authoring.clone()).collect::<Vec<_>>();
@@ -1089,20 +1090,7 @@ pub(crate) fn checked_advance_observed(
     if ContentHash::of_bytes(before) == ContentHash::of_bytes(after) { return Ok(Vec::new()); }
     let record = RunRecord::from_bytes(before).map_err(|error| error.to_string())?;
     let writers = declared_writer_closure(&record, writers)?;
-    let first = concurrent_writer_evidence_start(&evidence, path, &record, before, after_seq, &writers)?;
-    let mut reader = FileCheckedRunReader::open(&evidence, Some(first))?.with_provider_context(ctx);
-    let scan_start = reader.next_seq;
-    let chain = if let Some(probe)=probe {
-        if probe.check(first, &mut reader)? { return Ok(Vec::new()); }
-        let mut trace = proof::Trace {bound: Some(probe.cut.rows),live:Some(4<<20),limit:4096,inner:&mut reader,reads:Some(Vec::new())};
-        let chain = checked_run_file_chain_with_reader(&mut trace,path,before,CheckedRunTarget::Snapshot(after),first,scan_start,
-            None,&writers,&[],Some(config),None)?;
-        probe.reads=trace.reads;
-        chain
-    } else {
-        checked_run_file_chain_with_reader(&mut reader, path, before, CheckedRunTarget::Snapshot(after), first, scan_start,
-            None, &writers, &[], Some(config), None)?
-    };
+    let chain=frontier::select(session,ctx,&evidence,path,&record,before,after,after_seq,&writers,config,generations)?;
     let _phase = crate::HandoffTimer::start("validate_transitions");
     let scope = proof::ScopeKey::new(Some(config), path, limits.max_payload_bytes)?.ok_or("missing replay scope")?;
     for transition in &chain {

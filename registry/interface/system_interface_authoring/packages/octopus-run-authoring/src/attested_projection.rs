@@ -120,8 +120,7 @@ impl ProviderLedgerEvidenceIndex {
             }
             // Even an unrelated writer may install a foreign edit.
             if route.kind == MovementKind::InterfaceOutbound {
-                self.last_outbound = Some(seq);
-                self.revision_proof = None;
+                self.chains.outbound(&route.from, &route.to);
             }
             digest.update(&row);
             chain = octopus_ledger::frontier::extend(chain, seq, &row);

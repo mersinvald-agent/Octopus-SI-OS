@@ -7,8 +7,6 @@ pub(crate) fn attempt_config(record: &RunRecord, config: &RunAuthoringConfig) ->
     })
 }
 
-mod revision;
-pub(crate) use revision::{RevisionProof,RevisionProbe};
 
 // A definition write can occupy the generation of an already saved response.
 // Discover only predecessors of the exact current pending source, through its
@@ -29,14 +27,11 @@ pub(crate) fn revision_attempt_generations(
     let path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?).map_err(|error| error.to_string())?
         .join(format!("{}.json", record.id));
     if preserves_provider_evidence(&before,current,&original_config.provider_interface)? { return Ok(generations); }
-    let mut probe = RevisionProbe::open(session, ctx, &path, hash, current,
-        pending.source_movement_seq, &original_config, config)?;
+    let mut slot=checked_chain::frontier::Generations::default();
     let chain = checked_chain::checked_advance_observed(
-        &session.replay, ctx, &path, &before, current, pending.source_movement_seq, &original_config,probe.as_mut(),
+        &session.replay, ctx, &path, &before, current, pending.source_movement_seq, &original_config,Some(session),Some(&mut slot),
     ).map_err(String::from)?;
-    if let Some(hit)=probe.as_ref().and_then(|p|p.hit.as_ref()) {
-        return Ok(hit.generations.clone());
-    }
+    if let Some(hit)=slot.get() {return Ok(hit.clone());}
     for transition in chain.iter().rev().filter(|transition| !transition.foreign && transition.writer.owner == config.provider_interface) {
         if !input_revision::checked_revision(transition) { break; }
         let prior = session.replay.parsed(&transition.before)?;
@@ -45,7 +40,7 @@ pub(crate) fn revision_attempt_generations(
             .checked_add(1).ok_or("revision predecessor generation overflow")?,
             ContentHash::of_bytes(&transition.after).to_hex());
     }
-    if let Some(probe)=probe {probe.finish(session,&generations)?;}
+    let _=slot.set(generations.clone());
     Ok(generations)
 }
 

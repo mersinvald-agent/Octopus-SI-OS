@@ -303,9 +303,12 @@ impl ProviderOutputHandoff {
                             return Ok((Vec::new(), tip, true));
                         }
                     }
-                    let chain = checked_selected_run_advance_state_cached(&session.replay,
-                        ctx, &run_path, pinned_run_record, &current_run_record, source_movement_seq, &config,
-                    )?;
+                    let chain = if preserves_provider_evidence(pinned_run_record,&current_run_record,&config.provider_interface)? {
+                        Vec::new()
+                    } else {
+                        checked_chain::checked_advance_observed(&session.replay, ctx, &run_path,
+                            pinned_run_record, &current_run_record, source_movement_seq, &config, Some(&session),None)?
+                    };
                     let evidence_seq = chain.last().map(|transition| transition.call.seq.0).unwrap_or(source_movement_seq);
                     Ok((chain, evidence_seq, false))
                 }
