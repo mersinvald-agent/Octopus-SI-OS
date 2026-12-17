@@ -484,6 +484,16 @@ async fn exercise_interrupted_source_order(
                 let old=&sealed.as_ref().unwrap().1;
                 let issue=|pin:&str|ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,Some(pin));
                 assert_eq!(issue(old).unwrap(),advanced);
+                // Both immutable carriers are still present. Restoring the old
+                // matching seal cannot authorize that carrier, even with CAS.
+                let root = ctx.var_dir.parent().unwrap();
+                let seal = root.join(".life-ownership").join(format!("{}.seal",
+                    ContentHash::of_bytes(ctx.interface.as_str().as_bytes()).to_hex()));
+                assert!(ctx.var_dir.join(format!("writer-history-{old}.proof")).exists());
+                std::fs::write(&seal,old).unwrap();
+                assert!(octopus_interface_transport::InterfaceLifeOwnership::read_anchor(root,&ctx.interface).is_err());
+                assert!(issue(old).is_err());
+                std::fs::write(&seal,&advanced).unwrap();
                 assert!(issue(old).is_err());
                 let boot=std::sync::OnceLock::new();
                 boot.set(octopus_interface_transport::InterfaceLifeOwnership::read_anchor(ctx.var_dir.parent().unwrap(),&ctx.interface).unwrap()).unwrap();

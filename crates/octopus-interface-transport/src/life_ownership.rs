@@ -125,6 +125,9 @@ impl InterfaceLifeOwnership {
     }
 }
 
+#[cfg(unix)]
+mod frontier;
+
 /// The supervisor's ownership directory is outside each life's writable VAR.
 /// No spawned-life frame can install or replace this anchor.
 #[cfg(unix)]
@@ -137,6 +140,12 @@ impl InterfaceLifeOwnership {
     }
 
     pub fn read_anchor(root: &Path, id: &InterfaceId) -> Result<Option<String>, String> {
+        let seal = Self::read_seal(root, id)?;
+        frontier::check(root, id, seal.as_deref(), None)?;
+        Ok(seal)
+    }
+
+    fn read_seal(root: &Path, id: &InterfaceId) -> Result<Option<String>, String> {
         use std::os::unix::fs::MetadataExt;
         let path = Self::anchor(root, id);
         let meta = match std::fs::symlink_metadata(&path) {
@@ -185,7 +194,11 @@ impl InterfaceLifeOwnership {
             .map_err(|e| e.to_string())?;
         f.write_all(digest.as_bytes())
             .and_then(|_| f.sync_all())
-            .and_then(|_| std::fs::rename(&staged, &path))
+            .map_err(|e| e.to_string())?;
+        // Persist the high-water mark before making the new seal visible.
+        // A crash in between must fail closed, not authorize an older pair.
+        frontier::check(root, id, prior, Some(&digest))?;
+        std::fs::rename(&staged, &path)
             .and_then(|_| octopus_file_storage::sync_directory_all(path.parent().unwrap()))
             .map_err(|e| e.to_string())?;
         Ok(digest)
