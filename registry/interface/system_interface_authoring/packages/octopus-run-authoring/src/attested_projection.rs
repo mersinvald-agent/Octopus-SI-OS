@@ -58,12 +58,36 @@ impl ProviderLedgerEvidenceIndex {
         if self.next_seq > head.rows || self.byte_offset > head.end {
             return Err("owner cut behind local evidence".into());
         }
-        if (self.next_seq, self.byte_offset) != (rows, end) {
+        let (delivery_rows, delivery_end) = self.retained_delivery.cursor();
+        if delivery_rows > head.rows || delivery_end > head.end {
+            return Err("owner cut behind local delivery".into());
+        }
+        if self.verified.is_none()
+            && ((self.next_seq, self.byte_offset) != (rows, end)
+                || (delivery_rows, delivery_end) != (rows, end))
+        {
             *self = Self::new(
                 self.interface.clone(),
                 self.movements_path.clone(),
                 self.max_row_bytes,
             );
+        }
+        // Both projections may have independently read append-only rows
+        // beyond the last cut. Each must match the exact chain at its own
+        // cursor before its effects can be retained. Never use SQLite here.
+        let local = (self.next_seq, self.byte_offset, self.projected_chain);
+        let (drows, dend) = self.retained_delivery.cursor();
+        let delivery_local = (drows, dend, self.retained_delivery.projected_chain);
+        let check_cursor =
+            |(n, b, h): (u64, u64, Option<[u8; 32]>), seq, pos, chain| -> Result<(), String> {
+                if n < rows || b < end || (n == seq && (b != pos || h != Some(chain))) {
+                    return Err("speculative ledger commitment mismatch".into());
+                }
+                Ok(())
+            };
+        if let Some((old, _)) = &self.verified {
+            check_cursor(local, rows, end, old.chain)?;
+            check_cursor(delivery_local, rows, end, old.chain)?;
         }
         self.ledger_file = Some(id);
         let (mut seq, mut pos, mut chain, mut digest) =
@@ -96,6 +120,8 @@ impl ProviderLedgerEvidenceIndex {
             }
             digest.update(&row);
             chain = octopus_ledger::frontier::extend(chain, seq, &row);
+            check_cursor(local, seq + 1, end, chain)?;
+            check_cursor(delivery_local, seq + 1, end, chain)?;
             let delivery = self.retained_delivery.needs_row(seq, pos)?;
             let provider = seq == self.next_seq;
             if provider && self.byte_offset != pos {
@@ -145,6 +171,8 @@ impl ProviderLedgerEvidenceIndex {
             return Err("ledger changed during attested projection".into());
         }
         self.observed_len = self.observed_len.max(head.end);
+        self.projected_chain = Some(chain);
+        self.retained_delivery.projected_chain = Some(chain);
         self.verified = Some((head, digest));
         Ok(())
     }
@@ -204,5 +232,42 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(index.accept_cut(last).is_err());
         assert!(index.catch_up().is_err());
+    }
+
+    #[test]
+    fn speculative_cursors_are_confirmed_independently_not_rebuilt() {
+        for corrupt in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("log");
+            let mut writer = DurableLog::open(&path).unwrap();
+            append(&mut writer, "other");
+            let owner = writer.start_frontier().unwrap();
+            let mut index =
+                ProviderLedgerEvidenceIndex::new("provider".into(), path.clone(), 65536);
+            let a = owner.head(None).unwrap();
+            index.accept_cut(a.clone()).unwrap();
+            append(&mut writer, "provider");
+            index.catch_up().unwrap();
+            append(&mut writer, "other");
+            assert_eq!(index.retained_delivery.watermark().unwrap(), 3);
+            assert_eq!(index.next_seq, 2);
+            append(&mut writer, "provider");
+            let b = owner.head(Some(&a)).unwrap();
+            match corrupt {
+                1 => index.projected_chain.as_mut().unwrap()[0] ^= 1,
+                2 => index.retained_delivery.projected_chain.as_mut().unwrap()[0] ^= 1,
+                _ => {}
+            }
+            if corrupt == 0 {
+                index.accept_cut(b.clone()).unwrap();
+                assert_eq!(index.next_seq, 4);
+                assert_eq!(index.retained_delivery.cursor(), (4, b.end));
+                assert!(index.retained_delivery.test_emission());
+                index.accept_cut(b).unwrap();
+            } else {
+                assert!(index.accept_cut(b).unwrap_err().contains("speculative"));
+                assert!(index.catch_up().is_err());
+            }
+        }
     }
 }

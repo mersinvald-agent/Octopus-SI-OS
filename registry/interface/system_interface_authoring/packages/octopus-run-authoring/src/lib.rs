@@ -270,6 +270,8 @@ enum UniqueArrivalCoordinate {
 mod attested_projection;
 
 struct ProviderLedgerEvidenceIndex {
+    // Extends verified.cut.chain over every raw row consumed by local catch_up.
+    projected_chain: Option<[u8; 32]>,
     verified: Option<(octopus_ledger::frontier::Cut,blake3::Hasher)>,
     interface: InterfaceId,
     movements_path: PathBuf,

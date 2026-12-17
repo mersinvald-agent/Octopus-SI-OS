@@ -3,6 +3,7 @@ use octopus_ledger::ArtifactDelivery;
 use octopus_ledger_index::{InterfaceArrivalProjection, RetainedArrivalState};
 
 pub(super) struct Ledger {
+    pub(super) projected_chain: Option<[u8; 32]>,
     interface: InterfaceId,
     path: PathBuf,
     boot: Option<(octopus_interface_transport::VerifiedReaderPrefix, PathBuf)>,
@@ -21,6 +22,7 @@ pub(super) struct Ledger {
 impl Ledger {
     pub(super) fn new(interface: InterfaceId, path: PathBuf, max_row_bytes: u64) -> Self {
         Self {
+            projected_chain: None,
             index: InterfaceArrivalProjection::new(interface.clone()),
             interface,
             ledger: if path.as_os_str().is_empty() { ledger_rows::LedgerRows::detached(&path) } else { ledger_rows::LedgerRows::shared(&path) },
@@ -43,7 +45,7 @@ impl Ledger {
     }
 
     pub(super) fn set_boot_prefix(&mut self, ctx: &InterfaceLiftContext) {
-        if self.offset == 0 {
+        if self.offset == 0 && self.projected_chain.is_none() {
             self.boot = ctx.boot_prefix.clone().map(|proof| (proof, ctx.ledger_index_path.clone()));
         }
     }
@@ -126,12 +128,12 @@ impl Ledger {
             }
             let next_offset = self.offset.checked_add(row.len() as u64)
                 .ok_or("retained output ledger offset overflow")?;
-            if route.from != Endpoint::Interface(self.interface.clone()) {
-                self.next_sequence += 1;
-                self.offset = next_offset;
-                continue;
+            if route.from == Endpoint::Interface(self.interface.clone()) {
+                self.observe_own(&row, self.next_sequence)?;
             }
-            self.observe_own(&row, self.next_sequence)?;
+            if let Some(chain) = &mut self.projected_chain {
+                *chain = octopus_ledger::frontier::extend(*chain, self.next_sequence, &row);
+            }
             self.next_sequence += 1;
             self.offset = next_offset;
         }
@@ -146,6 +148,10 @@ impl Ledger {
                         .is_some_and(|metadata| !metadata.required_verified_artifacts.is_empty())
             })?;
         self.observe_decoded(&movement)
+    }
+
+    pub(super) fn cursor(&self) -> (u64,u64) {
+        (self.next_sequence, self.offset)
     }
 
     pub(super) fn needs_row(&self, seq:u64, start:u64) -> Result<bool,String> {

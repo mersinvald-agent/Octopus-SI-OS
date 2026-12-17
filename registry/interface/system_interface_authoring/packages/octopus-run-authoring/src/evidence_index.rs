@@ -129,6 +129,7 @@ impl ProviderLedgerEvidenceIndex {
     pub(crate) fn new(interface: InterfaceId, movements_path: PathBuf, max_row_bytes: u64) -> Self {
         let retained_delivery = pending_delivery::Ledger::new(interface.clone(), movements_path.clone(), max_row_bytes);
         Self {
+            projected_chain: None,
             verified: None,
             interface,
             ledger: if movements_path.as_os_str().is_empty() { ledger_rows::LedgerRows::detached(&movements_path) } else { ledger_rows::LedgerRows::shared(&movements_path) },
@@ -247,7 +248,7 @@ impl ProviderLedgerEvidenceIndex {
         if length == self.byte_offset {
             return Ok(());
         }
-        if self.through_seq.is_none() && self.catch_up_spotlight_prefix(&mut file, length)? && length == self.byte_offset {
+        if self.verified.is_none() && self.through_seq.is_none() && self.catch_up_spotlight_prefix(&mut file, length)? && length == self.byte_offset {
             return Ok(());
         }
         self.catch_up_full_tail(file, identity)
@@ -365,6 +366,9 @@ impl ProviderLedgerEvidenceIndex {
                     ));
                 }
                 self.note(&movement)?;
+                if let Some(chain) = &mut self.projected_chain {
+                    *chain = octopus_ledger::frontier::extend(*chain, self.next_seq, &row);
+                }
                 let start = self.byte_offset;
                 self.byte_offset = self
                     .byte_offset
