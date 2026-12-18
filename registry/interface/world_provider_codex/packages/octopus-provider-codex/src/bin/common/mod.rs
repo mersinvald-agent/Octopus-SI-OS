@@ -23,6 +23,8 @@ impl Visit for Timing {
             && matches!(
                 value,
                 "pre_receive"
+                    | "provider_connect"
+                    | "result_continuity"
                     | "concurrent_writer_evidence_start"
                     | "checked_run_file_chain_with_reader"
                     | "try_settle_completed_interrupted_result"

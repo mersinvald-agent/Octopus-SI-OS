@@ -43,20 +43,9 @@ pub(crate) fn extract_interface_operation_affordances(
     for bound in &input.artifact_binding_payloads {
         let bytes = bound.read_bytes()
             .map_err(|error| InterfaceDriverError::FailedClosed(error.to_string()))?;
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes.as_ref()) else {
+        let Some(value) = catalog_value(bytes.as_ref()) else {
             continue;
         };
-        let Some(object) = value.as_object() else {
-            continue;
-        };
-        if !(object.contains_key("id")
-            && object.contains_key("label")
-            && object.contains_key("interface")
-            && object.contains_key("request_label")
-            && object.contains_key("operations"))
-        {
-            continue;
-        }
         let catalog: InterfaceOperationCatalogArtifact =
             serde_json::from_value(value).map_err(|error| {
                 InterfaceDriverError::Protocol(format!(
@@ -488,4 +477,44 @@ pub(crate) fn source_interface_for_checkpoint(
         )));
     }
     Ok(binding.interface)
+}
+
+// A negative is only about the exact verified JSON bytes, never about
+// permission. Positive catalogs must still pass the current formation checks.
+tokio::task_local! {
+    static NON_CATALOGS: std::cell::RefCell<BTreeSet<[u8; 32]>>;
+}
+
+pub(crate) async fn with_catalog_cache<F: std::future::Future>(future: F) -> F::Output {
+    NON_CATALOGS.scope(Default::default(), future).await
+}
+
+fn catalog_value(bytes: &[u8]) -> Option<serde_json::Value> {
+    let digest = *blake3::hash(bytes).as_bytes();
+    if NON_CATALOGS.try_with(|set| set.borrow().contains(&digest)).unwrap_or(false) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    if value.as_object().is_some_and(|object| {
+        ["id", "label", "interface", "request_label", "operations"]
+            .iter().all(|key| object.contains_key(*key))
+    }) {
+        return Some(value);
+    }
+    let _ = NON_CATALOGS.try_with(|set| {
+        let mut set = set.borrow_mut();
+        if set.len() >= 4096 { set.clear(); }
+        set.insert(digest);
+    });
+    None
+}
+
+#[tokio::test]
+async fn negative_catalog_cache_tracks_bytes_not_binding_name() {
+    with_catalog_cache(async {
+        let other = br#"{"id":"same","label":"x"}"#;
+        assert!(catalog_value(other).is_none());
+        assert!(catalog_value(other).is_none());
+        assert!(catalog_value(br#"{"id":"same","label":"x","interface":"a","request_label":"r","operations":[]}"#).is_some());
+    }).await;
 }

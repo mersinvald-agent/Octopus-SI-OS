@@ -77,6 +77,46 @@ fn certify(
 // are normal during handoff. If the file changed, prove that all previously
 // certified blocks still match before extending or publishing the proof.
 fn verify_blocks(file: &mut std::fs::File, proof: &Proof) -> Result<(), String> {
+    // The initial certification already splits large histories at verified
+    // row boundaries. Read those exact ranges from the same open inode.
+    #[cfg(unix)]
+    if proof.blocks.len() >= 4 && proof.end >= 8 * 1024 * 1024 {
+        use std::os::unix::fs::FileExt;
+        let file = &*file;
+        let blocks = &proof.blocks;
+        return std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for lane in 0..4 {
+                let verify = move || -> Result<(), String> {
+                    let mut buf = vec![0; 256 * 1024];
+                    for i in (lane..blocks.len()).step_by(4) {
+                        let mut pos = if i == 0 { 0 } else { blocks[i - 1].0 };
+                        let (end, expected) = blocks[i];
+                        if pos >= end {
+                            return Err("invalid writer block boundary".into());
+                        }
+                        let mut hash = blake3::Hasher::new();
+                        while pos < end {
+                            let n = (end - pos).min(buf.len() as u64) as usize;
+                            file.read_exact_at(&mut buf[..n], pos).map_err(|e| e.to_string())?;
+                            hash.update(&buf[..n]);
+                            pos += n as u64;
+                        }
+                        if blake3::Hasher::finalize(&hash) != expected {
+                            return Err("durable writer prefix changed".into());
+                        }
+                    }
+                    Ok(())
+                };
+                jobs.push(std::thread::Builder::new().spawn_scoped(scope, verify)
+                    .map_err(|e| e.to_string())?);
+            }
+            for job in jobs {
+                job.join().map_err(|_| "writer block verification failed")??;
+            }
+            Ok(())
+        });
+    }
     file.rewind().map_err(|e| e.to_string())?;
     let mut start = 0;
     for &(end, expected) in &proof.blocks {
@@ -273,4 +313,28 @@ pub(crate) fn indexed_calls(
     }
     *cache = proof;
     Ok(Some(result))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn sharded_prefix_rejects_changed_and_short_blocks() {
+    use std::os::unix::fs::FileExt;
+    let mut file = tempfile::tempfile().unwrap();
+    let mut proof = Proof::default();
+    for lane in 0..5u8 {
+        let bytes = vec![lane; 2 * 1024 * 1024];
+        file.write_all_at(&bytes, proof.end).unwrap();
+        proof.end += bytes.len() as u64;
+        proof.blocks.push((proof.end, blake3::hash(&bytes)));
+    }
+    verify_blocks(&mut file, &proof).unwrap();
+    for lane in 0..5u8 {
+        let at = proof.blocks[lane as usize].0 - 3;
+        file.write_all_at(&[99], at).unwrap();
+        assert!(verify_blocks(&mut file, &proof).is_err());
+        file.write_all_at(&[lane], at).unwrap();
+    }
+    verify_blocks(&mut file, &proof).unwrap();
+    file.set_len(proof.end - 1).unwrap();
+    assert!(verify_blocks(&mut file, &proof).is_err());
 }

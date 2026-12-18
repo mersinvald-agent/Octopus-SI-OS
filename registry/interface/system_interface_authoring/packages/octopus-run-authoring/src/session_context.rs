@@ -429,13 +429,17 @@ pub(crate) fn collect_bound_context_from_cache(
                 artifact.id.as_str()
             ));
         }
-        drop(snapshot);
-        drop(value);
-        let resolved_artifacts = resolve_session_snapshot_chain(
+        // Same label selection as an unpinned head. The snapshot has
+        // already been validated above against its now matched owner.
+        let resolved_artifacts = resolve_validated_chain(
             blobs_dir,
             limits,
             artifact,
-            payload,
+            SessionSnapshotCarrier {
+                snapshot,
+                label: label.to_owned(),
+                payload: value,
+            },
             provenance.provider_arrival_seq,
             session_snapshot_labels,
             provider,
@@ -523,6 +527,20 @@ pub fn resolve_session_snapshot_chain(
     let carrier = decode_session_snapshot_carrier(
         head, head_payload, None, session_snapshot_labels, provider,
     )?;
+    resolve_validated_chain(
+        blobs_dir, limits, head, carrier, head_movement_seq, session_snapshot_labels, provider,
+    )
+}
+
+fn resolve_validated_chain(
+    blobs_dir: &Path,
+    limits: InterfaceHostIoLimits,
+    head: &ArtifactRef,
+    carrier: SessionSnapshotCarrier,
+    head_movement_seq: Option<u64>,
+    session_snapshot_labels: &BTreeSet<String>,
+    provider: &InterfaceId,
+) -> Result<Vec<SessionContextArtifact>, String> {
     let mut seen = BTreeSet::from([artifact_ref_key(head)]);
     let mut parent = carrier.snapshot.parent;
     let mut reverse = Vec::new();

@@ -266,6 +266,7 @@ pub(crate) async fn drive_turn_with_retries_inner(
     let native_terminal_source = if resolving_interrupted_result { None } else {
         let snapshot = handoff.invocation_session_snapshot();
         let current_session = handoff.current_session_context_artifacts().await;
+        let _continuity = octopus_run_authoring::HandoffTimer::start("result_continuity");
         recover_provider_result_continuity(descriptor, &turn.envelope, snapshot.as_ref(), &current_session, run, &pinned_run_record)
             .map_err(|error| error.to_string())?
     };
@@ -305,6 +306,7 @@ pub(crate) async fn drive_turn_with_retries_inner(
             );
         }
         if driver.is_none() {
+            let _connect = octopus_run_authoring::HandoffTimer::start("provider_connect");
             match connect_declared_interface_driver(
                 ctx,
                 descriptor,

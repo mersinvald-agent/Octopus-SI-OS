@@ -156,11 +156,7 @@ pub(crate) fn recover_codex_continuity_resolved(
                         "Codex historical continuity has no source movement sequence".to_string(),
                     )
                 })?;
-                candidates.observe(ContinuityCandidate {
-                    current: false,
-                    source_movement_seq: Some(source_movement_seq),
-                    state: parse_codex_continuity(raw, provider_interface, run)?,
-                })?;
+                candidates.observe_history(false, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
             }
             session_evidence.push(SessionContinuityEvidence {
                 label: &artifact.label,
@@ -173,6 +169,59 @@ pub(crate) fn recover_codex_continuity_resolved(
     candidates.finish(&session_evidence)
 }
 
+// Only the pure parse and pending hashes are reusable. Never cache a verdict
+// about the session, the ledger, a binding or a generation.
+#[derive(Default)]
+struct HistoryCache {
+    entries: std::collections::HashMap<[u8; 32], Arc<HistoryEntry>>,
+    bytes: usize,
+}
+
+struct HistoryEntry {
+    state: CodexContinuityState,
+    hashes: Vec<String>,
+}
+
+tokio::task_local! {
+    static HISTORY: std::cell::RefCell<HistoryCache>;
+}
+
+pub(crate) async fn with_history_cache<F: std::future::Future>(future: F) -> F::Output {
+    HISTORY.scope(Default::default(), future).await
+}
+
+fn historical_state(
+    raw: &serde_json::Value,
+    provider: &InterfaceId,
+    run: &str,
+) -> Result<Arc<HistoryEntry>, InterfaceDriverError> {
+    let bytes = serde_json::to_vec(raw)
+        .map_err(|e| InterfaceDriverError::Protocol(e.to_string()))?;
+    let key = *blake3::hash(&bytes).as_bytes();
+    if let Ok(Some(entry)) = HISTORY.try_with(|cache| cache.borrow().entries.get(&key).cloned()) {
+        if entry.state.provider_interface == *provider && entry.state.run == run {
+            return Ok(entry);
+        }
+    }
+    let state = parse_codex_continuity(raw, provider, run)?;
+    let hashes = state.outstanding().map(|p| context_refresh::effect_hash(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let entry = Arc::new(HistoryEntry { state, hashes });
+    const LIMIT: usize = 32 * 1024 * 1024;
+    if bytes.len() <= LIMIT {
+        let _ = HISTORY.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.entries.len() >= 8192 || cache.bytes + bytes.len() > LIMIT {
+                cache.entries.clear();
+                cache.bytes = 0;
+            }
+            cache.bytes += bytes.len();
+            cache.entries.insert(key, entry.clone());
+        });
+    }
+    Ok(entry)
+}
+
 #[derive(Default)]
 struct ContinuityCandidates {
     latest: Option<ContinuityCandidate>,
@@ -183,23 +232,43 @@ struct ContinuityCandidates {
 
 impl ContinuityCandidates {
     fn observe(&mut self, candidate: ContinuityCandidate) -> Result<(), InterfaceDriverError> {
-        let generation = candidate.state.context_generation;
-        if !self.generations.insert(generation) {
-            return Err(InterfaceDriverError::FailedClosed("Codex continuity has an ambiguous context generation".into()));
-        }
-        if candidate.current {
-            self.outer = Some(self.outer.map_or(generation, |prior| prior.max(generation)));
-        }
-        if let Some(seq) = candidate.source_movement_seq {
-            for pending in candidate.state.outstanding() {
-                let hash = context_refresh::effect_hash(pending)?;
-                self.pending_sources.entry(hash).and_modify(|first| *first = (*first).min(seq)).or_insert(seq);
-            }
-        }
-        if self.latest.as_ref().is_none_or(|latest| generation > latest.state.context_generation) {
+        let hashes = if candidate.source_movement_seq.is_some() {
+            candidate.state.outstanding().map(|p| context_refresh::effect_hash(p))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        if self.record(candidate.current, candidate.source_movement_seq, &candidate.state, &hashes)? {
             self.latest = Some(candidate);
         }
         Ok(())
+    }
+
+    fn observe_history(&mut self, current: bool, seq: u64, entry: Arc<HistoryEntry>) -> Result<(), InterfaceDriverError> {
+        if self.record(current, Some(seq), &entry.state, &entry.hashes)? {
+            self.latest = Some(ContinuityCandidate {
+                current,
+                source_movement_seq: Some(seq),
+                state: entry.state.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, current: bool, seq: Option<u64>, state: &CodexContinuityState, hashes: &[String]) -> Result<bool, InterfaceDriverError> {
+        let generation = state.context_generation;
+        if !self.generations.insert(generation) {
+            return Err(InterfaceDriverError::FailedClosed("Codex continuity has an ambiguous context generation".into()));
+        }
+        if current {
+            self.outer = Some(self.outer.map_or(generation, |prior| prior.max(generation)));
+        }
+        if let Some(seq) = seq {
+            for hash in hashes {
+                self.pending_sources.entry(hash.clone()).and_modify(|first| *first = (*first).min(seq)).or_insert(seq);
+            }
+        }
+        Ok(self.latest.as_ref().is_none_or(|latest| generation > latest.state.context_generation))
     }
 
     fn finish(self, evidence: &[SessionContinuityEvidence<'_>]) -> Result<Option<CodexContinuityState>, InterfaceDriverError> {
@@ -253,11 +322,7 @@ pub(crate) fn recover_codex_continuity_from_current_session(
                     source_key
                 ))
             })?;
-            candidates.observe(ContinuityCandidate {
-                current: true,
-                source_movement_seq: Some(source_movement_seq),
-                state: parse_codex_continuity(raw, provider_interface, run)?,
-            })?;
+            candidates.observe_history(true, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
         }
         session_evidence.push(SessionContinuityEvidence {
             label: &artifact.label,
@@ -995,4 +1060,26 @@ pub(crate) fn reconcile_idle_transport_error(
     settle_unissued_calls(&mut settled,&bytes,&ctx.interface,|label,id|crate::life::absent_request(ctx,label,id))?;
     if read()?==bytes {*state=settled}
     Ok(())
+}
+
+#[tokio::test]
+async fn history_cache_does_not_authorize_other_coordinates_or_changed_payload() {
+    with_history_cache(async {
+        let provider = InterfaceId::new("world_provider_test");
+        let mut state = serde_json::json!({
+            "schema_version": 1, "provider_interface": "world_provider_test",
+            "run": "test", "thread_id": "thread",
+            "thread_shape_fingerprint": "a".repeat(64),
+            "context_generation": 1, "static_context_fingerprint": "b".repeat(64)
+        });
+        let first = historical_state(&state, &provider, "test").unwrap();
+        let second = historical_state(&state, &provider, "test").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut candidates = ContinuityCandidates::default();
+        candidates.observe_history(true, 1, first).unwrap();
+        assert!(candidates.observe_history(true, 2, second).is_err());
+        assert!(historical_state(&state, &provider, "other").is_err());
+        state["thread_id"] = "".into();
+        assert!(historical_state(&state, &provider, "test").is_err());
+    }).await;
 }

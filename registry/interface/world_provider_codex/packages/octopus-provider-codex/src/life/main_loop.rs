@@ -4,6 +4,15 @@ pub(crate) async fn codex_life(
     ctx: InterfaceLiftContext,
     expectation: ProviderLifeExpectation,
 ) -> Result<(), String> {
+    crate::handler::with_history_cache(crate::handler::with_catalog_cache(
+        run_provider_life(ctx, expectation),
+    )).await
+}
+
+async fn run_provider_life(
+    ctx: InterfaceLiftContext,
+    expectation: ProviderLifeExpectation,
+) -> Result<(), String> {
     let timer = octopus_run_authoring::HandoffTimer::start("life_open");
     crate::handler::bind_emitted_payload_limit(ctx.required_host_io_limits()?.max_payload_bytes)?;
     let descriptor = load_own_descriptor(&ctx)?;
