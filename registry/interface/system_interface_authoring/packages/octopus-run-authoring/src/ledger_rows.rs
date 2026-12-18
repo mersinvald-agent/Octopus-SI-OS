@@ -122,16 +122,37 @@ mod tests {
         let mut content = String::new();
         let mut hashes = Vec::new();
         for seq in 0..25 {
+            let mut grant = octopus_ledger::GrantProjection {
+                tools: vec![format!("tool-{seq}")],
+                role_artifacts: vec![format!("role-{seq}")],
+                ..Default::default()
+            };
+            grant
+                .artifact_access
+                .insert(format!("readable-{seq}"), Default::default());
+            let mut meta = octopus_ledger::InvocationMetadata::new(grant);
+            if seq == 24 {
+                meta = meta.with_runtime(octopus_ledger::RuntimeInvocationMetadata {
+                    run: "run_own".into(),
+                    ee: "ee_own".into(),
+                    worker: "worker_own".into(),
+                    checkpoint: "cp_own".into(),
+                    interface: "own".into(),
+                    epoch: 0,
+                    run_record_hash: None,
+                });
+            }
             let movement = Movement {
                 seq: octopus_ledger::Seq(seq), lamport: octopus_ledger::Lamport(seq + 1),
                 recorded_at_unix_ms: seq + 1, trace: octopus_ledger::TraceId(format!("trace-{seq}")),
                 kind: MovementKind::InterfaceOutbound,
                 from: Endpoint::Interface("source".into()),
                 to: Endpoint::Interface(if seq == 24 { "own".into() } else { format!("foreign-{seq}").into() }),
-                artifact: None,
-                invocation_metadata: Some(octopus_ledger::InvocationMetadata::new(octopus_ledger::GrantProjection {
-                    tools: vec![format!("tool-{seq}")], ..Default::default()
-                }).into()),
+                artifact: (seq == 24).then(|| ArtifactRef {
+                    id: ArtifactId::new("own.input:24"),
+                    content: ContentHash::of_bytes(b"own payload"),
+                }),
+                invocation_metadata: Some(meta.into()),
             };
             let row = octopus_ledger::encode_durable_movement_row(&movement, seq as usize, |_, bytes| {
                 let hash = ContentHash::of_bytes(bytes);
@@ -146,10 +167,29 @@ mod tests {
         let mut index = ProviderLedgerEvidenceIndex::new("own".into(), path.clone(), 1_048_576);
         index.catch_up().unwrap();
         assert_eq!(index.next_seq, 25);
+        // Outbound grants are integrity-checked on catch_up() and materialized lazily on query.
+        assert!(index.ledger.grants.lock().unwrap().0.is_empty());
+        let (_, outbound) = index
+            .exact_provider_source_outbound(&RunId::new("run_own"), &InterfaceId::new("own"), 24)
+            .unwrap();
+        assert!(outbound
+            .readable_artifacts
+            .contains(&ArtifactId::new("readable-24")));
+        assert_eq!(outbound.role_artifacts, vec!["role-24"]);
         let grants = index.ledger.grants.lock().unwrap();
         assert_eq!(grants.0.len(), 1);
         assert_eq!(grants.0[hashes.last().unwrap()].1.tools, ["tool-24"]);
         drop(grants);
+        // Corrupting own outbound metadata before lazy hydration fails closed.
+        let own_meta_path = metadata.join(hashes.last().unwrap().to_hex());
+        let own_meta_bytes = std::fs::read(&own_meta_path).unwrap();
+        let mut lazy_fail = ProviderLedgerEvidenceIndex::new("own".into(), path.clone(), 1_048_576);
+        lazy_fail.catch_up().unwrap();
+        std::fs::write(&own_meta_path, b"corrupt-own").unwrap();
+        assert!(lazy_fail
+            .exact_provider_source_outbound(&RunId::new("run_own"), &InterfaceId::new("own"), 24)
+            .is_err());
+        std::fs::write(&own_meta_path, own_meta_bytes).unwrap();
         // Unselected content remains integrity-checked, even though its full
         // authority is not retained by this provider's recovery index.
         std::fs::write(metadata.join(hashes[0].to_hex()), b"corrupt").unwrap();
@@ -253,6 +293,17 @@ impl LedgerRows {
         })
     }
 
+    pub(crate) fn decode_projected_preserving_inline_grant(
+        &self,
+        row: &[u8],
+        seq: u64,
+    ) -> Result<(Movement, Option<ContentHash>), String> {
+        let line = usize::try_from(seq).map_err(|_| "ledger row sequence overflow".to_string())?;
+        self.decoder
+            .decode_projection_preserving_inline_grant(row, line)
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn decode_with_grant_if(
         &self, row: &[u8], seq: u64, needs_grant: impl FnOnce(&Movement) -> bool,
     ) -> Result<Movement, String> {
@@ -270,7 +321,7 @@ impl LedgerRows {
         }
     }
 
-    fn grant(&self, content: ContentHash) -> Result<Option<Arc<octopus_ledger::GrantProjection>>, String> {
+    pub(crate) fn grant(&self, content: ContentHash) -> Result<Option<Arc<octopus_ledger::GrantProjection>>, String> {
         let path = self.metadata_dir.join(content.to_hex());
         let Some(fingerprint) = blob_fingerprint(&path) else { return Ok(None); };
         let mut grants = self.grants.lock().map_err(|_| "ledger grant index lock is poisoned".to_string())?;
@@ -279,8 +330,7 @@ impl LedgerRows {
         }
         let Ok(bytes) = std::fs::read(&path) else { return Ok(None); };
         if ContentHash::of_bytes(&bytes) != content { return Ok(None); }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(None); };
-        let Ok(grant) = serde_json::from_value::<octopus_ledger::GrantProjection>(value) else { return Ok(None); };
+        let Ok(grant) = serde_json::from_slice::<octopus_ledger::GrantProjection>(&bytes) else { return Ok(None); };
         if blob_fingerprint(&path) != Some(fingerprint) { return Ok(None); }
         let grant = Arc::new(grant);
         if grants.0.insert(content, (fingerprint, grant.clone())).is_none() {

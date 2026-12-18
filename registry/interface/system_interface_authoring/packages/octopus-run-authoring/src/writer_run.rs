@@ -1312,6 +1312,216 @@ pub(super) struct WriterHistory {
     voided: BTreeMap<u64, u64>,
     refused: BTreeMap<String, String>,
     cursor: Option<(u64, u64, ContentHash)>,
+    persisted_seq: u64,
+}
+
+const WRITER_HISTORY_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+const WRITER_HISTORY_CHECKPOINT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWriterHistory {
+    schema_version: u32,
+    movements_path: String,
+    target_path: String,
+    binding: WriterRunBinding,
+    first_row: (u64, ContentHash),
+    cursor: (u64, u64, ContentHash),
+    next_seq: u64,
+    current: String,
+    admitted_calls: BTreeSet<ContentHash>,
+    last_admission: Option<(CheckpointId, u64)>,
+    completed: BTreeMap<String, (u64, bool)>,
+    applied_calls: BTreeMap<String, u64>,
+    result_calls: BTreeMap<u64, ArtifactRef>,
+    result_links: BTreeMap<u64, result_transit::Link>,
+    row_hashes: BTreeMap<u64, ContentHash>,
+    receipts: BTreeMap<u64, ContentHash>,
+    last_applied_target: Option<(u64, String)>,
+    voided: BTreeMap<u64, u64>,
+    refused: BTreeMap<String, String>,
+}
+
+fn checkpoint_path(ctx: &InterfaceLiftContext, run: &RunId) -> PathBuf {
+    ctx.interface_var_dir()
+        .join("writer-history")
+        .join(format!("{}.json", run.as_str()))
+}
+
+fn read_first_row(
+    reader: &mut std::io::BufReader<std::fs::File>,
+    max_row_bytes: u64,
+) -> Option<(u64, ContentHash)> {
+    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let BoundedLedgerRow::Complete(row) = read_bounded_ledger_row(reader, max_row_bytes).ok()? else {
+        return None;
+    };
+    let end = reader.stream_position().ok()?;
+    Some((end, ContentHash::of_bytes(&row)))
+}
+
+fn load_checkpoint(
+    ctx: &InterfaceLiftContext,
+    binding: &WriterRunBinding,
+    movements_path: &str,
+    target_path: &str,
+    reader: &mut std::io::BufReader<std::fs::File>,
+    max_row_bytes: u64,
+) -> Option<WriterHistory> {
+    let loaded = (|| -> Option<WriterHistory> {
+        let path = checkpoint_path(ctx, &binding.run);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > WRITER_HISTORY_CHECKPOINT_MAX_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let saved: PersistedWriterHistory = serde_json::from_slice(&bytes).ok()?;
+        if saved.schema_version != WRITER_HISTORY_CHECKPOINT_SCHEMA_VERSION
+            || saved.movements_path != movements_path
+            || saved.target_path != target_path
+            || saved.binding != *binding
+            || saved.next_seq == 0
+            || saved.cursor.0 >= saved.cursor.1
+        {
+            return None;
+        }
+        let ledger_len = reader.get_ref().metadata().ok()?.len();
+        if ledger_len < saved.cursor.1 {
+            return None;
+        }
+        if read_first_row(reader, max_row_bytes) != Some(saved.first_row) {
+            return None;
+        }
+        reader.seek(std::io::SeekFrom::Start(saved.cursor.0)).ok()?;
+        let BoundedLedgerRow::Complete(row) = read_bounded_ledger_row(reader, max_row_bytes).ok()? else {
+            return None;
+        };
+        if ContentHash::of_bytes(&row) != saved.cursor.2
+            || reader.stream_position().ok()? != saved.cursor.1
+        {
+            return None;
+        }
+        if RunRecord::from_bytes(saved.current.as_bytes()).is_err() {
+            return None;
+        }
+        let last_applied_target = match saved.last_applied_target {
+            Some((seq, text)) => {
+                if RunRecord::from_bytes(text.as_bytes()).is_err() {
+                    return None;
+                }
+                Some((seq, text.into_bytes()))
+            }
+            None => None,
+        };
+        Some(WriterHistory {
+            binding: saved.binding,
+            next_seq: saved.next_seq,
+            current: saved.current.into_bytes(),
+            pending: None,
+            admitted_calls: saved.admitted_calls,
+            last_admission: saved.last_admission,
+            completed: saved.completed,
+            applied_calls: saved.applied_calls,
+            result_calls: saved.result_calls,
+            result_links: saved.result_links,
+            row_hashes: saved.row_hashes,
+            receipts: saved.receipts,
+            last_applied_target,
+            unresolved: None,
+            voided: saved.voided,
+            refused: saved.refused,
+            cursor: Some(saved.cursor),
+            persisted_seq: saved.next_seq,
+        })
+    })();
+    if loaded.is_none() {
+        let _ = reader.seek(std::io::SeekFrom::Start(0));
+    }
+    loaded
+}
+
+fn save_checkpoint(
+    ctx: &InterfaceLiftContext,
+    movements_path: &str,
+    target_path: &str,
+    history: &mut WriterHistory,
+    reader: &mut std::io::BufReader<std::fs::File>,
+    max_row_bytes: u64,
+) {
+    if history.pending.is_some()
+        || history.unresolved.is_some()
+        || history.next_seq <= history.persisted_seq
+    {
+        return;
+    }
+    let Some(cursor) = history.cursor else {
+        return;
+    };
+    let Some(first_row) = read_first_row(reader, max_row_bytes) else {
+        return;
+    };
+    let Ok(current) = std::str::from_utf8(&history.current) else {
+        return;
+    };
+    let last_applied_target = match &history.last_applied_target {
+        Some((seq, bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => Some((*seq, text.to_string())),
+            Err(_) => return,
+        },
+        None => None,
+    };
+    let payload = PersistedWriterHistory {
+        schema_version: WRITER_HISTORY_CHECKPOINT_SCHEMA_VERSION,
+        movements_path: movements_path.to_string(),
+        target_path: target_path.to_string(),
+        binding: history.binding.clone(),
+        first_row,
+        cursor,
+        next_seq: history.next_seq,
+        current: current.to_string(),
+        admitted_calls: history.admitted_calls.clone(),
+        last_admission: history.last_admission.clone(),
+        completed: history.completed.clone(),
+        applied_calls: history.applied_calls.clone(),
+        result_calls: history.result_calls.clone(),
+        result_links: history.result_links.clone(),
+        row_hashes: history.row_hashes.clone(),
+        receipts: history.receipts.clone(),
+        last_applied_target,
+        voided: history.voided.clone(),
+        refused: history.refused.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let path = checkpoint_path(ctx, &history.binding.run);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        history.binding.run.as_str(),
+        std::process::id(),
+        seq
+    ));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&staged)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&staged, &path)?;
+        octopus_file_storage::sync_directory_all(parent)
+    })();
+    if written.is_ok() {
+        history.persisted_seq = history.next_seq;
+    } else {
+        let _ = std::fs::remove_file(&staged);
+    }
 }
 
 fn writer(config: &RunAuthoringConfig) -> Result<CheckedRunWriter, String> {
@@ -1344,9 +1554,71 @@ fn with_history<T>(
 ) -> Result<T, String> {
     let binding = config.writer_run.as_ref().ok_or("writer Run not selected")?;
     let mut cache = cache.lock().map_err(|_| "writer evidence cache poisoned")?;
-    let mut current = match cache.remove(&binding.run) {
-        Some(saved) => saved,
-        None => WriterHistory {
+    let limits = ctx.required_host_io_limits()?;
+    let evidence = CheckedRunEvidence {
+        movements_path: &ctx.movements_path,
+        ledger_index_path: &ctx.ledger_index_path,
+        blobs_dir: &ctx.blobs_dir,
+        max_control_frame_bytes: limits.max_control_frame_bytes,
+        max_manifest_bytes: limits.max_manifest_bytes,
+        max_payload_bytes: limits.max_payload_bytes,
+    };
+    let mut reader = FileCheckedRunReader::open(&evidence, None)?.with_provider_context(ctx);
+    let target_path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
+        .map_err(|e| e.to_string())?
+        .join(format!("{}.json", config.run));
+    let canonical_movements_path = octopus_file_storage::canonicalize(&ctx.movements_path)
+        .unwrap_or_else(|_| ctx.movements_path.clone())
+        .to_string_lossy()
+        .into_owned();
+    let target_path_str = target_path.to_string_lossy().into_owned();
+    let mut current = if let Some(saved) = cache.remove(&binding.run) {
+        if saved.binding.run != binding.run
+            || saved.binding.initial_record != binding.initial_record
+            || saved.binding.initial_record_format != binding.initial_record_format
+        {
+            return Err("writer evidence cache declaration changed".into());
+        }
+        if let Some((start, end, hash)) = saved.cursor {
+            if reader
+                .reader
+                .get_ref()
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .len()
+                < end
+            {
+                return Err("writer evidence ledger was truncated".into());
+            }
+            reader
+                .reader
+                .seek(std::io::SeekFrom::Start(start))
+                .map_err(|e| e.to_string())?;
+            let BoundedLedgerRow::Complete(row) =
+                read_bounded_ledger_row(&mut reader.reader, limits.max_control_frame_bytes)?
+            else {
+                return Err("writer evidence cursor lost its durable boundary".into());
+            };
+            if ContentHash::of_bytes(&row) != hash
+                || reader.reader.stream_position().map_err(|e| e.to_string())? != end
+            {
+                return Err("writer evidence boundary changed".into());
+            }
+            reader.next_seq = saved.next_seq;
+        }
+        saved
+    } else if let Some(loaded) = load_checkpoint(
+        ctx,
+        binding,
+        &canonical_movements_path,
+        &target_path_str,
+        &mut reader.reader,
+        limits.max_control_frame_bytes,
+    ) {
+        reader.next_seq = loaded.next_seq;
+        loaded
+    } else {
+        WriterHistory {
             binding: binding.clone(),
             next_seq: 0,
             current: binding.initial_bytes()?,
@@ -1364,56 +1636,14 @@ fn with_history<T>(
             voided: BTreeMap::new(),
             refused: BTreeMap::new(),
             cursor: None,
-        },
-    };
-    if current.binding.run != binding.run || current.binding.initial_record != binding.initial_record || current.binding.initial_record_format != binding.initial_record_format {
-        return Err("writer evidence cache declaration changed".into());
-    }
-    let limits = ctx.required_host_io_limits()?;
-    let evidence = CheckedRunEvidence {
-        movements_path: &ctx.movements_path,
-        ledger_index_path: &ctx.ledger_index_path,
-        blobs_dir: &ctx.blobs_dir,
-        max_control_frame_bytes: limits.max_control_frame_bytes,
-        max_manifest_bytes: limits.max_manifest_bytes,
-        max_payload_bytes: limits.max_payload_bytes,
-    };
-    let mut reader = FileCheckedRunReader::open(&evidence, None)?.with_provider_context(ctx);
-    if let Some((start, end, hash)) = current.cursor {
-        if reader
-            .reader
-            .get_ref()
-            .metadata()
-            .map_err(|e| e.to_string())?
-            .len()
-            < end
-        {
-            return Err("writer evidence ledger was truncated".into());
+            persisted_seq: 0,
         }
-        reader
-            .reader
-            .seek(std::io::SeekFrom::Start(start))
-            .map_err(|e| e.to_string())?;
-        let BoundedLedgerRow::Complete(row) =
-            read_bounded_ledger_row(&mut reader.reader, limits.max_control_frame_bytes)?
-        else {
-            return Err("writer evidence cursor lost its durable boundary".into());
-        };
-        if ContentHash::of_bytes(&row) != hash
-            || reader.reader.stream_position().map_err(|e| e.to_string())? != end
-        {
-            return Err("writer evidence boundary changed".into());
-        }
-        reader.next_seq = current.next_seq;
-    }
+    };
     let mut last_start = None;
     let declared = writer(config)?;
     let mut indexed = reader.indexed_outbound_edges(&[
         (&declared.source, &declared.door), (&declared.door, &declared.owner),
     ])?;
-    let target_path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
-        .map_err(|e| e.to_string())?
-        .join(format!("{}.json", config.run));
     loop {
         if let Some(row) = indexed.as_mut().and_then(|rows| rows.pop_front()) {
             reader.reader.seek(std::io::SeekFrom::Start(row.start_offset)).map_err(|error| error.to_string())?;
@@ -1597,6 +1827,14 @@ fn with_history<T>(
             ContentHash::of_bytes(&row),
         ));
     }
+    save_checkpoint(
+        ctx,
+        &canonical_movements_path,
+        &target_path_str,
+        &mut current,
+        &mut reader.reader,
+        limits.max_control_frame_bytes,
+    );
     let selected = select(&current);
     cache.insert(binding.run.clone(), current);
     Ok(selected)
@@ -2227,5 +2465,401 @@ impl ProviderOutputHandoff {
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use octopus_interface_transport::InterfaceHostIoLimits;
+    use octopus_ledger::{GrantProjection, Lamport, Seq, TraceId};
+
+    fn write_blob_artifact(blobs_dir: &Path, label: &str, payload: &[u8]) -> ArtifactRef {
+        let payload_hash = ContentHash::of_bytes(payload);
+        std::fs::write(blobs_dir.join(payload_hash.to_hex()), payload).unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "label": label,
+            "payload_path": format!("{}.payload", payload_hash.to_hex()),
+            "payload_content_hash": payload_hash.to_hex(),
+        }))
+        .unwrap();
+        let manifest_hash = ContentHash::of_bytes(&manifest);
+        std::fs::write(blobs_dir.join(manifest_hash.to_hex()), &manifest).unwrap();
+        ArtifactRef {
+            id: ArtifactId::new(format!("{label}:{}", manifest_hash.to_hex())),
+            content: manifest_hash,
+        }
+    }
+
+    #[test]
+    fn writer_history_checkpoint_persists_reloads_advances_and_falls_back_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs_dir = dir.path().join("runs");
+        let blobs_dir = dir.path().join("blobs");
+        let var_dir = dir.path().join("var");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&var_dir).unwrap();
+        let movements_path = dir.path().join("movements.jsonl");
+        let ledger_index_path = dir.path().join("ledger-index.sqlite");
+
+        let owner = InterfaceId::new("system_owner_checkpoint_test");
+        let source = InterfaceId::new("system_source_checkpoint_test");
+        let door = InterfaceId::new("system_door_checkpoint_test");
+        let target_run = RunId::new("run_target_checkpoint_test");
+        let writer_run_id = RunId::new("run_writer_checkpoint_test");
+        let declared = CheckedRunWriter {
+            owner: owner.clone(),
+            source: source.clone(),
+            door: door.clone(),
+            tool: "file.write.test".into(),
+            call_label: "tool.call".into(),
+            result_label: "file.write.test.result".into(),
+        };
+
+        let mut target_val = json!({
+            "id": target_run,
+            "ee": "ee_test",
+            "worker": "system_worker_test",
+            "trace": format!("trace:{target_run}"),
+            "status": "idle",
+            "interface_state": {
+                owner.as_str(): {
+                    "owned_checkpoint_ids": ["cp_call", "cp_result"],
+                    "frontier_checkpoint_ids": ["cp_call", "cp_result"],
+                    "output_artifact_checkpoints": [],
+                }
+            },
+            "checkpoints": [
+                {
+                    "id": "cp_call",
+                    "run": target_run,
+                    "epoch": 0,
+                    "trace": format!("trace:{target_run}:cp_call"),
+                    "artifact_bindings": [],
+                    "required_verified_artifacts": [{
+                        "mark": "tool.call.allowed",
+                        "artifact_label": "tool.call",
+                        "verifier": "tool_call_allowed",
+                        "params": { "tools": ["file.write.test"] }
+                    }],
+                    "interface_binding": {
+                        "interface": source,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    },
+                    "outbound_interface_bindings": [{
+                        "interface": door,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    }]
+                },
+                {
+                    "id": "cp_result",
+                    "run": target_run,
+                    "epoch": 0,
+                    "trace": format!("trace:{target_run}:cp_result"),
+                    "artifact_bindings": [],
+                    "required_verified_artifacts": [],
+                    "interface_binding": {
+                        "interface": door,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    },
+                    "outbound_interface_bindings": [{
+                        "interface": owner,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    }]
+                }
+            ],
+            "active_checkpoints": ["cp_call", "cp_result"]
+        });
+        let writer_initial_val =
+            separate_owner_writer_run(&mut target_val, &declared, &writer_run_id).unwrap();
+        let mut target_bytes = JsonFormat::Compact.encode(&target_val).unwrap();
+        let mut writer_bytes = JsonFormat::Compact.encode(&writer_initial_val).unwrap();
+        let target_path = octopus_file_storage::canonicalize(&runs_dir)
+            .unwrap()
+            .join(format!("{target_run}.json"));
+        let writer_path = octopus_file_storage::canonicalize(&runs_dir)
+            .unwrap()
+            .join(format!("{writer_run_id}.json"));
+        std::fs::write(&target_path, &target_bytes).unwrap();
+        std::fs::write(&writer_path, &writer_bytes).unwrap();
+
+        let config = owner_config(&RunRecord::from_bytes(&target_bytes).unwrap(), &declared).unwrap();
+        let (arrivals, _arrivals_rx) = tokio::sync::mpsc::channel(1);
+        let ctx = InterfaceLiftContext::unprivileged(
+            owner.clone(),
+            dir.path().to_path_buf(),
+            None,
+            var_dir.clone(),
+            movements_path.clone(),
+            blobs_dir.clone(),
+            ledger_index_path,
+            BTreeMap::from([("run_records_root".into(), runs_dir.clone())]),
+            arrivals,
+            Default::default(),
+        )
+        .with_host_io_limits(InterfaceHostIoLimits {
+            max_control_frame_bytes: 1_048_576,
+            max_manifest_bytes: 1_048_576,
+            max_payload_bytes: 16 * 1024 * 1024,
+            max_stderr_bytes: 262_144,
+        })
+        .unwrap();
+
+        let mut rows: Vec<Movement> = Vec::new();
+        let append_transition = |step: u64,
+                                     target_bytes: &mut Vec<u8>,
+                                     writer_bytes: &mut Vec<u8>,
+                                     rows: &mut Vec<Movement>| {
+            let mut next_target_val: Value = serde_json::from_slice(target_bytes).unwrap();
+            let cp_id = format!("cp_step_{step}");
+            next_target_val["interface_state"][owner.as_str()]["owned_checkpoint_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(cp_id));
+            next_target_val["active_checkpoints"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(cp_id));
+            next_target_val["checkpoints"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": cp_id,
+                    "run": target_run,
+                    "epoch": 0,
+                    "trace": format!("trace:{target_run}:{cp_id}"),
+                    "artifact_bindings": [],
+                    "required_verified_artifacts": [],
+                    "interface_binding": {
+                        "interface": owner,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    },
+                    "outbound_interface_bindings": [{
+                        "interface": owner,
+                        "config": { "artifact_policy": { "mode": "all" } }
+                    }]
+                }));
+            let next_target_bytes = JsonFormat::Compact.encode(&next_target_val).unwrap();
+            let next_writer_bytes =
+                next_writer(writer_bytes, &config, JsonFormat::Compact, step).unwrap();
+            let correlation = format!("writer-step-{step}");
+            let args = OrderedArguments {
+                ordered: true,
+                writes: vec![
+                    OrderedEntry::prepare(
+                        writer_path.clone(),
+                        writer_bytes,
+                        &next_writer_bytes,
+                        Some(JsonFormat::Compact),
+                    )
+                    .unwrap(),
+                    OrderedEntry::prepare(
+                        target_path.clone(),
+                        target_bytes,
+                        &next_target_bytes,
+                        Some(JsonFormat::Compact),
+                    )
+                    .unwrap(),
+                ],
+            };
+            let call_payload = serde_json::to_vec(&json!({
+                "tool": declared.tool,
+                "correlation_id": correlation,
+                "arguments": args,
+            }))
+            .unwrap();
+            let call_ref = write_blob_artifact(&blobs_dir, &declared.call_label, &call_payload);
+            let writer_before_hash = ContentHash::of_bytes(writer_bytes).to_hex();
+            std::fs::write(blobs_dir.join(&writer_before_hash), &*writer_bytes).unwrap();
+            let writer_before_rec = RunRecord::from_bytes(writer_bytes).unwrap();
+            let call_cp = writer_before_rec
+                .checkpoints
+                .iter()
+                .find(|cp| cp.inbound_interface() == Some(&declared.source))
+                .unwrap();
+            let call_meta = InvocationMetadata::new(GrantProjection {
+                tools: vec![declared.tool.clone()],
+                interfaces: vec![declared.door.to_string()],
+                ..Default::default()
+            })
+            .with_runtime(octopus_ledger::RuntimeInvocationMetadata {
+                run: writer_before_rec.id.clone(),
+                ee: writer_before_rec.ee.clone(),
+                worker: writer_before_rec.worker.clone(),
+                checkpoint: call_cp.id.clone(),
+                interface: declared.door.clone(),
+                epoch: call_cp.epoch.0,
+                run_record_hash: Some(writer_before_hash),
+            })
+            .with_outbound_interface_bindings(vec![declared.door.clone()])
+            .with_checkpoint_binding_policy(CheckpointBindingPolicySnapshot {
+                inbound: call_cp.interface_binding.clone().unwrap(),
+                outbound: call_cp.outbound_interface_bindings.clone(),
+            })
+            .with_required_verified_artifacts(call_cp.required_verified_artifacts.clone())
+            .with_checkpoint_admission(octopus_ledger::CheckpointAdmissionMetadata {
+                artifact_label: declared.call_label.clone(),
+                required_artifact_labels: vec![declared.call_label.clone()],
+                complete: true,
+            });
+            let call_seq = rows.len() as u64;
+            rows.push(Movement {
+                seq: Seq(call_seq),
+                lamport: Lamport(call_seq + 1),
+                recorded_at_unix_ms: call_seq + 1,
+                trace: TraceId(format!("trace-call-{step}")),
+                kind: MovementKind::InterfaceOutbound,
+                from: Endpoint::Interface(declared.source.clone()),
+                to: Endpoint::Interface(declared.door.clone()),
+                artifact: Some(call_ref),
+                invocation_metadata: Some(call_meta.into()),
+            });
+
+            let result_payload = serde_json::to_vec(&json!({
+                "label": declared.result_label,
+                "tool": declared.tool,
+                "correlation_id": correlation,
+                "ok": true,
+                "body": {
+                    "result": "ordered_file_writes",
+                    "writes": [
+                        {
+                            "path": writer_path,
+                            "before_hash": ContentHash::of_bytes(writer_bytes).to_hex(),
+                            "after_hash": ContentHash::of_bytes(&next_writer_bytes).to_hex(),
+                            "observed_hash": ContentHash::of_bytes(&next_writer_bytes).to_hex(),
+                            "bytes": next_writer_bytes.len(),
+                            "outcome": "applied",
+                            "error": null
+                        },
+                        {
+                            "path": target_path,
+                            "before_hash": ContentHash::of_bytes(target_bytes).to_hex(),
+                            "after_hash": ContentHash::of_bytes(&next_target_bytes).to_hex(),
+                            "observed_hash": ContentHash::of_bytes(&next_target_bytes).to_hex(),
+                            "bytes": next_target_bytes.len(),
+                            "outcome": "applied",
+                            "error": null
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+            let result_ref =
+                write_blob_artifact(&blobs_dir, &declared.result_label, &result_payload);
+            let writer_after_hash = ContentHash::of_bytes(&next_writer_bytes).to_hex();
+            std::fs::write(blobs_dir.join(&writer_after_hash), &next_writer_bytes).unwrap();
+            let writer_after_rec = RunRecord::from_bytes(&next_writer_bytes).unwrap();
+            let result_cp = writer_after_rec
+                .checkpoints
+                .iter()
+                .find(|cp| cp.inbound_interface() == Some(&declared.door))
+                .unwrap();
+            let result_meta = InvocationMetadata::new(GrantProjection::default())
+                .with_runtime(octopus_ledger::RuntimeInvocationMetadata {
+                    run: writer_after_rec.id.clone(),
+                    ee: writer_after_rec.ee.clone(),
+                    worker: writer_after_rec.worker.clone(),
+                    checkpoint: result_cp.id.clone(),
+                    interface: declared.owner.clone(),
+                    epoch: result_cp.epoch.0,
+                    run_record_hash: Some(writer_after_hash),
+                })
+                .with_outbound_interface_bindings(vec![declared.owner.clone()])
+                .with_checkpoint_binding_policy(CheckpointBindingPolicySnapshot {
+                    inbound: result_cp.interface_binding.clone().unwrap(),
+                    outbound: result_cp.outbound_interface_bindings.clone(),
+                })
+                .with_checkpoint_admission(octopus_ledger::CheckpointAdmissionMetadata {
+                    artifact_label: declared.result_label.clone(),
+                    required_artifact_labels: vec![],
+                    complete: true,
+                });
+            let result_seq = rows.len() as u64;
+            rows.push(Movement {
+                seq: Seq(result_seq),
+                lamport: Lamport(result_seq + 1),
+                recorded_at_unix_ms: result_seq + 1,
+                trace: TraceId(format!("trace-result-{step}")),
+                kind: MovementKind::InterfaceOutbound,
+                from: Endpoint::Interface(declared.door.clone()),
+                to: Endpoint::Interface(declared.owner.clone()),
+                artifact: Some(result_ref),
+                invocation_metadata: Some(result_meta.into()),
+            });
+
+            *target_bytes = next_target_bytes;
+            *writer_bytes = next_writer_bytes;
+            std::fs::write(&target_path, &*target_bytes).unwrap();
+            std::fs::write(&writer_path, &*writer_bytes).unwrap();
+            let ledger_text = rows
+                .iter()
+                .map(|row| format!("{}\n", serde_json::to_string(row).unwrap()))
+                .collect::<String>();
+            std::fs::write(&movements_path, ledger_text).unwrap();
+        };
+
+        // Transition 1: cold replay writes the persisted checkpoint.
+        append_transition(1, &mut target_bytes, &mut writer_bytes, &mut rows);
+        let cache1 = Mutex::new(BTreeMap::new());
+        let first = with_history(&ctx, &cache1, &config, WriterHistory::clone).unwrap();
+        assert_eq!(first.next_seq, 2);
+        assert_eq!(first.persisted_seq, 2);
+        assert_eq!(first.completed.len(), 1);
+        assert_eq!(first.last_applied_target.as_ref().unwrap().1, target_bytes);
+        let cp_file = checkpoint_path(&ctx, &writer_run_id);
+        assert!(cp_file.is_file());
+
+        // Fresh process cache reloads the persisted checkpoint without full replay.
+        let cache2 = Mutex::new(BTreeMap::new());
+        let reloaded = with_history(&ctx, &cache2, &config, WriterHistory::clone).unwrap();
+        assert_eq!(reloaded.next_seq, first.next_seq);
+        assert_eq!(reloaded.persisted_seq, first.persisted_seq);
+        assert_eq!(reloaded.current, first.current);
+        assert_eq!(reloaded.completed, first.completed);
+        assert_eq!(reloaded.applied_calls, first.applied_calls);
+        assert_eq!(reloaded.last_applied_target, first.last_applied_target);
+        assert_eq!(reloaded.cursor, first.cursor);
+        assert_eq!(reloaded.receipts, first.receipts);
+
+        // Transition 2: fresh cache reloads seq 2 checkpoint and advances incrementally to seq 4.
+        append_transition(2, &mut target_bytes, &mut writer_bytes, &mut rows);
+        let cache3 = Mutex::new(BTreeMap::new());
+        let advanced = with_history(&ctx, &cache3, &config, WriterHistory::clone).unwrap();
+        assert_eq!(advanced.next_seq, 4);
+        assert_eq!(advanced.persisted_seq, 4);
+        assert_eq!(advanced.completed.len(), 2);
+        assert_eq!(
+            advanced.last_applied_target.as_ref().unwrap().1,
+            target_bytes
+        );
+
+        // Corrupt checkpoint JSON falls back cleanly to full replay and re-saves.
+        std::fs::write(&cp_file, b"{corrupt checkpoint").unwrap();
+        let cache4 = Mutex::new(BTreeMap::new());
+        let recovered_corrupt = with_history(&ctx, &cache4, &config, WriterHistory::clone).unwrap();
+        assert_eq!(recovered_corrupt.next_seq, 4);
+        assert_eq!(recovered_corrupt.completed, advanced.completed);
+        assert_eq!(recovered_corrupt.current, advanced.current);
+
+        // Mismatched first_row digest in checkpoint falls back cleanly to full replay.
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&cp_file).unwrap()).unwrap();
+        saved["first_row"][1] = json!(ContentHash::of_bytes(b"different-first-row"));
+        std::fs::write(&cp_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let cache5 = Mutex::new(BTreeMap::new());
+        let recovered_first_row =
+            with_history(&ctx, &cache5, &config, WriterHistory::clone).unwrap();
+        assert_eq!(recovered_first_row.next_seq, 4);
+        assert_eq!(recovered_first_row.completed, advanced.completed);
+
+        // Mismatched cursor digest in checkpoint falls back cleanly to full replay.
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&cp_file).unwrap()).unwrap();
+        saved["cursor"][2] = json!(ContentHash::of_bytes(b"different-cursor-row"));
+        std::fs::write(&cp_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let cache6 = Mutex::new(BTreeMap::new());
+        let recovered_cursor = with_history(&ctx, &cache6, &config, WriterHistory::clone).unwrap();
+        assert_eq!(recovered_cursor.next_seq, 4);
+        assert_eq!(recovered_cursor.completed, advanced.completed);
     }
 }

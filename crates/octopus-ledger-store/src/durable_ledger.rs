@@ -113,7 +113,7 @@ struct CachedMetadata<T> {
     byte_len: usize,
 }
 
-const VALIDATED_GRANT_ENTRIES: usize = 256;
+const VALIDATED_GRANT_ENTRIES: usize = 1024;
 
 #[derive(Default)]
 struct MetadataValueCache<T, const MAX_ENTRIES: usize> {
@@ -239,6 +239,26 @@ impl DurableMovementDecoder {
             };
         }
         Ok((movement, grant_content))
+    }
+
+    /// Decode one durable row, validating any content-addressed grant and
+    /// returning its exact `ContentHash` without materializing the full
+    /// `GrantProjection`. Legacy inline grants remain intact on `Movement`.
+    pub fn decode_projection_preserving_inline_grant(
+        &self,
+        row: &[u8],
+        line: usize,
+    ) -> LedgerResult<(Movement, Option<ContentHash>)> {
+        let mut pinned_grant = None;
+        let movement = decode_durable_movement_row(row, line, |kind, hash| match kind {
+            DurableMetadataContent::Grant => {
+                let interfaces = self.validate_grant(hash, line)?;
+                pinned_grant = Some(hash);
+                Ok(serde_json::json!({"interfaces": interfaces}))
+            }
+            DurableMetadataContent::ArtifactBindingRefs => self.metadata_value(hash, line),
+        })?;
+        Ok((movement, pinned_grant))
     }
 
     pub fn validated_grant_count(&self) -> LedgerResult<usize> {

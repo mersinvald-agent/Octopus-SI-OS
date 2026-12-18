@@ -1,6 +1,7 @@
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Link {
     before: ContentHash,
     after: ContentHash,

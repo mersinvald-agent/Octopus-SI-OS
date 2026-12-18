@@ -482,7 +482,7 @@ fn validate_static_revision_evidence(
     }
     let writers = declared_writer_closure(&original, vec![writer.clone()])?;
     let start = reader.concurrent_writer_start(path, &original, &bytes, source.seq, &writers)?;
-    let mut history = PayloadHistoryReader(reader as &mut dyn CheckedRunEvidenceReader);
+    let mut history = PayloadHistoryReader(reader as &mut dyn CheckedRunEvidenceReader, index);
     let chain = checked_run_file_chain_with_reader(&mut history, path, &bytes, CheckedRunTarget::Snapshot(current),
         start, start.checked_add(1).ok_or("failed source history overflow")?, Some(before_seq), &writers, &[], None, None)
         .map_err(String::from)?;
@@ -647,12 +647,15 @@ pub(super) fn payload_readiness(
     source: &InterfaceId,
     before_seq: u64,
 ) -> Result<bool, String> {
-    let mut index = ProviderLedgerEvidenceIndex::with_spotlight(
+    let shared = ProviderLedgerEvidenceIndex::shared(
         writer.owner.clone(),
         evidence.movements_path.to_path_buf(),
         evidence.max_control_frame_bytes,
         evidence.ledger_index_path,
     );
+    let mut index = shared
+        .lock()
+        .map_err(|_| "provider ledger evidence index lock is poisoned".to_string())?;
     index.catch_up()?;
     let mut reader = FileCheckedRunReader::open(evidence, None)?;
     payload_index_ready(&mut reader, &index, path, current, writer, source, before_seq.min(index.next_seq))
@@ -679,7 +682,7 @@ pub(super) fn reader_payload_readiness<R: CheckedRunEvidenceReader + ?Sized>(
     payload_index_ready(reader, &index, path, current, writer, source, before_seq)
 }
 
-struct PayloadHistoryReader<'a, R: ?Sized>(&'a mut R);
+struct PayloadHistoryReader<'a, R: ?Sized>(&'a mut R, &'a ProviderLedgerEvidenceIndex);
 
 impl<R: CheckedRunEvidenceReader + ?Sized> CheckedRunEvidenceReader for PayloadHistoryReader<'_, R> {
     fn max_payload_bytes(&self) -> u64 { self.0.max_payload_bytes() }
@@ -702,9 +705,26 @@ impl<R: CheckedRunEvidenceReader + ?Sized> CheckedRunEvidenceReader for PayloadH
         self.0.concurrent_writer_start(path, record, before, after_seq, writers)
     }
     fn input_payloads_ready(&mut self, path: &Path, current: &[u8], writer: &CheckedRunWriter, source: &InterfaceId, before_seq: u64) -> Result<bool, String> {
+        if writer.owner == self.1.interface && before_seq <= self.1.next_seq {
+            return payload_index_ready(self.0, self.1, path, current, writer, source, before_seq);
+        }
         self.0.input_payloads_ready(path, current, writer, source, before_seq)
     }
     fn input_rearm_ready(&mut self, record: &RunRecord, provider: &InterfaceId, before_seq: u64) -> Result<bool, String> {
+        if *provider == self.1.interface && before_seq <= self.1.next_seq {
+            let Some(pending) = ready_pending(record, provider)? else {
+                return Ok(false);
+            };
+            if !all_admitted(self.1, &pending, record, provider, before_seq)? {
+                return Ok(false);
+            }
+            for item in &pending.items {
+                if self.0.artifact(&pending_ref(item)?)?.0.label != item.artifact_label {
+                    return Err("input rearm pending artifact changed its label".into());
+                }
+            }
+            return Ok(true);
+        }
         self.0.input_rearm_ready(record, provider, before_seq)
     }
 }
@@ -744,7 +764,7 @@ fn completed_inputs<R: CheckedRunEvidenceReader + ?Sized>(
     let (source, before, original) = anchor.ok_or("payload readiness lost its input history anchor")?;
     let writers = declared_writer_closure(&original, vec![writer.clone()])?;
     let start = reader.concurrent_writer_start(path, &original, &before, source, &writers)?;
-    let mut replay = PayloadHistoryReader(reader);
+    let mut replay = PayloadHistoryReader(reader, index);
     let chain = match checked_run_file_chain_with_reader(&mut replay, path, &before, CheckedRunTarget::Snapshot(current),
         start, start.checked_add(1).ok_or("payload readiness history interval overflow")?, Some(before_seq), &writers, &[], None, None) {
         Ok(chain) => chain,
@@ -864,14 +884,20 @@ pub(super) fn readiness(
     let Some(pending) = ready_pending(record, provider)? else {
         return Ok(false);
     };
-    let mut index = ProviderLedgerEvidenceIndex::with_spotlight(
+    let shared = ProviderLedgerEvidenceIndex::shared(
         provider.clone(),
         evidence.movements_path.to_path_buf(),
         evidence.max_control_frame_bytes,
         evidence.ledger_index_path,
     );
-    index.catch_up()?;
-    if !all_admitted(&index, &pending, record, provider, before_seq)? {
+    let admitted = {
+        let mut index = shared
+            .lock()
+            .map_err(|_| "provider ledger evidence index lock is poisoned".to_string())?;
+        index.catch_up()?;
+        all_admitted(&index, &pending, record, provider, before_seq)?
+    };
+    if !admitted {
         return Ok(false);
     }
     for item in &pending.items {

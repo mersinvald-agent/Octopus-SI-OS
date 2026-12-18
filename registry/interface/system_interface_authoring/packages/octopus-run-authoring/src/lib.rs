@@ -248,6 +248,12 @@ enum UniqueArrivalCoordinate {
     Repeated,
 }
 
+#[derive(Clone)]
+struct PendingArrivalProof {
+    movement: Movement,
+    pinned_grant: Option<ContentHash>,
+}
+
 struct ProviderLedgerEvidenceIndex {
     interface: InterfaceId,
     movements_path: PathBuf,
@@ -269,10 +275,11 @@ struct ProviderLedgerEvidenceIndex {
     session_provider_arrivals: HashMap<(String, String, String), BTreeSet<u64>>,
     session_provider_inputs: HashMap<(String, String), BTreeMap<u64, String>>,
     coordinate_arrivals: HashMap<(String, RuntimeCoordinateKey), UniqueEvidence>,
-    pending_arrival_proofs: HashMap<(String, RuntimeCoordinateKey), Movement>,
+    pending_arrival_proofs: HashMap<(String, RuntimeCoordinateKey), PendingArrivalProof>,
     mark_arrival_coordinates: HashMap<(String, String, String, u64), UniqueArrivalCoordinate>,
     coordinate_artifacts: HashMap<RuntimeCoordinateKey, Vec<(ArtifactRef, u64)>>,
     coordinate_outbounds: HashMap<RuntimeCoordinateKey, Vec<IndexedOutboundArtifact>>,
+    pending_outbound_grants: HashMap<u64, ContentHash>,
     readable_artifact_sets: std::collections::HashSet<Arc<BTreeSet<ArtifactId>>>,
     last_read_authority: Option<(BTreeMap<String, octopus_policy::ArtifactAccess>, Arc<BTreeSet<ArtifactId>>)>,
     coordinate_marks: HashMap<(String, RuntimeCoordinateKey, String, String), UniqueEvidence>,
