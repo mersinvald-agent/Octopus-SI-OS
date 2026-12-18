@@ -1,5 +1,64 @@
 use super::*;
 
+pub(crate) enum DeferredTurnPoll {
+    NoneReady,
+    Ready(u64, Box<QueuedTurn>),
+    RetiredFailed,
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn poll_deferred_provider_turns(
+    ctx: &InterfaceLiftContext,
+    descriptor: &InterfaceDescriptor,
+    deferred_turns: &mut BTreeMap<u64, DeferredProviderTurn>,
+    interrupted_effects: &InterruptedEffectArbiter,
+    driver: Option<&CodexAppServerInterfaceDriver>,
+    active_controls: &ActiveTurnControls,
+    next_seq: u64,
+) -> Result<DeferredTurnPoll, String> {
+    let mut failed = None;
+    for (&seq, deferred) in deferred_turns.range(..next_seq) {
+        if !interrupted_effects.reconciled(&deferred.run).await?
+            || run_holds_open_request(driver, &deferred.run).await
+        {
+            continue;
+        }
+        match prepare_deferred_provider_turn(ctx, descriptor, &deferred.run, deferred, active_controls).await {
+            Ok(DeferredTurnReadiness::AwaitingSessionSettlement) => {}
+            Ok(DeferredTurnReadiness::Ready(turn)) => {
+                return Ok(DeferredTurnPoll::Ready(seq, Box::new(turn)));
+            }
+            Err(error) => {
+                if ctx.cancel.is_cancelled() {
+                    return Ok(DeferredTurnPoll::Cancelled);
+                }
+                failed = Some((seq, deferred.run.clone(), error));
+                break;
+            }
+        }
+    }
+    if let Some((seq, run, error)) = failed {
+        let message = format!("provider could not resume queued movement {seq}: {error}");
+        report_provider_source_failure(ctx, &run, seq, &message)
+            .await
+            .map_err(|failure| format!("{message}; recording the failure also failed: {failure}"))?;
+        // The terminal failure is durably recorded against this movement. Retire its deferred
+        // journal so the provider does not loop in coma on the same unresumable movement.
+        tracing::warn!(
+            interface = ctx.interface.as_str(),
+            run = run.as_str(),
+            seq,
+            error = %error,
+            "retiring deferred provider turn after recording terminal resume failure"
+        );
+        deferred_turns.remove(&seq);
+        remove_deferred_provider_turn(ctx, seq)?;
+        return Ok(DeferredTurnPoll::RetiredFailed);
+    }
+    Ok(DeferredTurnPoll::NoneReady)
+}
+
 pub(crate) async fn codex_life(
     ctx: InterfaceLiftContext,
     expectation: ProviderLifeExpectation,
@@ -160,29 +219,31 @@ pub(crate) async fn codex_life(
             shutdown_driver(&ctx, &mut driver).await?;
             return result;
         }
-        let mut ready_deferred = None;
-        for (&seq, deferred) in deferred_turns.range(..reader.next_seq()) {
-            if !interrupted_effects.reconciled(&deferred.run).await?
-                || run_holds_open_request(driver.as_deref(), &deferred.run).await
-            {
+        let ready_deferred = match poll_deferred_provider_turns(
+            &ctx,
+            &descriptor,
+            &mut deferred_turns,
+            &interrupted_effects,
+            driver.as_deref(),
+            &active_controls,
+            reader.next_seq(),
+        )
+        .await?
+        {
+            DeferredTurnPoll::NoneReady => None,
+            DeferredTurnPoll::Ready(seq, turn) => Some((seq, *turn)),
+            DeferredTurnPoll::RetiredFailed => {
+                last_work = tokio::time::Instant::now();
                 continue;
             }
-            match prepare_deferred_provider_turn(&ctx, &descriptor, &deferred.run, deferred, &active_controls).await {
-                Ok(DeferredTurnReadiness::AwaitingSessionSettlement) => {}
-                Ok(DeferredTurnReadiness::Ready(turn)) => {
-                    ready_deferred = Some((seq, turn));
-                    break;
-                }
-                Err(error) => {
-                    if !ctx.cancel.is_cancelled() {
-                        let message = format!("provider could not resume queued movement {seq}: {error}");
-                        report_provider_source_failure(&ctx, &deferred.run, seq, &message).await
-                            .map_err(|failure| format!("{message}; recording the failure also failed: {failure}"))?;
-                    }
-                    return Err(error);
-                }
+            DeferredTurnPoll::Cancelled => {
+                finish_active_controls(&active_controls).await;
+                control_task.abort();
+                let _ = control_task.await;
+                shutdown_driver(&ctx, &mut driver).await?;
+                return Ok(());
             }
-        }
+        };
         if let Some((seq, turn)) = ready_deferred {
             last_work = tokio::time::Instant::now();
             let DeferredProviderTurn { run, .. } = deferred_turns
