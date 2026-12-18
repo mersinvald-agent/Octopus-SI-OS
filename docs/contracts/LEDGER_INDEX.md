@@ -223,3 +223,24 @@ the same rule before reusing its canonical blob.
 
 A run is rebuilt from its record and the
 movements recorded against it. A stopped process loses no state.
+
+### Initial delivery and checkpoint reuse
+
+A spawned reader may ask for an initial delivery cut as its first message
+on the private supervisor pipe. The ledger owner records every outbound
+destination and every source of a refused delivery during the verified boot
+fold. Only a reader absent from both sets and able to read every row under
+its size limit can use that boot boundary. The reply binds the descriptor,
+interface, named reader and one-shot challenge to the boot cut and current
+head. Neither environment flags nor a SQLite result convey that authority.
+
+The tool door uses this only for a missing primary cursor. It checks the
+ledger identity, prefix bytes, boundary and extension, then reads every
+post-boot row normally, including deliveries racing activation. A crash
+before committing a delivery does not persist a skip. A new boot rebuilds
+the proof from the durable log; there is no reusable seed file.
+
+Offline v4 writer rotation can extend a compatible pinned delivery image.
+It checks the previous prefix and external dependencies before applying
+the suffix. Rotation does not relax the ownership seal or its independent
+high-water journal, and does not change the on-disk image format.

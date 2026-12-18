@@ -212,7 +212,7 @@ pub(crate) fn indexed_calls(
             return Err("historical writer boundary changed".into());
         }
     }
-    let mut hits: Vec<_> = proof.calls.iter().map(|c| c.0).collect();
+    let mut hits = Vec::new();
     if upper > proof.upper {
         for (from, to) in &proof.edges {
             hits.extend(
@@ -221,7 +221,7 @@ pub(crate) fn indexed_calls(
             );
         }
     }
-    let new = &mut hits[proof.calls.len()..];
+    let new = hits.as_mut_slice();
     new.sort_unstable_by_key(|r| r.seq);
     if upper > proof.upper {
         let mut cuts = vec![(proof.upper, proof.end)];
@@ -264,7 +264,20 @@ pub(crate) fn indexed_calls(
     } else if upper == proof.upper && end != proof.end {
         return Err("indexed writer boundary changed".into());
     }
-    for (i, r) in hits.iter().take_while(|r| r.seq < upper).enumerate() {
+    // Block certification already covers the old row bytes. Only the
+    // external metadata pins can change independently. On a pin miss,
+    // reload and compare the exact row before decoding it again.
+    let old = proof.calls.partition_point(|(r, _, _)| r.seq < upper);
+    let mut stale = Vec::new();
+    {
+        let pins = reader.rows.writer_metadata.lock().map_err(|_| "writer metadata cache poisoned")?;
+        for (range, digest, _) in &proof.calls[..old] {
+            if !pins.get(digest).is_some_and(|files| files.iter().all(|(p, fp)| blob_fingerprint(p) == Some(*fp))) {
+                stale.push((*range, Some(*digest)));
+            }
+        }
+    }
+    for (r, expected) in stale.into_iter().chain(hits.into_iter().map(|r| (r, None))) {
         let mut bytes = vec![
             0;
             usize::try_from(r.end_offset - r.start_offset)
@@ -274,7 +287,9 @@ pub(crate) fn indexed_calls(
             .and_then(|_| file.read_exact(&mut bytes))
             .map_err(|e| e.to_string())?;
         let digest = ContentHash::of_bytes(&bytes);
-        if i == proof.calls.len() {
+        if let Some(expected) = expected {
+            if digest != expected { return Err("indexed writer bytes changed".into()); }
+        } else {
             let (m, _) = reader
                 .rows
                 .decoder
@@ -284,11 +299,9 @@ pub(crate) fn indexed_calls(
             if m.seq.0 != r.seq || !writers.iter().any(|w| call.writes_through(w)) {
                 return Err("writer edge changed".into());
             }
-            proof.calls.push((*r, digest, call));
+            proof.calls.push((r, digest, call));
         }
-        if proof.calls[i].1 != digest {
-            return Err("indexed writer bytes changed".into());
-        }
+
         reader
             .rows
             .validate_writer_metadata(r.seq, &bytes, digest)?;

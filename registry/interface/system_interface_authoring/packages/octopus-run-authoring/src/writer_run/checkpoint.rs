@@ -351,11 +351,17 @@ impl ProviderHandoffSession {
             dependencies: Dependencies::default(),
         };
         let mut migrating = None;
+        #[cfg(unix)]
+        let mut projection = None;
         if let Some((bytes, digest)) = prior {
             let e = decode(bytes, digest)?;
             let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
             let hasher = check_prefix(ctx, end, &e.prefix)?;
             if compatible(ctx, c, &e)? {
+                #[cfg(unix)]
+                if let Some(image) = authenticated(bytes, digest)?.1 {
+                    projection = Some((image, e.prefix.clone(), end));
+                }
                 let (state, cap) = resume(ctx, c, e, end, hasher)?;
                 states.insert(run.clone(), state);
                 capture = cap;
@@ -398,7 +404,7 @@ impl ProviderHandoffSession {
             return Err("writer checkpoint over budget".into());
         }
         #[cfg(unix)]
-        let (bytes,digest)=package(ctx,bytes)?;
+        let (bytes,digest)=package(ctx,bytes,projection)?;
         #[cfg(not(unix))]
         let digest=pin(&bytes);
         let mut destination = self
@@ -710,14 +716,14 @@ fn authenticated<'a>(bytes:&'a [u8],trusted:&str)->Result<(&'a [u8],Option<&'a [
 }
 
 #[cfg(unix)]
-fn package(ctx:&InterfaceLiftContext,writer:Vec<u8>)->Result<(Vec<u8>,String),String>{
+fn package(ctx:&InterfaceLiftContext,writer:Vec<u8>,prior:Option<(&[u8],String,u64)>)->Result<(Vec<u8>,String),String>{
     let envelope:Envelope=serde_json::from_slice(&writer).map_err(|e|e.to_string())?;
     let (_,end,_)=envelope.state.cursor.ok_or("no checkpoint position")?;
     let mut bytes=FORMAT.to_vec();
     bytes.extend_from_slice(&(writer.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&writer);
     let max_row=ctx.required_host_io_limits()?.max_control_frame_bytes.max(1024);
-    let bytes=crate::checkpoint_image::issue(ctx,end,&envelope.prefix,max_row,bytes)?;
+    let bytes=crate::checkpoint_image::issue(ctx,end,&envelope.prefix,max_row,bytes,prior)?;
     if bytes.len()>MAX{return Err("writer image over budget".into())}
     let digest=pin(&bytes);
     Ok((bytes,digest))

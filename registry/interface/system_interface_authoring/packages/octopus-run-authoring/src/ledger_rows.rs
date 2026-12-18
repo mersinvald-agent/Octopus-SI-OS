@@ -373,7 +373,7 @@ impl LedgerRows {
             }
         }).map_err(|error| error.to_string())?;
         if stable && pins.iter().all(|(path, fp)| blob_fingerprint(path) == Some(*fp)) {
-            if cache.len() >= 4096 { cache.clear(); }
+            if cache.len() >= WRITER_PIN_LIMIT { cache.clear(); }
             cache.insert(digest, pins);
         }
         Ok(())
@@ -570,6 +570,10 @@ struct WriterCallFacts {
     call: Result<(String, Option<Option<String>>), String>,
 }
 
+// Match the detached conflict index budget. A FIFO smaller than a
+// sequentially revisited edge evicts the next entry on every lookup.
+const WRITER_PIN_LIMIT: usize = 32768;
+
 struct KnownWriterCall {
     manifest: BlobFingerprint,
     payload_path: PathBuf,
@@ -610,7 +614,7 @@ fn writer_call_facts(evidence: &CheckedRunEvidence<'_>, artifact: &ArtifactRef) 
             let mut known = known_writer_calls()?;
             if known.0.insert(key.clone(), KnownWriterCall { manifest, payload_path, payload, facts: facts.clone() }).is_none() {
                 known.1.push_back(key);
-                if known.1.len() > 4096 {
+                if known.1.len() > WRITER_PIN_LIMIT {
                     if let Some(oldest) = known.1.pop_front() { known.0.remove(&oldest); }
                 }
             }

@@ -178,8 +178,10 @@ pub(crate) fn issue(
     prefix: &str,
     max_row: u64,
     bytes: Vec<u8>,
+    prior: Option<(&[u8], String, u64)>,
 ) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::MetadataExt;
+    use std::io::Seek;
     let (file, _, len) = ledger_rows::LedgerFile::open(&ctx.movements_path)?;
     if len < end {
         return Err("ledger shorter than writer image".into());
@@ -191,6 +193,29 @@ pub(crate) fn issue(
     let source = Endpoint::Interface(ctx.interface.clone());
     let mut hash = blake3::Hasher::new();
     let (mut chain, mut rows, mut pos) = ([0; 32], 0u64, 0u64);
+    let mut index = ProviderLedgerEvidenceIndex::new(
+        ctx.interface.clone(),
+        ctx.movements_path.clone(),
+        max_row,
+    );
+    // Offline v4 rotation. Only the prior independently authenticated
+    // image is eligible. Reverify its bytes and external dependencies,
+    // then extend both the dependency inventory and the delivery fold.
+    if let Some((data, expected, old_end)) = prior {
+        let image = decode_image(data)?;
+        if image.end != old_end || old_end > end {
+            return Err("projection does not match writer boundary".into());
+        }
+        let old = Cut {
+            rows: image.rows, end: old_end, prefix: image.prefix, chain: image.chain,
+            device: m.dev(), inode: m.ino(), boot: Default::default(),
+        };
+        metadata = image.metadata.clone();
+        restore_image(&mut index, &old, &expected, image)?;
+        hash = index.verified.as_ref().ok_or("unverified projection")?.1.clone();
+        (chain, rows, pos) = (old.chain, old.rows, old.end);
+        input.seek(std::io::SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+    }
     while pos < end {
         let BoundedLedgerRow::Complete(row) = read_bounded_ledger_row(&mut input, max_row)? else {
             return Err("missing ledger row".into());
@@ -226,11 +251,6 @@ pub(crate) fn issue(
         inode: m.ino(),
         boot: Default::default(),
     };
-    let mut index = ProviderLedgerEvidenceIndex::new(
-        ctx.interface.clone(),
-        ctx.movements_path.clone(),
-        max_row,
-    );
     index.accept_cut(cut.clone())?;
     let mut image = Image::capture(index, &cut);
     image.metadata = metadata;
@@ -258,6 +278,10 @@ pub(super) fn restore(
     expected: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
+    restore_image(index, head, expected, decode_image(bytes)?)
+}
+
+fn decode_image(bytes: &[u8]) -> Result<Image, String> {
     const LIMIT: u64 = 256 << 20;
     let mut dec = flate2::read::DeflateDecoder::new(bytes);
     let mut buf = Vec::new();
@@ -269,7 +293,15 @@ pub(super) fn restore(
         return Err("projection bounds".into());
     }
     let image: Image = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
-    drop(buf);
+    Ok(image)
+}
+
+fn restore_image(
+    index: &mut ProviderLedgerEvidenceIndex,
+    head: &Cut,
+    expected: &str,
+    image: Image,
+) -> Result<(), String> {
     let dir = index
         .movements_path
         .parent()

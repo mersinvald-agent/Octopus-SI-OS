@@ -69,6 +69,10 @@ pub fn extend(prior: [u8; 32], seq: u64, row: &[u8]) -> [u8; 32] {
 /// The trait object stays in the daemon. A previous cut is checked against
 /// owner memory, not against a checksum supplied by its holder.
 pub trait Authority: std::fmt::Debug + Send + Sync {
+    /// A boot cut containing neither inbound deliveries nor refused
+    /// emissions for this exact reader. Only the private spawn channel
+    /// may convey the result, never a child-supplied file.
+    fn empty_delivery_prefix(&self, interface: &str, max_row: u64) -> Result<Option<(Cut, Cut)>, String>;
     fn head(&self, previous: Option<&Cut>) -> Result<Cut, String>;
     fn check_prefix(&self, rows: u64, end: u64, digest: [u8; 32]) -> Result<Cut, String>;
 }

@@ -439,6 +439,7 @@ pub fn interface_descriptor_from_process_env(
 
 #[derive(Clone)]
 pub struct InterfaceLiftContext {
+    initial_delivery: Option<(InterfaceId, octopus_ledger::frontier::Cut, octopus_ledger::frontier::Cut)>,
     pub(crate) interface: InterfaceId,
     pub(crate) interface_dir: PathBuf,
     pub(crate) descriptor_snapshot: Option<octopus_interfaces::InterfaceDescriptor>,
@@ -516,6 +517,7 @@ impl InterfaceLiftContext {
             interface,
             interface_dir,
             descriptor_snapshot,
+            initial_delivery: None,
             var_dir,
             movements_path,
             ledger_wake: Default::default(),
@@ -1382,6 +1384,43 @@ fn validate_host_io_limits(limits: InterfaceHostIoLimits) -> Result<(), String> 
     limits.validate()
 }
 
+// This is a one-shot capability on the inherited supervisor pipe. Never
+// load it from a cursor, SQLite, a descriptor or the process environment.
+#[cfg(unix)]
+async fn request_initial_delivery(ctx: &mut InterfaceLiftContext, limit: u64) -> Result<(), String> {
+    use std::io::Write;
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum Reply {
+        InitialDeliveryReplyV1 {
+            interface: String, reader: String, descriptor: [u8; 32], nonce: [u8; 32],
+            cuts: Option<(octopus_ledger::frontier::Cut, octopus_ledger::frontier::Cut)>,
+        },
+    }
+    let mut generation = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut generation))
+        .map_err(|e| e.to_string())?;
+    let frame = serialize_bounded_json_line(&serde_json::json!({
+        "kind": "initial_delivery_v1", "reader": "tool-door", "nonce": generation,
+    }), limit, "initial delivery")?;
+    {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&frame).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
+    }
+    let mut lines = BoundedJsonLineReader::new(tokio::io::stdin(), limit)?;
+    let line = lines.next_line().await?.ok_or("missing initial delivery response")?;
+    let Reply::InitialDeliveryReplyV1 { interface, reader, descriptor, nonce, cuts } =
+        serde_json::from_str(&line).map_err(|e| format!("initial delivery: {e}"))?;
+    let raw = std::env::var(RESOLVED_INTERFACE_DESCRIPTOR_ENV).map_err(|e| e.to_string())?;
+    if nonce != generation || reader != "tool-door" || interface != ctx.interface.as_str()
+        || descriptor != *blake3::hash(raw.as_bytes()).as_bytes()
+    {
+        return Err("initial delivery scope mismatch".into());
+    }
+    ctx.initial_delivery = cuts.map(|(start, head)| (ctx.interface.clone(), start, head));
+    Ok(())
+}
+
 pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), String> {
     #[cfg(windows)]
     octopus_verifiers::windows_process::bind_private_acl_peers().map_err(|e| e.to_string())?;
@@ -1393,6 +1432,12 @@ pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), Str
         ctx.ledger_wake = LedgerWakeSource::Host(pending.ledger.clone());
     }
     let host_io_limits = ctx.required_host_io_limits()?;
+    #[cfg(unix)]
+    if std::env::var("OCTOPUS_INITIAL_DELIVERY_V1").as_deref() == Ok("1")
+        && !ctx.interface_var_dir().join("ledger-cursor.tool-door.json").try_exists().map_err(|e| e.to_string())?
+    {
+        request_initial_delivery(&mut ctx, host_io_limits.max_control_frame_bytes).await?;
+    }
     let (ctx, readiness) = ctx.with_readiness_channel();
 
     let output = pump_spawned_life_outputs(
@@ -1472,6 +1517,7 @@ pub(super) fn spawned_context_from_env(
         interface,
         interface_dir,
         descriptor_snapshot: Some(descriptor_snapshot),
+        initial_delivery: None,
         var_dir,
         movements_path: optional_spawned_env_path("OCTOPUS_MOVEMENTS_JSONL"),
         ledger_wake: Default::default(),
@@ -2011,6 +2057,39 @@ impl Drop for LedgerChangeWatch {
     }
 }
 
+#[cfg(unix)]
+fn initial_cursor(path: &Path, cut: &octopus_ledger::frontier::Cut, head: &octopus_ledger::frontier::Cut) -> Result<TailCursor, String> {
+    use std::os::unix::fs::MetadataExt;
+    cut.check_extension(head)?;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let check = |m: std::fs::Metadata| {
+        if !m.is_file() || (m.dev(), m.ino()) != (cut.device, cut.inode) || m.len() < head.end {
+            return Err("initial delivery ledger changed");
+        }
+        Ok(())
+    };
+    check(file.metadata().map_err(|e| e.to_string())?)?;
+    let mut hash = blake3::Hasher::new();
+    let mut pos = 0;
+    for end in [cut, head] {
+        let mut part = (&mut file).take(end.end - pos);
+        hash.update_reader(&mut part).map_err(|e| e.to_string())?;
+        if part.limit() != 0 || blake3::Hasher::finalize(&hash).as_bytes() != &end.prefix {
+            return Err("initial delivery prefix mismatch".into());
+        }
+        pos = end.end;
+    }
+    if cut.rows == 0 || cut.rows > cut.end {
+        return Err("invalid initial delivery coordinate".into());
+    }
+    file.seek(std::io::SeekFrom::Start(cut.end - 1)).map_err(|e| e.to_string())?;
+    let mut last = [0];
+    file.read_exact(&mut last).map_err(|e| e.to_string())?;
+    if last != [b'\n'] { return Err("unaligned initial delivery".into()); }
+    check(std::fs::symlink_metadata(path).map_err(|e| e.to_string())?)?;
+    Ok(TailCursor { seq: cut.rows, offset: cut.end })
+}
+
 impl LedgerTailReader {
     pub fn open_named(ctx: &InterfaceLiftContext, reader: &str) -> Result<Self, String> {
         let host_io_limits = ctx.required_host_io_limits()?;
@@ -2071,7 +2150,15 @@ impl LedgerTailReader {
             Err(InterfaceArtifactFileError::ReadPayload { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                TailCursor::default()
+                #[cfg(unix)]
+                let seed = ctx.initial_delivery.as_ref().filter(|_| reader == "tool-door")
+                    .map(|(id, cut, head)| {
+                        if id != &ctx.interface { return Err("initial delivery owner mismatch".into()); }
+                        initial_cursor(&ctx.movements_path, cut, head)
+                    }).transpose()?;
+                #[cfg(not(unix))]
+                let seed: Option<TailCursor> = None;
+                seed.unwrap_or_default()
             }
             Err(error) => {
                 return Err(format!(
@@ -3076,6 +3163,66 @@ mod tests {
         assert_eq!(lines.next_line().await.unwrap_err(), error);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn seeded_door_matches_zero_scan_with_racing_delivery_and_damaged_index() {
+        use std::os::unix::fs::MetadataExt;
+        use octopus_ledger::frontier::Cut;
+        for damage in [0, 1, 2] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let mut refused = filler(2);
+            refused.kind = MovementKind::DeliveryRefused;
+            refused.from = Endpoint::Interface("door".into());
+            let rows = [filler(0), outbound(1, Endpoint::Interface("source".into()), "door", "door"), refused];
+            let (log, ranges) = write_ledger(root, &rows);
+            let index = root.join("index.sqlite");
+            if damage != 0 {
+                index_ledger(&index, &rows, &ranges);
+                rusqlite::Connection::open(&index).unwrap().execute(
+                    if damage == 1 { "DELETE FROM movements WHERE seq = 1" }
+                    else { "UPDATE movements SET start_offset = 0 WHERE seq = 1" }, []).unwrap();
+            }
+            let mut ctx = InterfaceLiftContext::unprivileged(
+                InterfaceId::new("door"), root.join("interface"), None, root.join("var"),
+                log.clone(), root.join("blobs"), index, BTreeMap::new(),
+                tokio::sync::mpsc::channel(1).0, CancellationToken::new(),
+            );
+            ctx.host_io_limits = Some(limits());
+            let m = std::fs::metadata(&log).unwrap();
+            let cut = Cut {
+                boot: [1; 32], device: m.dev(), inode: m.ino(), rows: 1, end: ranges[0].1,
+                prefix: *blake3::hash(&std::fs::read(&log).unwrap()[..ranges[0].1 as usize]).as_bytes(),
+                chain: [0; 32],
+            };
+            ctx.initial_delivery = Some((ctx.interface.clone(), cut.clone(), cut));
+            let read = |mut reader: LedgerTailReader, commit: bool| {
+                let mut out = Vec::new();
+                while let Some(row) = reader.read_new_uncommitted_with_refusals_limit(1).unwrap().pop() {
+                    out.push((row.movement.clone(), row.cursor.seq, row.cursor.offset));
+                    if commit { reader.commit_through(&row).unwrap(); }
+                }
+                out
+            };
+            let zero = LedgerTailReader::open_named(&ctx, "client-result-test").unwrap();
+            assert_eq!(zero.next_seq(), 0);
+            let expected = read(zero, true);
+            assert_eq!(expected.len(), 2);
+            let mut wrong = ctx.clone();
+            wrong.interface = InterfaceId::new("wrong");
+            assert!(LedgerTailReader::open_named(&wrong, "tool-door").is_err());
+            for commit in [false, true] {
+                let reader = LedgerTailReader::open_named(&ctx, "tool-door").unwrap();
+                assert_eq!(reader.next_seq(), 1);
+                assert_eq!(read(reader, commit), expected);
+            }
+            let reader = LedgerTailReader::open_named(&ctx, "tool-door").unwrap();
+            assert_eq!(reader.next_seq(), 3);
+            std::fs::write(reader.cursor_path, b"{").unwrap();
+            assert!(LedgerTailReader::open_named(&ctx, "tool-door").is_err());
+        }
+    }
+
     #[test]
     fn outbound_reader_accepts_only_exact_interface_provenance() {
         let root = tempfile::tempdir().unwrap();
@@ -3439,5 +3586,32 @@ mod tests {
             let (actual, ()) = tokio::join!(handoff, host);
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn delivery_cut_checks_generation_boundary_and_actual_prefix() {
+    use std::os::unix::fs::MetadataExt;
+    use octopus_ledger::frontier::Cut;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("movements.jsonl");
+    let bytes = b"old\nfirst\n";
+    std::fs::write(&path, bytes).unwrap();
+    let m = std::fs::metadata(&path).unwrap();
+    let make = |rows, end: usize| Cut {
+        boot: [1; 32], device: m.dev(), inode: m.ino(), rows, end: end as u64,
+        prefix: *blake3::hash(&bytes[..end]).as_bytes(), chain: [2; 32],
+    };
+    let cut = make(1, 4);
+    let head = make(2, bytes.len());
+    assert_eq!(initial_cursor(&path, &cut, &head).unwrap().offset, 4);
+    assert!(initial_cursor(&path, &make(1, 3), &head).is_err());
+    let mut stale = head.clone();
+    stale.boot[1] ^= 1;
+    assert!(initial_cursor(&path, &cut, &stale).is_err());
+    for bad in [&b"bad\nfirst\n"[..], b"old\nother\n", b"old"] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(initial_cursor(&path, &cut, &head).is_err());
     }
 }

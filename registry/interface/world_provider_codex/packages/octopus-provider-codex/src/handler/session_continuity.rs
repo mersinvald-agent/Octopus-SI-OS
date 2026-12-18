@@ -22,6 +22,7 @@ pub(crate) enum BoundSessionContext {
 
 pub(crate) type BoundSessionContexts = BTreeMap<String, BoundSessionContext>;
 
+#[derive(Clone)]
 pub(crate) struct ContinuityCandidate {
     pub(crate) current: bool,
     pub(crate) source_movement_seq: Option<u64>,
@@ -173,6 +174,7 @@ pub(crate) fn recover_codex_continuity_resolved(
 // about the session, the ledger, a binding or a generation.
 #[derive(Default)]
 struct HistoryCache {
+    current: Option<CurrentFold>,
     entries: std::collections::HashMap<[u8; 32], Arc<HistoryEntry>>,
     bytes: usize,
 }
@@ -222,7 +224,7 @@ fn historical_state(
     Ok(entry)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContinuityCandidates {
     latest: Option<ContinuityCandidate>,
     outer: Option<u64>,
@@ -286,6 +288,31 @@ impl ContinuityCandidates {
     }
 }
 
+// Keep one verified current-session fold per life. SessionPayload is
+// copy-on-write: retaining a clone makes pointer equality an exact proof,
+// not an allocation address that could later be recycled.
+struct CurrentFold {
+    provider: InterfaceId,
+    run: String,
+    labels: BTreeSet<String>,
+    prefix: Vec<SessionContextArtifact>,
+    included: Vec<(usize, String)>,
+    sources: BTreeSet<String>,
+    candidates: ContinuityCandidates,
+}
+
+impl CurrentFold {
+    fn extends(&self, session: &[SessionContextArtifact], excluded: &[ArtifactRef]) -> bool {
+        self.prefix.len() <= session.len() && self.prefix.iter().zip(session).all(|(old, new)| {
+            old.source_movement_seq == new.source_movement_seq
+                && old.source_artifact == new.source_artifact
+                && !excluded.contains(&old.source_artifact)
+                && old.label == new.label
+                && std::ptr::eq(&*old.payload, &*new.payload)
+        })
+    }
+}
+
 pub(crate) fn recover_codex_continuity_from_current_session(
     session_artifacts: &[SessionContextArtifact],
     input_sources: &[ArtifactRef],
@@ -293,18 +320,31 @@ pub(crate) fn recover_codex_continuity_from_current_session(
     run: &str,
     context_output_labels: &BTreeSet<String>,
 ) -> Result<Option<CodexContinuityState>, InterfaceDriverError> {
-    let mut candidates = ContinuityCandidates::default();
-    let mut session_evidence = Vec::new();
-    let mut sources = BTreeSet::new();
-    for artifact in session_artifacts {
+    let prior = HISTORY.try_with(|cache| cache.borrow_mut().current.take()).ok().flatten();
+    let mut fold = prior.filter(|f| f.provider == *provider_interface && f.run == run
+        && f.labels == *context_output_labels && f.extends(session_artifacts, input_sources))
+        .unwrap_or_else(|| CurrentFold {
+            provider: provider_interface.clone(), run: run.into(), labels: context_output_labels.clone(),
+            prefix: Vec::new(), included: Vec::new(), sources: BTreeSet::new(), candidates: Default::default(),
+        });
+    let mut reusable = session_artifacts.len() <= 32768;
+    // An excluded terminal input is not part of this fold. Cache only
+    // the preceding verified history; the next turn must process it.
+    let mut through = session_artifacts.len();
+    for (index, artifact) in session_artifacts.iter().enumerate().skip(fold.prefix.len()) {
         if input_sources.contains(&artifact.source_artifact) {
+            if index + 1 == session_artifacts.len() {
+                through = index;
+            } else {
+                reusable = false;
+            }
             continue;
         }
         if is_foreign_provider_payload(&artifact.payload, provider_interface)? {
             continue;
         }
         let source_key = continuity_source_key(&artifact.source_artifact);
-        if !sources.insert(source_key.clone()) {
+        if !fold.sources.insert(source_key.clone()) {
             return Err(InterfaceDriverError::FailedClosed(
                 "Codex current session repeats one immutable artifact source".to_string(),
             ));
@@ -322,16 +362,26 @@ pub(crate) fn recover_codex_continuity_from_current_session(
                     source_key
                 ))
             })?;
-            candidates.observe_history(true, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
+            fold.candidates.observe_history(true, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
         }
-        session_evidence.push(SessionContinuityEvidence {
-            label: &artifact.label,
-            payload: &artifact.payload,
-            source_movement_seq: artifact.source_movement_seq,
-            source_key,
+        fold.included.push((index, source_key));
+    }
+    // Settlement depends on the current full evidence, not just generations.
+    let evidence = fold.included.iter().map(|(index, key)| {
+        let artifact = &session_artifacts[*index];
+        SessionContinuityEvidence {
+            label: &artifact.label, payload: &artifact.payload,
+            source_movement_seq: artifact.source_movement_seq, source_key: key.clone(),
+        }
+    }).collect::<Vec<_>>();
+    let result = fold.candidates.clone().finish(&evidence)?;
+    if reusable {
+        let _ = HISTORY.try_with(|cache| {
+            fold.prefix.extend_from_slice(&session_artifacts[fold.prefix.len()..through]);
+            cache.borrow_mut().current = Some(fold);
         });
     }
-    candidates.finish(&session_evidence)
+    Ok(result)
 }
 
 pub(crate) fn reconcile_operator_session_continuity(
@@ -1079,6 +1129,30 @@ async fn history_cache_does_not_authorize_other_coordinates_or_changed_payload()
         candidates.observe_history(true, 1, first).unwrap();
         assert!(candidates.observe_history(true, 2, second).is_err());
         assert!(historical_state(&state, &provider, "other").is_err());
+        let mut session = vec![SessionContextArtifact {
+            label: "output".into(), source_movement_seq: Some(1),
+            source_artifact: ArtifactRef {
+                id: "output:a".into(), content: octopus_ledger::ContentHash::of_bytes(b"a"),
+            },
+            payload: serde_json::json!({(CODEX_CONTINUITY_FIELD): state.clone()}).into(),
+        }];
+        let labels = BTreeSet::from(["output".to_string()]);
+        let recover = |items: &[SessionContextArtifact]| {
+            recover_codex_continuity_from_current_session(items, &[], &provider, "test", &labels)
+        };
+        assert_eq!(recover(&session).unwrap().unwrap().context_generation, 1);
+        let mut next = session[0].clone();
+        next.source_artifact.id = "output:b".into();
+        next.source_movement_seq = Some(2);
+        next.payload[CODEX_CONTINUITY_FIELD]["context_generation"] = 2.into();
+        session.push(next);
+        assert_eq!(recover(&session).unwrap().unwrap().context_generation, 2);
+        session[0].source_movement_seq = None;
+        assert!(recover(&session).is_err());
+        session[0].source_movement_seq = Some(1);
+        assert!(recover(&session).is_ok());
+        session[0].payload[CODEX_CONTINUITY_FIELD]["context_generation"] = 2.into();
+        assert!(recover(&session).is_err());
         state["thread_id"] = "".into();
         assert!(historical_state(&state, &provider, "test").is_err());
     }).await;

@@ -586,6 +586,7 @@ async fn exercise_interrupted_source_order(
             extended.push(ledger_row(proof.len() as u64));
             write(&extended);
             let (_,advanced)=restore().unwrap();
+            assert_eq!(advanced, bootstrap(None).unwrap().1, "v4 delta differs from canonical replay");
             assert_ne!(advanced,sealed.as_ref().unwrap().1);
             #[cfg(unix)]
             {

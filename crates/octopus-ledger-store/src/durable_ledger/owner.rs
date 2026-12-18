@@ -9,6 +9,9 @@ pub(super) struct State {
     // Prefix digests are retained in owner memory, never read back from SQLite.
     cuts: Vec<(u64, [u8; 32], [u8; 32])>,
     generation: MetadataFileFingerprint,
+    boot_rows: u64,
+    boot_max_row: u64,
+    boot_readers: std::collections::BTreeSet<String>,
 }
 struct Handle(std::sync::Weak<Mutex<State>>);
 impl std::fmt::Debug for Handle {
@@ -86,6 +89,15 @@ impl Handle {
     }
 }
 impl Authority for Handle {
+    fn empty_delivery_prefix(&self, interface: &str, max_row: u64) -> Result<Option<(Cut, Cut)>, String> {
+        self.with(|s| {
+            if s.boot_rows == 0 || s.boot_max_row > max_row || s.boot_readers.contains(interface) {
+                return Ok(None);
+            }
+            Ok(Some((s.cut(s.boot_rows)?, s.cut(s.cuts.len() as u64)?)))
+        })
+    }
+
     fn head(&self, previous: Option<&Cut>) -> Result<Cut, String> {
         self.with(|s| {
             if let Some(p) = previous {
@@ -127,6 +139,9 @@ impl DurableLog {
             chain: [0; 32],
             cuts: Vec::with_capacity(self.offsets.len()),
             generation,
+            boot_rows: self.offsets.len() as u64,
+            boot_max_row: 0,
+            boot_readers: Default::default(),
         };
         let file = open_regular(&self.path).map_err(|e| io_err(&self.path, &e))?;
         if LedgerIdentity::from_metadata(&file.metadata().map_err(|e| io_err(&self.path, &e))?)
@@ -151,14 +166,20 @@ impl DurableLog {
                 0,
             );
             r.read_exact(&mut row).map_err(|e| io_err(&self.path, &e))?;
-            if row.last() != Some(&b'\n')
-                || row[..row.len() - 1].contains(&b'\n')
-                || octopus_ledger::decode_durable_movement_route(&row, seq)?
-                    .seq
-                    .0
-                    != seq as u64
+            let route = octopus_ledger::decode_durable_movement_route(&row, seq)?;
+            if row.last() != Some(&b'\n') || row[..row.len() - 1].contains(&b'\n')
+                || route.seq.0 != seq as u64
             {
                 return Err(invalid(&self.path));
+            }
+            state.boot_max_row = state.boot_max_row.max(end - start);
+            let reader = match route.kind {
+                octopus_ledger::MovementKind::InterfaceOutbound => Some(route.to),
+                octopus_ledger::MovementKind::DeliveryRefused => Some(route.from),
+                _ => None,
+            };
+            if let Some(octopus_ledger::Endpoint::Interface(id)) = reader {
+                state.boot_readers.insert(id.as_str().to_owned());
             }
             state.push(&row, end);
             pos = end;
@@ -189,6 +210,30 @@ mod tests {
             invocation_metadata: None,
             causal_floor: None,
         }
+    }
+    #[test]
+    fn empty_prefix_never_skips_a_refusal_or_a_live_append() {
+        let d = tempfile::tempdir().unwrap();
+        let mut log = DurableLog::open(d.path().join("log")).unwrap();
+        for kind in [octopus_ledger::MovementKind::DeliveryRefused, octopus_ledger::MovementKind::InterfaceOutbound] {
+            let mut row = draft();
+            row.kind = kind;
+            log.try_append(row).unwrap();
+        }
+        let owner = log.start_frontier().unwrap();
+        for id in ["one", "two"] {
+            assert!(owner.empty_delivery_prefix(id, 65536).unwrap().is_none());
+        }
+        assert!(owner.empty_delivery_prefix("new", 1).unwrap().is_none());
+        let (start, head) = owner.empty_delivery_prefix("new", 65536).unwrap().unwrap();
+        assert_eq!(start, head);
+        let mut row = draft();
+        row.kind = octopus_ledger::MovementKind::InterfaceOutbound;
+        row.to = octopus_ledger::Endpoint::Interface("new".into());
+        log.try_append(row).unwrap();
+        let (again, head) = owner.empty_delivery_prefix("new", 65536).unwrap().unwrap();
+        assert_eq!(again, start);
+        assert_eq!(head.rows, start.rows + 1);
     }
     #[test]
     fn boot_bound_channel_rejects_forgery_replay_and_delta_corruption() {

@@ -2515,7 +2515,7 @@ fn append_fingerprint_part(material: &mut Vec<u8>, name: &str, bytes: &[u8]) {
 }
 
 fn is_reserved_life_env(name: &str) -> bool {
-    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV, crate::owner_frontier::ENV, "OCTOPUS_LOCAL_SCAN_PROTOCOL"])
+    ProcessAuthoritySpec::is_reserved_environment(name, &[NEUTRAL_WORK_ROOT_ENV, crate::BOOT_READER_ENV, crate::owner_frontier::ENV, "OCTOPUS_INITIAL_DELIVERY_V1", "OCTOPUS_LOCAL_SCAN_PROTOCOL"])
 }
 
 fn is_valid_life_env_name(name: &str) -> bool {
@@ -3081,6 +3081,7 @@ struct SpawnedEvidenceLine {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
+    InitialDeliveryV1 { reader: String, nonce: [u8; 32] },
     LocalScan,
     RecoverySlice { acquire: bool },
     FrontierRequest { serial: u64, previous: Option<octopus_ledger::frontier::Cut> },
@@ -3121,6 +3122,10 @@ enum SpawnedLifeEmissionArtifact {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
+    InitialDeliveryReplyV1 {
+        interface: String, reader: String, descriptor: [u8; 32], nonce: [u8; 32],
+        cuts: Option<(octopus_ledger::frontier::Cut, octopus_ledger::frontier::Cut)>,
+    },
     ScanGranted { anchor: Option<String> },
     RecoveryAck,
     FrontierReply { serial: u64, head: octopus_ledger::frontier::Cut },
@@ -3638,7 +3643,7 @@ fn spawn_process_command_life(
             .current_dir(&executable_base)
             .env("OCTOPUS_INTERFACE_ID", ctx.interface.as_str())
             .env("OCTOPUS_INTERFACE_DIR", ctx.interface_registry_dir())
-            .env(RESOLVED_INTERFACE_DESCRIPTOR_ENV, interface_descriptor_json)
+            .env(RESOLVED_INTERFACE_DESCRIPTOR_ENV, &interface_descriptor_json)
             .env(INTERFACE_HOST_IO_LIMITS_ENV, host_io_limits_json)
             .env("OCTOPUS_VAR_DIR", &var_dir)
             .env("OCTOPUS_ROOT_SLOTS_JSON", root_slots_json)
@@ -3654,7 +3659,7 @@ fn spawn_process_command_life(
         if let Some(movements_path) = &movements_path {
             command.env("OCTOPUS_MOVEMENTS_JSONL", movements_path).env("OCTOPUS_LOCAL_SCAN_PROTOCOL","1");
             if let Some(prefix) = &ctx.boot_prefix {
-                if prefix.owner.is_some() { command.env(crate::owner_frontier::ENV, "1"); }
+                if prefix.owner.is_some() { command.env(crate::owner_frontier::ENV, "1").env("OCTOPUS_INITIAL_DELIVERY_V1", "1"); }
                 command.env(crate::BOOT_READER_ENV, serde_json::to_string(prefix).map_err(|e| e.to_string())?);
             }
         }
@@ -3738,6 +3743,7 @@ fn spawn_process_command_life(
         let mut ledger_wait = octopus_interfaces::ledger_wake::LedgerWakeHost::new(movements_path.as_deref());
         let mut exit = None;
         static LOCAL_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let mut initial_delivery = true;
         let mut frontier = ctx.boot_prefix.as_ref().and_then(|p| p.owner.clone())
             .map(octopus_ledger::frontier::Channel::new);
         // Independent of the pre-ready scan pool: background recovery
@@ -3828,6 +3834,22 @@ fn spawn_process_command_life(
                         break Err("life spoke after it declared sleep".to_string());
                     };
                     if waiting { break Err("life spoke before local scan admission".into()); }
+                    let first = std::mem::take(&mut initial_delivery);
+                    if let SpawnedLifeOutput::InitialDeliveryV1 { reader, nonce } = output {
+                        if !first || movements_path.is_none() {
+                            break Err("late initial delivery request".into());
+                        }
+                        let owner = ctx.boot_prefix.as_ref().and_then(|p| p.owner.as_ref())
+                            .ok_or("initial delivery owner absent")?;
+                        let cuts = owner.empty_delivery_prefix(ctx.interface.as_str(), host_io_limits.max_control_frame_bytes)?;
+                        let reply = SpawnedLifeInput::InitialDeliveryReplyV1 {
+                            interface: ctx.interface.as_str().to_owned(), reader, nonce, cuts,
+                            descriptor: *blake3::hash(interface_descriptor_json.as_bytes()).as_bytes(),
+                        };
+                        write_spawned_life_message(input, &reply, host_io_limits.max_control_frame_bytes)
+                            .await.map_err(|e| e.to_string())?;
+                        continue;
+                    }
                     if let SpawnedLifeOutput::FrontierRequest { serial, previous } = &output {
                         if scan.is_none() && !started { break Err("ledger frontier before admission".into()); }
                         let head = frontier.as_mut().ok_or("ledger owner unavailable")?.request(*serial, previous.as_ref())?;
@@ -4012,7 +4034,7 @@ async fn handle_spawned_life_output(
             }
             ctx.asleep.declare(InterfaceSleepDeclaration { through_seq, sockets })?;
         }
-        SpawnedLifeOutput::RecoverySlice { .. } | SpawnedLifeOutput::FrontierRequest { .. } | SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
+        SpawnedLifeOutput::InitialDeliveryV1 { .. } | SpawnedLifeOutput::RecoverySlice { .. } | SpawnedLifeOutput::FrontierRequest { .. } | SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
         SpawnedLifeOutput::Ready => ctx.signal_ready().await?,
         SpawnedLifeOutput::WaitForLedger => ledger_wait.request()?,
         SpawnedLifeOutput::Arrival {
