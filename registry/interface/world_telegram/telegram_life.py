@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import copy
 import hashlib
 import json
 import math
@@ -52,11 +53,89 @@ from telegram_contract import validate_args
 from telegram_contract import validate_config
 from telegram_contract import validate_environment
 from telegram_contract import validate_handlers
+from telegram_questions import Questions
+from telegram_render import RICH_MEDIA_BLOCK_FIELDS
+from telegram_render import needs_rich_message
+from telegram_render import prepare_rich_messages
 from telegram_render import render_chunks
+from telegram_render import render_plain_chunks
 from telegram_wire import NOT_SENT
 from telegram_wire import BotApi
 from telegram_wire import TelegramWireError
 
+# Avoid reading /etc/mime.types (denied under AppArmor sandboxes) while keeping
+# Python's built-in MIME extension table intact. In Python 3.12+, mimetypes.init([])
+# still prepends mimetypes.knownfiles unless knownfiles is cleared first.
+mimetypes.knownfiles = []
+mimetypes.init([])
+_MIME_TYPES = mimetypes.MimeTypes(filenames=())
+
+_NON_FALLBACK_REFUSALS = (
+    "chat not found",
+    "bot was blocked",
+    "user is deactivated",
+    "not enough rights",
+    "have no rights",
+    "message thread not found",
+    "message to reply not found",
+    "message_id_invalid",
+    "message to edit not found",
+    "message can't be edited",
+    "message is not modified",
+    "forbidden",
+    "kicked",
+    "migrated",
+    "unauthorized",
+    "too many requests",
+)
+_RICH_FALLBACK_HINTS = (
+    "can't parse",
+    "rich",
+    "method not found",
+    "not found",
+    "unsupported",
+    "entities",
+    "block",
+    "table",
+    "markdown",
+    "html",
+    "tag",
+    "too long",
+    "too many",
+    "nesting",
+    "depth",
+    "column",
+    "invalid",
+)
+
+
+def guess_mime_type(filename):
+    guessed = _MIME_TYPES.guess_type(filename)[0] if isinstance(filename, str) else None
+    return guessed or "application/octet-stream"
+
+
+def _can_fallback_rich_refusal(failure):
+    if failure.kind != "refused":
+        return False
+    code = failure.error.error_code
+    desc = (failure.error.description or "").lower()
+    if code == 401:
+        return False
+    if code == 404:
+        return failure.error.method in {"sendRichMessage", "sendRichMessageDraft"} and "not found" in desc
+    if code != 400:
+        return False
+    if any(token in desc for token in _NON_FALLBACK_REFUSALS):
+        return False
+    return any(hint in desc for hint in _RICH_FALLBACK_HINTS)
+
+
+def _can_fallback_html_refusal(failure):
+    return (
+        failure.kind == "refused"
+        and failure.error.error_code == 400
+        and "can't parse" in (failure.error.description or "").lower()
+    )
 
 CONFIG_PATH = os.path.join(boundary.INTERFACE_DIR, "config.json")
 DESCRIPTOR_PATH = os.path.join(boundary.INTERFACE_DIR, "interface.json")
@@ -179,6 +258,7 @@ class Life:
         self.api = api
         self.state_lock = threading.RLock()
         self.typing_lock = threading.Lock()
+        self.questions = Questions(self, boundary, now_ms)
         self.typing = {}
 
     def load_state(self):
@@ -335,14 +415,25 @@ class Life:
     def resolve_topic(self, kind, body, chat):
         message = body.get("message") if kind == "callback_query" else body
         topic = topic_of(message) if isinstance(message, dict) else None
-        if chat and kind in {"callback_query", "message_reaction"}:
-            if kind == "message_reaction":
-                thread = body.get("message_thread_id")
-                topic = thread if is_id(thread) and thread > 0 else None
+        if chat and kind == "callback_query" and isinstance(message, dict) and is_id(message.get("message_id")):
+            key = f"{chat['id']}:{message['message_id']}"
+            remembered = self.questions.callback_topic(body, chat)
+            if remembered is None:
+                remembered = self.load_state()["bot_message_topics"].get(key, UNKNOWN_TOPIC)
+            if "message_thread_id" in message and (topic is None or remembered is not UNKNOWN_TOPIC and remembered != topic):
+                return UNKNOWN_TOPIC
+            if topic is not None:
+                return topic
+            if remembered is not UNKNOWN_TOPIC:
+                return remembered
+            if message.get("date") == 0 or chat.get("is_forum") is True or chat["id"] in self.routing["topic_scoped_chats"]:
+                return UNKNOWN_TOPIC
+        if chat and kind == "message_reaction":
+            thread = body.get("message_thread_id")
+            topic = thread if is_id(thread) and thread > 0 else None
             if topic is None and isinstance(message, dict) and is_id(message.get("message_id")):
                 key = f"{chat['id']}:{message['message_id']}"
-                unknown = UNKNOWN_TOPIC if kind == "message_reaction" or message.get("date") == 0 else None
-                topic = self.load_state()["bot_message_topics"].get(key, unknown)
+                topic = self.load_state()["bot_message_topics"].get(key, UNKNOWN_TOPIC)
         return topic
 
     def chat_key(self, update):
@@ -363,7 +454,10 @@ class Life:
         message = body.get("message") if kind == "callback_query" else body
         topic = self.resolve_topic(kind, body, chat)
         label = route_event(self.config["intake"], self.routing, chat["id"] if chat else None, topic, user)
-        if label is None:
+        if self.questions.intercept(kind, unit[0], chat, topic, label):
+            self.finish(unit)
+            return
+        if label is None or (kind == "callback_query" and topic is UNKNOWN_TOPIC):
             self.finish(unit)
             return
         topic = None if topic is UNKNOWN_TOPIC else topic
@@ -640,6 +734,8 @@ class Life:
             params["message_thread_id"] = args["topic_id"]
         if args.get("silent"):
             params["disable_notification"] = True
+        if args.get("protect_content"):
+            params["protect_content"] = True
         return params
 
     def single_chunk(self, text, text_format, limit, name):
@@ -647,6 +743,101 @@ class Life:
         if len(chunks) != 1:
             raise ValueError(f"Telegram {name} must fit one message of {limit} characters after formatting")
         return chunks[0]
+
+    def _use_rich(self, args, outbound, *, allow_draft=False):
+        rich = args.get("rich", "auto")
+        if rich is True or any(key in args for key in ("blocks", "media", "is_rtl", "skip_entity_detection")):
+            return True
+        if rich is False:
+            return False
+        return needs_rich_message(
+            args["text"],
+            args.get("format", "markdown"),
+            outbound["max_message_chars"],
+            has_link_preview=("link_preview" in args),
+            allow_draft_tags=allow_draft,
+        )
+
+    def _materialize_rich_uploads(self, rich_message, *, for_draft=False):
+        msg = copy.deepcopy(rich_message)
+        files = {}
+        max_bytes = self.config["media"]["max_upload_bytes"]
+
+        def resolve_media_obj(media_obj, label):
+            if not isinstance(media_obj, dict):
+                return
+            if "blob_id" in media_obj:
+                if for_draft:
+                    raise ValueError(f"Telegram send_draft does not support direct file uploads ({label})")
+                blob_id = media_obj.pop("blob_id")
+                filename = media_obj.pop("filename")
+                content = boundary.artifact_blob(blob_id, max_bytes)
+                attach_name = f"rich_attach_{len(files)}"
+                media_obj["media"] = f"attach://{attach_name}"
+                files[attach_name] = (filename, guess_mime_type(filename), content)
+            elif for_draft:
+                ref = media_obj.get("media")
+                if isinstance(ref, str) and (ref.startswith("http://") or ref.startswith("https://") or ref.startswith("attach://")):
+                    raise ValueError(f"Telegram send_draft does not support URL or direct file uploads ({label})")
+
+        def walk_blocks(blocks):
+            if not isinstance(blocks, list):
+                return
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                kind = block.get("type")
+                if kind in RICH_MEDIA_BLOCK_FIELDS:
+                    field_name = RICH_MEDIA_BLOCK_FIELDS[kind][0]
+                    resolve_media_obj(block.get(field_name), f"block:{kind}")
+                elif kind in {"collage", "slideshow"}:
+                    walk_blocks(block.get("blocks"))
+                elif kind in {"details", "expandable_blockquote", "blockquote"}:
+                    walk_blocks(block.get("blocks"))
+                elif kind == "list":
+                    for item in block.get("items") or ():
+                        if isinstance(item, dict):
+                            walk_blocks(item.get("blocks"))
+
+        for entry in msg.get("media") or ():
+            if isinstance(entry, dict) and isinstance(entry.get("media"), dict):
+                resolve_media_obj(entry["media"], f"media[{entry.get('id', '?')}]")
+        walk_blocks(msg.get("blocks"))
+        return msg, (files or None)
+
+    def _send_classic_chunks(self, args, chat, chunks, outbound, progress, *, parse_mode="HTML", include_reply=True, include_buttons=True):
+        for index, chunk in enumerate(chunks):
+            params = self.message_params(args, chat)
+            params["text"] = chunk
+            if parse_mode is not None:
+                params["parse_mode"] = parse_mode
+            if include_reply and index == 0 and "reply_to_message_id" in args:
+                params["reply_parameters"] = {"message_id": args["reply_to_message_id"], "allow_sending_without_reply": True}
+            if include_buttons and index == len(chunks) - 1 and args.get("buttons"):
+                params["reply_markup"] = {"inline_keyboard": args["buttons"]}
+            if not args.get("link_preview", outbound["link_previews"]):
+                params["link_preview_options"] = {"is_disabled": True}
+            progress.append(self.remember(self.deliver("sendMessage", params, progress), chat, args.get("topic_id")))
+        return progress
+
+    def _fallback_send_text(self, args, chat, text, text_format, outbound, progress, *, include_reply):
+        limit = outbound["max_message_chars"]
+        max_total = outbound["max_messages_per_operation"]
+        html_chunks = render_chunks(text, text_format, limit)
+        if len(progress) + len(html_chunks) > max_total:
+            raise ValueError(f"Telegram message needs {len(progress) + len(html_chunks)} messages, above the {max_total} allowed per operation")
+        before = len(progress)
+        try:
+            self._send_classic_chunks(args, chat, html_chunks, outbound, progress, parse_mode="HTML", include_reply=include_reply)
+            return "classic_html"
+        except OperationFailure as html_failure:
+            if len(progress) == before and _can_fallback_html_refusal(html_failure):
+                plain_chunks = render_plain_chunks(text, limit)
+                if len(progress) + len(plain_chunks) > max_total:
+                    raise ValueError(f"Telegram message needs {len(progress) + len(plain_chunks)} messages, above the {max_total} allowed per operation")
+                self._send_classic_chunks(args, chat, plain_chunks, outbound, progress, parse_mode=None, include_reply=include_reply)
+                return "classic_text"
+            raise
 
     def outbound_chat_allowed(self, chat):
         allowed = self.routing["outbound_chats"]
@@ -683,25 +874,98 @@ class Life:
         outbound = self.config["outbound"]
         text_format = args.get("format", "markdown")
         if operation == "message.send":
+            if self._use_rich(args, outbound):
+                rich_messages = prepare_rich_messages(
+                    text=args.get("text"),
+                    text_format=text_format,
+                    blocks=args.get("blocks"),
+                    media=args.get("media"),
+                    is_rtl=bool(args.get("is_rtl", False)),
+                    skip_entity_detection=bool(args.get("skip_entity_detection", False)),
+                )
+                if len(rich_messages) > outbound["max_messages_per_operation"]:
+                    raise ValueError(f"Telegram message needs {len(rich_messages)} messages, above the {outbound['max_messages_per_operation']} allowed per operation")
+                auto_fallback = args.get("rich", "auto") == "auto" and "blocks" not in args and "media" not in args
+                progress = []
+                for index, rich_msg in enumerate(rich_messages):
+                    params = self.message_params(args, chat)
+                    wire_msg, files = self._materialize_rich_uploads(rich_msg)
+                    params["rich_message"] = wire_msg
+                    if index == 0 and "reply_to_message_id" in args:
+                        params["reply_parameters"] = {"message_id": args["reply_to_message_id"], "allow_sending_without_reply": True}
+                    if index == len(rich_messages) - 1 and args.get("buttons"):
+                        params["reply_markup"] = {"inline_keyboard": args["buttons"]}
+                    try:
+                        delivered = self.deliver("sendRichMessage", params, progress, files=files)
+                    except OperationFailure as failure:
+                        if auto_fallback and _can_fallback_rich_refusal(failure):
+                            if not progress:
+                                fallback_kind = self._fallback_send_text(args, chat, args["text"], text_format, outbound, progress, include_reply=True)
+                            else:
+                                remaining = "\n\n".join(part.get("markdown") or part.get("html") or "" for part in rich_messages[index:] if part.get("markdown") or part.get("html"))
+                                if not remaining:
+                                    raise
+                                fallback_kind = self._fallback_send_text(args, chat, remaining, text_format, outbound, progress, include_reply=False)
+                            return {"chat_id": chat, "message_ids": progress, "rich": False, "fallback": fallback_kind}
+                        raise
+                    progress.append(self.remember(delivered, chat, args.get("topic_id")))
+                return {"chat_id": chat, "message_ids": progress, "rich": True}
             chunks = render_chunks(args["text"], text_format, outbound["max_message_chars"])
             if len(chunks) > outbound["max_messages_per_operation"]:
                 raise ValueError(f"Telegram message needs {len(chunks)} messages, above the {outbound['max_messages_per_operation']} allowed per operation")
-            progress = []
-            for index, chunk in enumerate(chunks):
-                params = self.message_params(args, chat)
-                params.update({"text": chunk, "parse_mode": "HTML"})
-                if index == 0 and "reply_to_message_id" in args:
-                    params["reply_parameters"] = {"message_id": args["reply_to_message_id"], "allow_sending_without_reply": True}
-                if index == len(chunks) - 1 and args.get("buttons"):
-                    params["reply_markup"] = {"inline_keyboard": args["buttons"]}
-                if not args.get("link_preview", outbound["link_previews"]):
-                    params["link_preview_options"] = {"is_disabled": True}
-                progress.append(self.remember(self.deliver("sendMessage", params, progress), chat, args.get("topic_id")))
+            progress = self._send_classic_chunks(args, chat, chunks, outbound, [])
             return {"chat_id": chat, "message_ids": progress}
         if operation == "message.edit":
             params = {"chat_id": chat, "message_id": args["message_id"]}
             if "buttons" in args:
                 params["reply_markup"] = {"inline_keyboard": args["buttons"]}
+            if ("text" in args or "blocks" in args) and self._use_rich(args, outbound):
+                rich_messages = prepare_rich_messages(
+                    text=args.get("text"),
+                    text_format=text_format,
+                    blocks=args.get("blocks"),
+                    media=args.get("media"),
+                    is_rtl=bool(args.get("is_rtl", False)),
+                    skip_entity_detection=bool(args.get("skip_entity_detection", False)),
+                )
+                if len(rich_messages) != 1:
+                    raise ValueError("Telegram message.edit must fit one rich message")
+                wire_msg, files = self._materialize_rich_uploads(rich_messages[0])
+                rich_params = dict(params, rich_message=wire_msg)
+                auto_fallback = args.get("rich", "auto") == "auto" and "blocks" not in args and "media" not in args
+                try:
+                    self.deliver("editMessageText", rich_params, [], files=files)
+                except OperationFailure as failure:
+                    if failure.kind == "refused" and "message is not modified" in (failure.error.description or ""):
+                        return {"chat_id": chat, "message_id": args["message_id"], "unchanged": True, "rich": True}
+                    if auto_fallback and _can_fallback_rich_refusal(failure):
+                        classic_chunks = render_chunks(args["text"], text_format, outbound["max_message_chars"])
+                        if len(classic_chunks) == 1:
+                            classic_params = dict(params, text=classic_chunks[0], parse_mode="HTML")
+                            if not args.get("link_preview", outbound["link_previews"]):
+                                classic_params["link_preview_options"] = {"is_disabled": True}
+                            try:
+                                self.deliver("editMessageText", classic_params, [])
+                                return {"chat_id": chat, "message_id": args["message_id"], "rich": False, "fallback": "classic_html"}
+                            except OperationFailure as html_failure:
+                                if html_failure.kind == "refused" and "message is not modified" in (html_failure.error.description or ""):
+                                    return {"chat_id": chat, "message_id": args["message_id"], "unchanged": True, "rich": False, "fallback": "classic_html"}
+                                if _can_fallback_html_refusal(html_failure):
+                                    plain_chunks = render_plain_chunks(args["text"], outbound["max_message_chars"])
+                                    if len(plain_chunks) == 1:
+                                        plain_params = dict(params, text=plain_chunks[0])
+                                        if not args.get("link_preview", outbound["link_previews"]):
+                                            plain_params["link_preview_options"] = {"is_disabled": True}
+                                        try:
+                                            self.deliver("editMessageText", plain_params, [])
+                                        except OperationFailure as plain_failure:
+                                            if plain_failure.kind == "refused" and "message is not modified" in (plain_failure.error.description or ""):
+                                                return {"chat_id": chat, "message_id": args["message_id"], "unchanged": True, "rich": False, "fallback": "classic_text"}
+                                            raise
+                                        return {"chat_id": chat, "message_id": args["message_id"], "rich": False, "fallback": "classic_text"}
+                                raise
+                    raise
+                return {"chat_id": chat, "message_id": args["message_id"], "rich": True}
             method = "editMessageReplyMarkup"
             if "text" in args:
                 method = "editMessageText"
@@ -715,6 +979,35 @@ class Life:
                     return {"chat_id": chat, "message_id": args["message_id"], "unchanged": True}
                 raise
             return {"chat_id": chat, "message_id": args["message_id"]}
+        if operation == "message.draft":
+            if not is_id(chat) or chat <= 0:
+                raise ValueError("Telegram send_draft requires a private numeric chat_id")
+            params = {"chat_id": chat, "draft_id": args["draft_id"]}
+            if "topic_id" in args:
+                params["message_thread_id"] = args["topic_id"]
+            if "can_stop" in args:
+                params["can_stop"] = args["can_stop"]
+            if "keep_on_stop" in args:
+                params["keep_on_stop"] = args["keep_on_stop"]
+            if self._use_rich(args, outbound, allow_draft=True):
+                rich_messages = prepare_rich_messages(
+                    text=args.get("text"),
+                    text_format=text_format,
+                    blocks=args.get("blocks"),
+                    media=args.get("media"),
+                    is_rtl=bool(args.get("is_rtl", False)),
+                    skip_entity_detection=bool(args.get("skip_entity_detection", False)),
+                    allow_draft=True,
+                )
+                if len(rich_messages) != 1:
+                    raise ValueError("Telegram send_draft must fit one rich message")
+                wire_msg, _ = self._materialize_rich_uploads(rich_messages[0], for_draft=True)
+                params["rich_message"] = wire_msg
+                self.deliver("sendRichMessageDraft", params, [])
+                return {"chat_id": chat, "draft_id": args["draft_id"], "rich": True}
+            params.update({"text": self.single_chunk(args["text"], text_format, outbound["max_message_chars"], "message.draft text"), "parse_mode": "HTML"})
+            self.deliver("sendMessageDraft", params, [])
+            return {"chat_id": chat, "draft_id": args["draft_id"], "rich": False}
         if operation == "message.delete":
             self.deliver("deleteMessage", {"chat_id": chat, "message_id": args["message_id"]}, [])
             return {"chat_id": chat, "message_id": args["message_id"]}
@@ -739,7 +1032,7 @@ class Life:
                 message = self.deliver(method, params, [])
             else:
                 content = boundary.artifact_blob(args["blob_id"], self.config["media"]["max_upload_bytes"])
-                mime_type = mimetypes.guess_type(args["filename"])[0] or "application/octet-stream"
+                mime_type = guess_mime_type(args["filename"])
                 message = self.deliver(method, params, [], files={field: (args["filename"], mime_type, content)})
             return {"chat_id": chat, "message_ids": [self.remember(message, chat, args.get("topic_id"))], "kind": args["kind"]}
         if operation == "chat.action":
@@ -803,13 +1096,17 @@ class Life:
         if not read_only:
             boundary.record_request(key, {"source_movement_seq": source_seq, "run": run, "operation": spec["id"], "correlation_id": correlation_id, "started_at_unix_ms": now_ms()})
         try:
-            result = self.execute(handler, args)
+            if handler["operation"] == "question.ask":
+                result = self.questions.ask(args, run, source_seq)
+                self.typing_stop(result["chat_id"], result["topic_id"])
+            else:
+                result = self.execute(handler, args)
         except OutboundChatNotAllowed as error:
             respond(error={"code": "outbound_chat_not_allowed", "message": str(error)})
         except ValueError as error:
             respond(error={"code": "rejected", "message": str(error)})
         except OperationFailure as failure:
-            if failure.kind == "not_delivered" and not failure.progress and now_ms() - first_attempt_ms < self.config["outbound"]["unsent_retry_window_ms"]:
+            if handler["operation"] != "question.ask" and failure.kind == "not_delivered" and not failure.progress and now_ms() - first_attempt_ms < self.config["outbound"]["unsent_retry_window_ms"]:
                 boundary.forget_request(key)
                 raise RetryOutbound(failure.error.retry_after)
             respond(error=self.failure(failure, read_only))

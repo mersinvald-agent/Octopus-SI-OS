@@ -1,0 +1,96 @@
+{
+  "id": "telegram.send_draft",
+  "request_label": "telegram.operation.request",
+  "output_label": "telegram.operation.result",
+  "handler_config": {
+    "operation": "message.draft"
+  },
+  "description": "Stream a temporary partial message draft to a private chat while an answer is being generated, using Telegram sendRichMessageDraft (supports <tg-thinking> and thinking blocks) or sendMessageDraft. Reuse the same draft_id to animate updates, then call telegram.send_message to persist the final answer.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "draft_id": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Non-zero draft identifier; reusing the same draft_id animates updates in place."
+      },
+      "chat_id": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Target private chat numeric ID. Omit it only for the configured home chat or the single allowed user."
+      },
+      "topic_id": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional message thread identifier."
+      },
+      "text": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Partial message text (Markdown unless format says otherwise; supports <tg-thinking>...</tg-thinking> in rich drafts). Mutually exclusive with blocks."
+      },
+      "blocks": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 500,
+        "description": "Partial Bot API InputRichBlock array (including draft-only thinking blocks). Direct file and URL media uploads are not supported in drafts.",
+        "items": {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "markdown",
+          "text",
+          "html"
+        ],
+        "description": "How draft text is written: markdown (default), plain text, or Telegram HTML."
+      },
+      "rich": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "string",
+            "enum": [
+              "auto"
+            ]
+          }
+        ],
+        "description": "Rich draft mode: \"auto\" (default, uses sendRichMessageDraft when rich syntax, <tg-thinking> or length > 4096 is present), true (force sendRichMessageDraft), or false (force classic sendMessageDraft)."
+      },
+      "is_rtl": {
+        "type": "boolean",
+        "description": "Display the Rich Message draft right-to-left (Rich draft only)."
+      },
+      "skip_entity_detection": {
+        "type": "boolean",
+        "description": "Disable automatic entity detection inside the Rich Message draft (Rich draft only)."
+      },
+      "can_stop": {
+        "type": "boolean",
+        "description": "Show the user a Stop button to interrupt generation."
+      },
+      "keep_on_stop": {
+        "type": "boolean",
+        "description": "Keep the partial draft visible briefly if the user presses Stop."
+      }
+    },
+    "required": [
+      "draft_id"
+    ],
+    "additionalProperties": false
+  }
+}
