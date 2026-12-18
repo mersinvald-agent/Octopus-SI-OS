@@ -435,9 +435,20 @@ pub fn take_inherited_socket(path: &Path) -> Option<InheritedSocketHandles> {
 pub(crate) struct InterfaceLifeReadiness {
     frontier: Option<Arc<crate::owner_frontier::Client>>,
     scan_anchor: Option<Arc<std::sync::OnceLock<Option<String>>>>,
+    recovery: Option<Arc<RecoveryBudget>>,
     local_scan: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     sender: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
     publication: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+}
+
+/// One outstanding post-ready recovery slice per spawned life. The
+/// supervisor acknowledges both edges before the next request can start.
+#[derive(Default)]
+pub struct RecoveryBudget {
+    pub acquire: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub ack: tokio::sync::Notify,
+    gate: tokio::sync::Mutex<()>,
 }
 
 pub struct InterfaceLifeReadyPublication {
@@ -460,6 +471,7 @@ impl InterfaceLifeReadiness {
                 frontier: None,
                 scan_anchor: None,
                 local_scan: None,
+                recovery: None,
                 publication: None,
             },
             receiver,
@@ -584,6 +596,48 @@ impl InterfaceLiftContext {
             }
         }
         Ok(())
+    }
+
+    pub fn with_recovery_budget(mut self, budget: Arc<RecoveryBudget>) -> Self {
+        self.readiness.recovery = Some(budget);
+        self
+    }
+
+    /// Bound synchronous recovery work across processes, never a wait on
+    /// another life. A separate waker keeps pipe traffic (including our own
+    /// release acknowledgement) from re-queueing a suspended future.
+    pub async fn recover_in_slices<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        use std::task::{Context, Wake, Waker};
+        struct Resume(tokio::sync::Notify);
+        impl Wake for Resume {
+            fn wake(self: Arc<Self>) { self.0.notify_one(); }
+        }
+
+        let Some(budget) = &self.readiness.recovery else { return work.await };
+        let _guard = budget.gate.lock().await;
+        let resume = Arc::new(Resume(tokio::sync::Notify::new()));
+        let waker = Waker::from(resume.clone());
+        tokio::pin!(work);
+        let run = async {
+            loop {
+                budget.acquire.notify_one();
+                budget.ack.notified().await;
+                let result = work.as_mut().poll(&mut Context::from_waker(&waker));
+                budget.release.notify_one();
+                budget.ack.notified().await;
+                if let std::task::Poll::Ready(value) = result {
+                    return value;
+                }
+                resume.0.notified().await;
+            }
+        };
+        tokio::select! {
+            _ = self.cancel.cancelled() => Err("recovery cancelled".into()),
+            value = run => value,
+        }
     }
 
     pub async fn signal_ready(&self) -> Result<(), String> {
@@ -3028,6 +3082,7 @@ struct SpawnedEvidenceLine {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
     LocalScan,
+    RecoverySlice { acquire: bool },
     FrontierRequest { serial: u64, previous: Option<octopus_ledger::frontier::Cut> },
     Ready,
     WaitForLedger,
@@ -3067,6 +3122,7 @@ enum SpawnedLifeEmissionArtifact {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
     ScanGranted { anchor: Option<String> },
+    RecoveryAck,
     FrontierReply { serial: u64, head: octopus_ledger::frontier::Cut },
     LedgerChanged,
     DeliveryVerdict {
@@ -3684,6 +3740,13 @@ fn spawn_process_command_life(
         static LOCAL_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
         let mut frontier = ctx.boot_prefix.as_ref().and_then(|p| p.owner.clone())
             .map(octopus_ledger::frontier::Channel::new);
+        // Independent of the pre-ready scan pool: background recovery
+        // must not occupy wake slots or obstruct frontier/peer traffic.
+        static RECOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let mut recovering = None;
+        let mut queued = false;
+        let recovery = RECOVERY.acquire();
+        tokio::pin!(recovery);
         let mut scan = None;
         let mut waiting = false;
         let mut started = false;
@@ -3691,6 +3754,13 @@ fn spawn_process_command_life(
         tokio::pin!(acquire);
         loop {
             tokio::select! {
+                permit = &mut recovery, if queued && exit.is_none() => {
+                    recovering = Some(permit.map_err(|_| "recovery admission closed")?);
+                    queued = false;
+                    write_spawned_life_message(stdin.as_mut().ok_or("closed recovery channel")?,
+                        &SpawnedLifeInput::RecoveryAck, host_io_limits.max_control_frame_bytes)
+                        .await.map_err(|e| e.to_string())?;
+                }
                 result = &mut acquire, if waiting && exit.is_none() => {
                     scan = Some(result.map_err(|_| "local scan admission closed")?);
                     waiting = false;
@@ -3763,6 +3833,20 @@ fn spawn_process_command_life(
                         let head = frontier.as_mut().ok_or("ledger owner unavailable")?.request(*serial, previous.as_ref())?;
                         write_spawned_life_message(input, &SpawnedLifeInput::FrontierReply { serial: *serial, head },
                             host_io_limits.max_control_frame_bytes).await.map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    if let SpawnedLifeOutput::RecoverySlice { acquire } = output {
+                        if !started || movements_path.is_none() || queued || acquire == recovering.is_some() {
+                            break Err("invalid recovery slice".into());
+                        }
+                        if acquire {
+                            recovery.set(RECOVERY.acquire());
+                            queued = true;
+                        } else {
+                            drop(recovering.take());
+                            write_spawned_life_message(input, &SpawnedLifeInput::RecoveryAck,
+                                host_io_limits.max_control_frame_bytes).await.map_err(|e| e.to_string())?;
+                        }
                         continue;
                     }
                     if matches!(output, SpawnedLifeOutput::LocalScan) {
@@ -3928,7 +4012,7 @@ async fn handle_spawned_life_output(
             }
             ctx.asleep.declare(InterfaceSleepDeclaration { through_seq, sockets })?;
         }
-        SpawnedLifeOutput::FrontierRequest { .. } | SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
+        SpawnedLifeOutput::RecoverySlice { .. } | SpawnedLifeOutput::FrontierRequest { .. } | SpawnedLifeOutput::LocalScan => return Err("local scan outside supervisor".into()),
         SpawnedLifeOutput::Ready => ctx.signal_ready().await?,
         SpawnedLifeOutput::WaitForLedger => ledger_wait.request()?,
         SpawnedLifeOutput::Arrival {
@@ -5427,6 +5511,33 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_releases_while_waiting_for_another_life() {
+        use tokio::time::{timeout, Duration};
+        let root = tempfile::tempdir().unwrap();
+        let budget = Arc::new(RecoveryBudget::default());
+        let ctx = ctx(root.path(), "reader").with_recovery_budget(budget.clone());
+        let peer = tokio::sync::Notify::new();
+        let supervisor = async {
+            for slice in 0..2 {
+                budget.acquire.notified().await;
+                budget.ack.notify_one();
+                budget.release.notified().await;
+                budget.ack.notify_one();
+                if slice == 0 { peer.notify_one(); }
+            }
+        };
+        let restore = ctx.recover_in_slices(async {
+            peer.notified().await;
+            Err::<(), _>("rejected evidence".to_string())
+        });
+        timeout(Duration::from_secs(5), async {
+            let (_, result) = tokio::join!(supervisor, restore);
+            assert_eq!(result.unwrap_err(), "rejected evidence");
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn local_scans_release_before_six_process_peer_barrier() {
         use tokio::time::{sleep,timeout,Duration};

@@ -999,7 +999,25 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 assert_eq!(earlier.seq,result_seq);
 
                 let restarted=ProviderHandoffSession::new(ctx).unwrap();
-                restarted.prepare_recovery().unwrap();
+                let (boot, mut ready) = ctx.clone().with_readiness_channel();
+                assert!(boot.scan_anchor().is_none());
+                crate::life::main_loop::boot_recovery(&boot, &restarted,
+                    || panic!("unanchored restart prepared speculative writers"), async {
+                        ready.try_recv().unwrap().unwrap();
+                        Ok(())
+                    }).await.unwrap();
+
+                // A corrupt cold ledger must fail after readiness but before
+                // any restore can consume evidence or start controls.
+                let (mut corrupt, ready) = ctx.clone().with_readiness_channel();
+                corrupt.movements_path = root.join("corrupt-recovery.jsonl");
+                corrupt.ledger_index_path = root.join("corrupt-recovery.sqlite");
+                std::fs::write(&corrupt.movements_path, b"not a movement\n").unwrap();
+                let failed = ProviderHandoffSession::new(&corrupt).unwrap();
+                let result = crate::life::main_loop::boot_recovery::<()>(&corrupt, &failed,
+                    || panic!("unexpected speculation"), async { panic!("restored corrupt evidence") }).await;
+                ready.await.unwrap().unwrap();
+                assert!(result.is_err());
                 let restored: ActiveTurnControls = Default::default();
                 assert!(committed_awaited_result(ctx,&restarted,run,&broker,&cold_arbiter,result_seq).await.unwrap().is_none());
                 let already_read=tokio::time::timeout(std::time::Duration::from_secs(5),Box::pin(
