@@ -479,3 +479,376 @@ fn durable_capability_payload_generic_file_reader_uses_admitted_blob() {
         assert!(capture_transition_payload(&mut owner_reader, &mut transition(&before, &authored)).unwrap_err().contains("symlink"));
     }
 }
+
+#[test]
+fn composed_topology_advance_combines_checked_steps_and_preserves_invariants() {
+    let (mut config, mut initial) = fixture();
+    config.checkpoints[0].interface_binding = AuthoredInterfaceBinding::all("client_input".into());
+    for tool in ["read", "write"] {
+        config.checkpoints[1].result_receiving.insert(
+            tool.into(),
+            serde_json::from_value(json!({
+                "mark":"tool.result.corresponds",
+                "artifact_label":format!("{tool}.result"),
+                "verifier":"tool_result_correspondence",
+                "params":{}
+            }))
+            .unwrap(),
+        );
+    }
+    initial["checkpoints"][0]["interface_binding"] = json!(config.checkpoints[0].interface_binding);
+    initial["interface_state"]["provider"][RUN_AUTHORING_BINDING]["checkpoints"] =
+        json!(config.checkpoints);
+    let temp = tempfile::tempdir().unwrap();
+    let call_artifact = InterfaceArtifactFile::write(
+        temp.path(),
+        "tool.call",
+        &serde_json::to_vec(&json!({"tool":"read","arguments":{},"correlation_id":"call-0"})).unwrap(),
+    )
+    .unwrap();
+    let call_identity = artifact_identity(&call_artifact, temp.path()).unwrap();
+    let mut result_template = config.checkpoints[0].clone();
+    result_template.role = RunAuthoringCheckpointRole::ResultInput;
+    result_template.static_artifact_bindings = vec![call_identity.artifact.id.clone()];
+    result_template.interface_binding = AuthoredInterfaceBinding {
+        interface: "room".into(),
+        config: InterfaceBindingConfig {
+            artifact_policy: BindingArtifactPolicy::Allow {
+                names: vec!["read.result".into()],
+                namespaces: Vec::new(),
+            },
+        },
+    };
+    result_template.outbound_interface_bindings = vec![AuthoredInterfaceBinding {
+        interface: "provider".into(),
+        config: result_template.interface_binding.config.clone(),
+    }];
+    let mut required = config.checkpoints[1].result_receiving["read"].clone();
+    required.params = json!({
+        "call_artifact": call_identity.artifact.clone(),
+        "tool": "read",
+        "correlation_id": "call-0",
+        "params": {}
+    });
+    result_template.required_verified_artifacts = vec![required];
+    result_template.name = derived_checkpoint_name(
+        result_template.role,
+        &result_template.interface_binding,
+        &result_template.outbound_interface_bindings,
+        true,
+        &result_template.required_verified_artifacts,
+    )
+    .unwrap();
+    let mut captured = provider_context_bindings(&record(&initial).unwrap(), &config.provider_interface)
+        .unwrap()
+        .into_iter()
+        .map(|binding| json!(binding))
+        .collect::<Vec<_>>();
+    captured.push(json!(ArtifactBinding {
+        id: call_identity.artifact.id.clone(),
+        access: Default::default()
+    }));
+    let result_row = materialize_checkpoint(&result_template, "prior_result", &config.run, &captured);
+    initial["checkpoints"].as_array_mut().unwrap().push(result_row);
+    initial["active_checkpoints"].as_array_mut().unwrap().push(json!("prior_result"));
+    initial["interface_state"]["provider"][RUN_AUTHORING_BINDING]["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(result_template));
+    config.checkpoints.push(result_template.clone());
+    let initial_topology = topology(&record(&initial).unwrap(), &config.provider_interface).unwrap();
+
+    // Step 1: retire the prior ResultInput AND extend ProviderInterfaceOutput in one checked step.
+    let mut step1_authored = ordinary_effect(&config, &initial, temp.path(), None, false);
+    let mut after_step1: Value = serde_json::from_str(&step1_authored.content).unwrap();
+    after_step1["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|cp| cp["id"] != "prior_result");
+    after_step1["active_checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|id| id != "prior_result");
+    after_step1["interface_state"]["provider"][RUN_AUTHORING_BINDING]["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|cp| cp["name"] != result_template.name);
+    let peer_policy = json!({"artifact_policy":{"mode":"allow","names":["peer.message"],"namespaces":[]}});
+    let outgoing: RunAuthoringCheckpoint = serde_json::from_value(json!({
+        "name":"outgoing_peer",
+        "role":"provider_interface_output",
+        "include_context":false,
+        "required_verified_artifacts":[],
+        "interface_binding":{"interface":"provider","config":peer_policy},
+        "outbound_interface_bindings":[{"interface":"peer_input","config":peer_policy}]
+    }))
+    .unwrap();
+    after_step1["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(materialize_checkpoint(&outgoing, "outgoing_peer", &config.run, &[json!({"id":"role"})]));
+    for pointer in [
+        "/active_checkpoints".to_string(),
+        format!("/interface_state/provider/{FRONTIER_CHECKPOINT_IDS}"),
+    ] {
+        after_step1
+            .pointer_mut(&pointer)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!("outgoing_peer"));
+    }
+    after_step1["interface_state"]["provider"][RUN_AUTHORING_BINDING]["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(outgoing));
+    step1_authored.patch = json_patch::diff(&initial, &after_step1);
+    step1_authored.content = String::from_utf8(JsonFormat::Compact.encode(&after_step1).unwrap()).unwrap();
+    step1_authored.after_hash = ContentHash::of_bytes(step1_authored.content.as_bytes()).to_hex();
+    let step1 = transition(&initial, &step1_authored);
+    validate_checked_provider_transition(&step1).unwrap();
+    let mid_topology = topology(&record(&after_step1).unwrap(), &config.provider_interface).unwrap();
+
+    // Step 2: apply a capability amendment on top of the post-step1 topology.
+    let mid_config = mid_topology.config(&RunAuthoringProfile {
+        file_write_tool: config.file_write_tool.clone(),
+        file_write_label: config.file_write_label.clone(),
+        file_write_result_label: config.file_write_result_label.clone(),
+    });
+    let mut amendment = proposal(&mid_config, &after_step1);
+    let amendment_templates = amendment.after["interface_state"]["provider"][RUN_AUTHORING_BINDING]
+        ["checkpoints"]
+        .as_array_mut()
+        .unwrap();
+    let new_input_index = amendment_templates
+        .iter()
+        .position(|cp| cp["name"] == "new_input")
+        .unwrap();
+    let new_output_index = amendment_templates
+        .iter()
+        .position(|cp| cp["name"] == "new_output")
+        .unwrap();
+    amendment_templates[new_input_index]["interface_binding"]["interface"] = json!("new_context_input");
+    amendment_templates[new_output_index]["result_receiving"] = json!({
+        "new_tool": {
+            "mark": "tool.result.corresponds",
+            "artifact_label": "new_tool.result",
+            "verifier": "tool_result_correspondence",
+            "params": {}
+        }
+    });
+    amendment.after["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|cp| cp["id"] == "new_input")
+        .unwrap()["interface_binding"]["interface"] = json!("new_context_input");
+    let input_id = after_step1["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cp| cp["interface_binding"]["interface"] == "client_input")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    if amendment.after["checkpoints"][0]["id"] != input_id {
+        amendment.after["checkpoints"][0]["artifact_bindings"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|binding| binding["id"] != "new_context");
+        amendment.after["checkpoints"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|cp| cp["id"] == input_id)
+            .unwrap()["artifact_bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"new_context"}));
+    }
+    let input_bindings = amendment.after["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cp| cp["id"] == input_id)
+        .unwrap()["artifact_bindings"]
+        .clone();
+    amendment.after["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|cp| cp["id"] == "new_input")
+        .unwrap()["artifact_bindings"] = input_bindings;
+    let mut step2_authored = ordinary_effect(&mid_config, &after_step1, temp.path(), None, false);
+    let mut step2_ordinary: Value = serde_json::from_str(&step2_authored.content).unwrap();
+    step2_ordinary["checkpoints"].as_array_mut().unwrap().push(materialize_checkpoint(
+        &outgoing,
+        "outgoing_peer_2",
+        &config.run,
+        &[json!({"id":"role"})],
+    ));
+    for pointer in [
+        "/active_checkpoints".to_string(),
+        format!("/interface_state/provider/{FRONTIER_CHECKPOINT_IDS}"),
+    ] {
+        step2_ordinary
+            .pointer_mut(&pointer)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!("outgoing_peer_2"));
+    }
+    step2_authored.patch = json_patch::diff(&after_step1, &step2_ordinary);
+    step2_authored.content =
+        String::from_utf8(JsonFormat::Compact.encode(&step2_ordinary).unwrap()).unwrap();
+    step2_authored.after_hash = ContentHash::of_bytes(step2_authored.content.as_bytes()).to_hex();
+    apply_to_authored_run(
+        step1.after.as_slice(),
+        &mut step2_authored,
+        &amendment,
+        &mid_config,
+        temp.path(),
+    )
+    .unwrap();
+    let mut step2 = transition(&after_step1, &step2_authored);
+    step2.before = step1.after.clone();
+    validate_checked_provider_transition(&step2).unwrap();
+    let final_record = RunRecord::from_bytes(&step2.after).unwrap();
+    let final_topology = topology(&final_record, &config.provider_interface).unwrap();
+
+    // Combined chain (ResultInput retirement + ProviderInterfaceOutput extension + capability amendment)
+    // is accepted by both checked_topology_advance and checked_composed_topology_advance.
+    let chain = [step1.clone(), step2.clone()];
+    assert!(checked_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &final_topology,
+        &chain,
+    )
+    .unwrap());
+    assert!(checked_composed_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &final_topology,
+        &chain,
+        false,
+        false,
+    )
+    .unwrap());
+
+    // Non-amendment chain alone returns false when an amendment is required, true when composed.
+    assert!(!checked_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &mid_topology,
+        std::slice::from_ref(&step1),
+    )
+    .unwrap());
+    assert!(checked_composed_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &mid_topology,
+        std::slice::from_ref(&step1),
+        false,
+        false,
+    )
+    .unwrap());
+
+    // Empty chain and unexplained final topology remain rejected.
+    assert!(!checked_composed_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &final_topology,
+        &[],
+        false,
+        false,
+    )
+    .unwrap());
+    let mut unexplained = final_topology.clone();
+    unexplained.checkpoints.pop();
+    assert!(!checked_composed_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &unexplained,
+        &chain,
+        false,
+        false,
+    )
+    .unwrap());
+
+    // A forged amendment inside the composed chain fails closed.
+    let mut forged = step2.clone();
+    let mut tampered: Value = serde_json::from_slice(&forged.after).unwrap();
+    tampered["interface_state"]["provider"][AMENDMENT]["amendment_key"] = json!("forged");
+    forged.after = JsonFormat::Compact.encode(&tampered).unwrap();
+    assert!(checked_composed_topology_advance(
+        &config.provider_interface,
+        &initial_topology,
+        &final_topology,
+        &[step1.clone(), forged],
+        false,
+        false,
+    )
+    .is_err());
+
+    // Removing a consumed ResultInput without its own admitted write still fails validation even
+    // when the composed chain itself is valid.
+    let initial_record = record(&initial).unwrap();
+    assert!(result_inputs::validate_consumed_result_input(
+        &initial_record,
+        &final_record,
+        &initial_topology,
+        &final_topology,
+        &result_template,
+        &CheckpointId::new("prior_result"),
+        999,
+        &chain,
+    )
+    .unwrap_err()
+    .contains("without consuming its own admitted source"));
+
+    // Changing a VerifiedInput in a composed chain is rejected when allow_verified_input_change is false
+    // so retired VerifiedInput enforcement still runs for Stable context-carrying inputs.
+    let verified_template: RunAuthoringCheckpoint = serde_json::from_value(json!({
+        "name":"verified_wait",
+        "role":"verified_input",
+        "include_context":false,
+        "required_verified_artifacts":[{
+            "mark":"decision.done",
+            "artifact_label":"decision.result",
+            "verifier":"exact_decision",
+            "params":{}
+        }],
+        "interface_binding":{"interface":"room","config":{"artifact_policy":{"mode":"allow","names":["decision.result"],"namespaces":[]}}},
+        "outbound_interface_bindings":[
+            {"interface":"provider","config":{"artifact_policy":{"mode":"allow","names":["decision.result"],"namespaces":[]}}},
+            {"interface":"room","config":{"artifact_policy":{"mode":"allow","names":["decision.result"],"namespaces":[]}}}
+        ]
+    }))
+    .unwrap();
+    let mut with_verified = initial.clone();
+    with_verified["checkpoints"].as_array_mut().unwrap().push(materialize_checkpoint(
+        &verified_template,
+        "verified_wait",
+        &config.run,
+        &[json!({"id":"role"})],
+    ));
+    with_verified["active_checkpoints"].as_array_mut().unwrap().push(json!("verified_wait"));
+    with_verified["interface_state"]["provider"][RUN_AUTHORING_BINDING]["checkpoints"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(verified_template));
+    let verified_before_topology = topology(&record(&with_verified).unwrap(), &config.provider_interface).unwrap();
+    let mut retire_verified = step1.clone();
+    retire_verified.before = JsonFormat::Compact.encode(&with_verified).unwrap();
+    assert!(!checked_composed_topology_advance(
+        &config.provider_interface,
+        &verified_before_topology,
+        &mid_topology,
+        std::slice::from_ref(&retire_verified),
+        false,
+        false,
+    )
+    .unwrap());
+}

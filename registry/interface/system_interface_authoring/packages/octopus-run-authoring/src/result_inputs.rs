@@ -1561,7 +1561,8 @@ fn validate_result_source(
     Ok((source, pinned))
 }
 
-pub(super) fn checked_topology_advance(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_consumed_result_input(
     original: &RunRecord,
     current: &RunRecord,
     before: &BoundRunAuthoringTopology,
@@ -1570,7 +1571,10 @@ pub(super) fn checked_topology_advance(
     checkpoint: &CheckpointId,
     source: u64,
     chain: &[CheckedRunTransition],
-) -> Result<bool, String> {
+) -> Result<(), String> {
+    if consumed.role != RunAuthoringCheckpointRole::ResultInput {
+        return Ok(());
+    }
     let consumed_by_own_write = || {
         chain.iter().any(|transition| {
             transition.writer.owner == before.provider_interface
@@ -1591,14 +1595,39 @@ pub(super) fn checked_topology_advance(
                     })
         })
     };
-    if consumed.role == RunAuthoringCheckpointRole::ResultInput
-        && after.checkpoints.contains(consumed)
+    if after.checkpoints.contains(consumed)
         && (original.checkpoint(checkpoint) != current.checkpoint(checkpoint)
             || !current.active_checkpoints.contains(checkpoint))
         && !consumed_by_own_write()
     {
         return Err("result invocation requires its original admitted generation after a checked context revision".into());
     }
+    if !after.checkpoints.contains(consumed) {
+        if chain.is_empty() {
+            return Err("result input topology changed without a checked authoring chain".into());
+        }
+        persisted_pending_handoff(current, &before.provider_interface)?
+            .ok_or("retired result invocation has no checked handoff")?;
+        if !consumed_by_own_write() {
+            return Err("result invocation was removed without consuming its own admitted source".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn checked_topology_advance(
+    original: &RunRecord,
+    current: &RunRecord,
+    before: &BoundRunAuthoringTopology,
+    after: &BoundRunAuthoringTopology,
+    consumed: &RunAuthoringCheckpoint,
+    checkpoint: &CheckpointId,
+    source: u64,
+    chain: &[CheckedRunTransition],
+) -> Result<bool, String> {
+    validate_consumed_result_input(
+        original, current, before, after, consumed, checkpoint, source, chain,
+    )?;
     let mut old = before.clone();
     let mut next = after.clone();
     old.checkpoints
@@ -1618,16 +1647,6 @@ pub(super) fn checked_topology_advance(
     }
     if chain.is_empty() {
         return Err("result input topology changed without a checked authoring chain".into());
-    }
-    if consumed.role != RunAuthoringCheckpointRole::ResultInput {
-        return Ok(true);
-    }
-    if !after.checkpoints.contains(consumed) {
-        persisted_pending_handoff(current, &before.provider_interface)?
-            .ok_or("retired result invocation has no checked handoff")?;
-        if !consumed_by_own_write() {
-            return Err("result invocation was removed without consuming its own admitted source".into());
-        }
     }
     Ok(true)
 }

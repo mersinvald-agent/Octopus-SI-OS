@@ -327,8 +327,31 @@ impl ProviderOutputHandoff {
             !transition.foreign && transition.writer.owner == config.provider_interface
                 && input_revision::validate_payload_revision(&transition.before, &transition.after, &transition.writer).is_ok()
         });
+        if !proved_result
+            && !authored_edit
+            && consumed_templates[0].role == RunAuthoringCheckpointRole::ResultInput
+        {
+            result_inputs::validate_consumed_result_input(
+                &initial_record,
+                &current_record,
+                &bound_topology,
+                &current_topology,
+                &consumed_templates[0],
+                &runtime.checkpoint,
+                source_movement_seq,
+                &coauthor_chain,
+            )?;
+        }
         let amended_capabilities = !authored_edit && capability_amendment::checked_topology_advance(
             &config.provider_interface, &bound_topology, &current_topology, &coauthor_chain,
+        )?;
+        let composed_topology_advance = !authored_edit && capability_amendment::checked_composed_topology_advance(
+            &config.provider_interface,
+            &bound_topology,
+            &current_topology,
+            &coauthor_chain,
+            consumed_templates[0].role == RunAuthoringCheckpointRole::ResultInput,
+            false,
         )?;
         let advanced_result_inputs = proved_result || !authored_edit && result_inputs::checked_topology_advance(
             &initial_record, &current_record, &bound_topology, &current_topology,
@@ -336,7 +359,7 @@ impl ProviderOutputHandoff {
         )?;
         let mut admitted_config = config.clone();
         admitted_config.worker = current_config.worker.clone();
-        let retired_verified_input = !authored_edit && !independent_input_unchanged && !changed_outputs && !revised_inputs && !revised_payloads && !amended_capabilities && !advanced_result_inputs
+        let retired_verified_input = !authored_edit && !independent_input_unchanged && !changed_outputs && !revised_inputs && !revised_payloads && !amended_capabilities && !composed_topology_advance && !advanced_result_inputs
             && (current_config != admitted_config || current_topology != bound_topology);
         if retired_verified_input {
             validate_retired_verified_input(

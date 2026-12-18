@@ -929,31 +929,78 @@ pub fn validate_installed(record: &RunRecord, amendment: &ProviderCapabilityAmen
     Ok(())
 }
 
+fn preserves_verified_inputs(
+    before: &BoundRunAuthoringTopology,
+    after: &BoundRunAuthoringTopology,
+) -> bool {
+    before
+        .checkpoints
+        .iter()
+        .filter(|cp| cp.role == RunAuthoringCheckpointRole::VerifiedInput)
+        .eq(after
+            .checkpoints
+            .iter()
+            .filter(|cp| cp.role == RunAuthoringCheckpointRole::VerifiedInput))
+}
+
 pub(super) fn checked_topology_advance(
     provider: &InterfaceId,
     initial: &BoundRunAuthoringTopology,
     current: &BoundRunAuthoringTopology,
     transitions: &[CheckedRunTransition],
 ) -> Result<bool, String> {
+    checked_composed_topology_advance(provider, initial, current, transitions, false, true)
+}
+
+pub(super) fn checked_composed_topology_advance(
+    provider: &InterfaceId,
+    initial: &BoundRunAuthoringTopology,
+    current: &BoundRunAuthoringTopology,
+    transitions: &[CheckedRunTransition],
+    allow_verified_input_change: bool,
+    require_capability_amendment: bool,
+) -> Result<bool, String> {
     let mut expected = initial.clone();
     let mut amended = false;
+    let mut advanced = false;
     for transition in transitions {
         let before = RunRecord::from_bytes(&transition.before).map_err(|error| error.to_string())?;
         let after = RunRecord::from_bytes(&transition.after).map_err(|error| error.to_string())?;
         if topology(&before, provider)? != expected { return Ok(false); }
         let next = topology(&after, provider)?;
         if next == expected { continue; }
-        if same_future_contract(&expected, &next) {
-            if transition.writer.owner != *provider { return Ok(false); }
-            validate_checked_provider_transition(transition)?;
+        if transition.foreign || transition.writer.owner != *provider { return Ok(false); }
+        if !allow_verified_input_change && !preserves_verified_inputs(&expected, &next) {
+            return Ok(false);
+        }
+        if validate_transition(transition)? {
             expected = next;
+            amended = true;
+            advanced = true;
             continue;
         }
-        if transition.writer.owner != *provider || !validate_transition(transition)? { return Ok(false); }
+        let strip_transient = |value: &BoundRunAuthoringTopology| {
+            let mut stripped = value.clone();
+            stripped.checkpoints.retain(|cp| {
+                cp.role != RunAuthoringCheckpointRole::ResultInput
+                    && (!allow_verified_input_change
+                        || cp.role != RunAuthoringCheckpointRole::VerifiedInput)
+            });
+            stripped
+        };
+        let stripped_expected = strip_transient(&expected);
+        let stripped_next = strip_transient(&next);
+        let step_allowed = stripped_expected == stripped_next
+            || output_connections::is_extension(&stripped_expected, &stripped_next)
+            || output_connections::is_withdrawal(&stripped_expected, &stripped_next)
+            || input_revision::is_revision(&expected, &next)
+            || input_revision::is_payload_revision(&before, &after, provider)?;
+        if !step_allowed { return Ok(false); }
+        validate_checked_provider_transition(transition)?;
         expected = next;
-        amended = true;
+        advanced = true;
     }
-    Ok(amended && expected == *current)
+    Ok(expected == *current && if require_capability_amendment { amended } else { advanced })
 }
 
 pub(super) fn validate_transition(transition: &CheckedRunTransition) -> Result<bool, String> {
