@@ -408,7 +408,71 @@ async fn exercise_interrupted_source_order(
             {
                 let ctx=&attached.ctx;
                 let root=ctx.var_dir.parent().unwrap();
-                let issued=ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,None).unwrap();
+                use octopus_interface_transport::InterfaceLifeOwnership;
+                // Seed the independent seal and frontier with a legacy carrier.
+                // Its authenticated history is deliberately unusable: migration
+                // must rebuild, not import the supplied writer state.
+                let (body, image) = writer_run::checkpoint::split(bytes).unwrap();
+                let mut legacy: serde_json::Value = serde_json::from_slice(body).unwrap();
+                legacy["version"] = serde_json::json!(3);
+                legacy["state"]["current"] = serde_json::json!([]);
+                let body = serde_json::to_vec(&legacy).unwrap();
+                let mut data = b"OCTP4901".to_vec();
+                data.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                data.extend_from_slice(&body);
+                data.extend_from_slice(image.unwrap());
+                let mut hasher = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v3");
+                hasher.update(&data);
+                let prior = blake3::Hasher::finalize(&hasher).to_hex().to_string();
+                let carrier = ctx.var_dir.join(format!("writer-history-{prior}.proof"));
+                std::fs::write(&carrier, &data).unwrap();
+                InterfaceLifeOwnership::issue_anchor(root, &ctx.interface, None, || Ok(prior.clone())).unwrap();
+                let anchor = std::sync::OnceLock::new();
+                anchor.set(Some(prior.clone())).unwrap();
+                let legacy_ctx = ctx.clone().with_local_scan_channel(Default::default(), Default::default(), Arc::new(anchor));
+                let session = ProviderHandoffSession::new(&legacy_ctx).unwrap();
+                assert!(writer_run::prepare_writer(&legacy_ctx, &session, &attached.config)
+                    .unwrap_err().contains("incompatible"));
+                assert!(session.writer_history.lock().unwrap().is_empty());
+                let rotate = || ProviderHandoffSession::issue_writer_anchor(ctx, &attached.config, Some(&prior));
+                let ledger = std::fs::read(&ctx.movements_path).unwrap();
+                std::fs::write(&carrier, b"bad pin").unwrap();
+                assert!(rotate().is_err());
+                std::fs::write(&carrier, &data).unwrap();
+                let mut fork = ledger.clone();
+                fork[0] ^= 1;
+                for damaged in [&fork[..], &ledger[..ledger.len()-1]] {
+                    std::fs::write(&ctx.movements_path, damaged).unwrap();
+                    assert!(rotate().unwrap_err().contains("prefix"));
+                    assert_eq!(InterfaceLifeOwnership::read_anchor(root,&ctx.interface).unwrap().as_ref(), Some(&prior));
+                }
+                std::fs::write(&ctx.movements_path, &ledger).unwrap();
+                let issued = rotate().unwrap();
+                assert_eq!(InterfaceLifeOwnership::read_anchor(root,&ctx.interface).unwrap().as_ref(), Some(pin));
+                let mut dynamic = attached.config.clone();
+                for (name, role) in [
+                    ("outgoing_add", RunAuthoringCheckpointRole::ProviderInterfaceOutput),
+                    ("result_input", RunAuthoringCheckpointRole::ResultInput),
+                    ("stable_add", RunAuthoringCheckpointRole::Stable),
+                ] {
+                    let mut cp = dynamic.checkpoints[0].clone();
+                    cp.name = name.into();
+                    cp.role = role;
+                    dynamic.checkpoints.push(cp);
+                }
+                dynamic.payload_artifact_bindings.push(pinned.clone());
+                let rotated = ProviderHandoffSession::issue_writer_anchor(ctx, &dynamic, Some(pin)).unwrap();
+                assert_eq!(&rotated, pin);
+                // A legitimate limit change requires re-verification from
+                // zero offline, and must not be adopted by runtime restore.
+                let mut limits = ctx.required_host_io_limits().unwrap();
+                limits.max_payload_bytes += 1;
+                let updated = ctx.clone().with_host_io_limits(limits).unwrap();
+                let migrate = |old| ProviderHandoffSession::new(&updated).unwrap()
+                    .bootstrap_writer_history(&updated, &attached.config, old).unwrap().1;
+                let migrated = migrate(Some((bytes.as_slice(), pin.as_str())));
+                assert_ne!(&migrated, pin);
+                assert_eq!(migrated, migrate(None));
                 assert_eq!(&issued,pin);
                 assert!(ProviderHandoffSession::issue_writer_anchor(ctx,&attached.config,Some("stale")).is_err());
                 let held=octopus_interface_transport::InterfaceLifeOwnership::try_acquire(root,&ctx.interface).unwrap().unwrap();
@@ -419,6 +483,19 @@ async fn exercise_interrupted_source_order(
                 let ctx=ctx.clone().with_local_scan_channel(Default::default(),Default::default(),Arc::new(boot));
                 let recover=||writer_run::last_applied_target(&ctx,&ProviderHandoffSession::new(&ctx).unwrap(),&attached.config);
                 assert!(recover().unwrap().is_some());
+                let accepts = |c| writer_run::prepare_writer(&ctx, &ProviderHandoffSession::new(&ctx).unwrap(), c);
+                accepts(&dynamic).unwrap();
+                let mut changed = dynamic.clone();
+                changed.file_write_tool.push_str("_changed");
+                assert!(accepts(&changed).unwrap_err().contains("incompatible"));
+                let mut changed = dynamic.clone();
+                changed.checkpoints.iter_mut().find(|cp| cp.role == RunAuthoringCheckpointRole::AuthoringCall)
+                    .unwrap().name.push_str("_changed");
+                assert!(accepts(&changed).unwrap_err().contains("incompatible"));
+                let mut changed = dynamic.clone();
+                changed.checkpoints.iter_mut().find(|cp| cp.role == RunAuthoringCheckpointRole::AuthoringResult)
+                    .unwrap().interface_binding.interface = InterfaceId::new("other_door");
+                assert!(accepts(&changed).unwrap_err().contains("incompatible"));
                 let file=ctx.var_dir.join(format!("writer-history-{issued}.proof"));
                 std::fs::write(&file,b"replaced").unwrap();
                 assert!(recover().is_err());

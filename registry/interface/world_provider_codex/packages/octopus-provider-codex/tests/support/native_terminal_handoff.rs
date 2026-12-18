@@ -998,6 +998,52 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 let earlier=committed_awaited_result(&busy,&busy_session,run,&broker,&cold_arbiter,boundary).await.unwrap().unwrap();
                 assert_eq!(earlier.seq,result_seq);
 
+                #[cfg(unix)]
+                {
+                    // A provider must authenticate the current writer scope
+                    // before it can adopt even a correctly pinned projection.
+                    use std::os::unix::fs::MetadataExt;
+                    use octopus_ledger::frontier::{Cut, extend};
+                    let identity = RunAuthoringResultIdentity::from_descriptor(descriptor).unwrap();
+                    let config = identity.current_writer_config(ctx, run.as_str()).unwrap();
+                    let pin = ProviderHandoffSession::issue_writer_anchor(ctx, &config, None).unwrap();
+                    let log = std::fs::read(&ctx.movements_path).unwrap();
+                    let meta = std::fs::metadata(&ctx.movements_path).unwrap();
+                    let mut cut = Cut {
+                        boot: [3; 32], device: meta.dev(), inode: meta.ino(), rows: 0,
+                        end: meta.len(), prefix: *blake3::hash(&log).as_bytes(), chain: [0; 32],
+                    };
+                    for row in log.split_inclusive(|b| *b == b'\n') {
+                        cut.chain = extend(cut.chain, cut.rows, row);
+                        cut.rows += 1;
+                    }
+                    for drift in [false, true] {
+                        let pipe = Arc::new(octopus_interface_transport::owner_frontier::Client::default());
+                        let anchor = Arc::new(std::sync::OnceLock::new());
+                        anchor.set(Some(pin.clone())).unwrap();
+                        let mut boot = ctx.clone().with_frontier_client(pipe.clone())
+                            .with_local_scan_channel(Default::default(), Default::default(), anchor);
+                        if drift {
+                            let mut limits = boot.required_host_io_limits().unwrap();
+                            limits.max_payload_bytes += 1;
+                            boot = boot.with_host_io_limits(limits).unwrap();
+                        }
+                        // Model a fresh life process. Earlier turns in this fixture
+                        // populated the process-wide evidence cache; a warm index
+                        // verifies deltas without loading a checkpoint image.
+                        boot.ledger_index_path = root.join(format!("cold-{drift}.sqlite"));
+                        let session = ProviderHandoffSession::new(&boot).unwrap();
+                        let (loaded, ()) = tokio::join!(session.advance_owner_frontier(&boot), async {
+                            let (serial, _) = pipe.outbound().await.unwrap();
+                            pipe.accept(serial, cut.clone()).unwrap();
+                        });
+                        if drift {
+                            assert!(loaded.unwrap_err().contains("incompatible"));
+                        } else {
+                            loaded.unwrap();
+                        }
+                    }
+                }
                 let restarted=ProviderHandoffSession::new(ctx).unwrap();
                 let (boot, mut ready) = ctx.clone().with_readiness_channel();
                 assert!(boot.scan_anchor().is_none());
