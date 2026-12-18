@@ -3,7 +3,7 @@ use crate::ledger_rows::replay::proof::{Read as Dependency, Trace};
 
 // The verifier revision is part of the external pin policy. A digest in the
 // checkpoint directory (or computed from the candidate) is NOT a trust root.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX: usize = 64 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,7 +96,18 @@ pub(super) fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Resul
     let root = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
         .map_err(|e| e.to_string())?;
     ledger_rows::replay::proof::digest(&(
-        c,
+        // The detached fold uses the call template and writer(c)'s result
+        // door, not evolving delivery routes or the provider's payloads.
+        &c.run,
+        &c.worker,
+        &c.provider_interface,
+        &c.authoring_source_interface,
+        &c.file_write_tool,
+        &c.file_write_label,
+        &c.file_write_result_label,
+        &c.writer_run,
+        c.checkpoint_for_role(RunAuthoringCheckpointRole::AuthoringCall)?,
+        c.checkpoint_for_role(RunAuthoringCheckpointRole::AuthoringResult)?.interface(),
         &ctx.interface,
         root,
         l.max_payload_bytes,
@@ -267,28 +278,34 @@ fn verify_dependencies(
     Ok(())
 }
 
-fn restore(
-    ctx: &InterfaceLiftContext,
-    c: &RunAuthoringConfig,
-    bytes: &[u8],
-    trusted: &str,
-) -> Result<(WriterHistory, Capture), String> {
-    if bytes.len() > MAX || pin(bytes) != trusted {
-        return Err("writer checkpoint does not match the independently trusted pin".into());
+fn decode(bytes: &[u8], trusted: &str) -> Result<Envelope, String> {
+    let (body, _) = authenticated(bytes, trusted)?;
+    let e: Envelope = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if !matches!(e.version, 3 | VERSION) || e.state.pending.is_some() || e.state.unresolved.is_some() {
+        return Err("unsupported or unsettled writer checkpoint".into());
     }
-    let e: Envelope = serde_json::from_slice(split(bytes)?.0).map_err(|e| e.to_string())?;
-    if e.version != VERSION
-        || e.scope != scope(ctx, c)?
-        || e.state.pending.is_some()
-        || e.state.unresolved.is_some()
-    {
-        return Err("writer checkpoint incompatible with current declaration".into());
-    }
-    let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
+    Ok(e)
+}
+
+fn check_prefix(ctx: &InterfaceLiftContext, end: u64, expected: &str) -> Result<blake3::Hasher, String> {
     let hasher = prefix(&ctx.movements_path, end)?;
-    if blake3::Hasher::finalize(&hasher).to_hex().as_str() != e.prefix {
+    if blake3::Hasher::finalize(&hasher).to_hex().as_str() != expected {
         return Err("writer checkpoint prefix changed".into());
     }
+    Ok(hasher)
+}
+
+fn compatible(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig, e: &Envelope) -> Result<bool, String> {
+    Ok(e.version == VERSION && e.scope == scope(ctx, c)?)
+}
+
+fn resume(
+    ctx: &InterfaceLiftContext,
+    c: &RunAuthoringConfig,
+    e: Envelope,
+    end: u64,
+    hasher: blake3::Hasher,
+) -> Result<(WriterHistory, Capture), String> {
     verify_dependencies(c, ctx, &e.dependencies, end)?;
     Ok((
         e.state,
@@ -328,17 +345,26 @@ impl ProviderHandoffSession {
             .run
             .clone();
         let mut states = BTreeMap::new();
-        let mut capture = if let Some((bytes, digest)) = prior {
-            let (state, cap) = restore(ctx, c, bytes, digest)?;
-            states.insert(run.clone(), state);
-            cap
-        } else {
-            Capture {
-                seen: BTreeSet::new(),
-                hasher: blake3::Hasher::new(),
-                dependencies: Dependencies::default(),
-            }
+        let mut capture = Capture {
+            seen: BTreeSet::new(),
+            hasher: blake3::Hasher::new(),
+            dependencies: Dependencies::default(),
         };
+        let mut migrating = None;
+        if let Some((bytes, digest)) = prior {
+            let e = decode(bytes, digest)?;
+            let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
+            let hasher = check_prefix(ctx, end, &e.prefix)?;
+            if compatible(ctx, c, &e)? {
+                let (state, cap) = resume(ctx, c, e, end, hasher)?;
+                states.insert(run.clone(), state);
+                capture = cap;
+            } else {
+                // Offline rotation only. The old pin constrains the ledger
+                // prefix but supplies no state or dependencies to the fold.
+                migrating = Some((end, e.prefix));
+            }
+        }
         let cache = Mutex::new(states);
         fold_history(ctx, &cache, c, |_| (), Some(&mut capture))?;
         let state = cache
@@ -350,6 +376,12 @@ impl ProviderHandoffSession {
             return Err("writer checkpoint requires closed receipts".into());
         }
         let (_, end, _) = state.cursor.ok_or("writer checkpoint lacks evidence")?;
+        if let Some((old_end, expected)) = migrating {
+            if end < old_end {
+                return Err("writer migration lost the prior boundary".into());
+            }
+            check_prefix(ctx, old_end, &expected)?;
+        }
         let root = blake3::Hasher::finalize(&capture.hasher);
         if blake3::Hasher::finalize(&prefix(&ctx.movements_path, end)?) != root {
             return Err("writer checkpoint unstable ledger".into());
@@ -610,7 +642,13 @@ pub(super) fn restore_anchored(
     let bytes =
         octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx, digest)?, MAX as u64)
             .map_err(|e| e.to_string())?;
-    restore(ctx, c, &bytes, digest)
+    let e = decode(&bytes, digest)?;
+    if !compatible(ctx, c, &e)? {
+        return Err("writer checkpoint incompatible with current declaration".into());
+    }
+    let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
+    let hasher = check_prefix(ctx, end, &e.prefix)?;
+    resume(ctx, c, e, end, hasher)
 }
 
 impl Capture {
@@ -687,9 +725,20 @@ fn package(ctx:&InterfaceLiftContext,writer:Vec<u8>)->Result<(Vec<u8>,String),St
 #[cfg(unix)]
 pub(crate) fn load_projection(ctx:&InterfaceLiftContext, trusted:&str,head:&octopus_ledger::frontier::Cut,index:&mut crate::ProviderLedgerEvidenceIndex)->Result<bool,String>{
     let data=octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx,trusted)?,MAX as u64).map_err(|e|e.to_string())?;
-    let (writer,Some(bytes))=authenticated(&data,trusted)? else {return Ok(false)};
-    let e:Envelope=serde_json::from_slice(writer).map_err(|e|e.to_string())?;
-    if e.version!=VERSION{return Err("writer image version mismatch".into())}
+    let e = decode(&data, trusted)?;
+    if e.version != VERSION {
+        return Err("writer image version mismatch".into());
+    }
+    // The authenticated initial writer declaration identifies its target;
+    // only the current run and resolved descriptor supply the live scope.
+    let initial = RunRecord::from_bytes(&e.state.binding.initial_bytes()?).map_err(|e| e.to_string())?;
+    let owner = target(&initial, &ctx.interface)?;
+    let identity = RunAuthoringResultIdentity::from_descriptor(&ctx.resolved_interface_descriptor()?)?;
+    let config = identity.current_writer_config(ctx, owner.run.as_str())?;
+    if !compatible(ctx, &config, &e)? {
+        return Err("writer image incompatible with current declaration".into());
+    }
+    let bytes = split(&data)?.1.ok_or("writer image missing projection")?;
     let expected=e.prefix;
     let dir=ctx.movements_path.parent().ok_or("ledger parent absent")?.join("metadata");
     let limit=ctx.required_host_io_limits()?.max_payload_bytes;
