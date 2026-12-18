@@ -303,6 +303,7 @@ struct SpawnedEvidenceLine {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeOutput {
     LocalScan,
+    RecoverySlice { acquire: bool },
     FrontierRequest { serial: u64, previous: Option<octopus_ledger::frontier::Cut> },
     Ready,
     WaitForLedger,
@@ -340,6 +341,7 @@ enum SpawnedLifeEmissionArtifact {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SpawnedLifeInput {
     ScanGranted { anchor: Option<String> },
+    RecoveryAck,
     FrontierReply { serial: u64, head: octopus_ledger::frontier::Cut },
     LedgerChanged,
     DeliveryVerdict {
@@ -363,6 +365,7 @@ pub async fn run_spawned_interface_life(life: InterfaceLiftFn) -> Result<(), Str
     let host_io_limits = ctx.required_host_io_limits()?;
     let (mut ctx, readiness, publication) = ctx.with_readiness_publication_channel();
     if std::env::var("OCTOPUS_LOCAL_SCAN_PROTOCOL").as_deref()==Ok("1") {
+        ctx = ctx.with_recovery_budget(pending.recovery.clone());
         ctx=ctx.with_local_scan_channel(pending.scan.clone(), pending.granted.clone(), pending.anchor.clone());
     }
 
@@ -474,6 +477,7 @@ enum SpawnedReply {
 
 #[derive(Default)]
 struct SpawnedRequests {
+    recovery: Arc<octopus_interface_transport::RecoveryBudget>,
     frontier: Arc<octopus_interface_transport::owner_frontier::Client>,
     anchor: Arc<std::sync::OnceLock<Option<String>>>,
     scan: Arc<tokio::sync::Notify>,
@@ -528,6 +532,8 @@ async fn pump_spawned_life_outputs_to(
                 let (serial, previous) = query?;
                 SpawnedLifeOutput::FrontierRequest { serial, previous }
             }
+            _ = pending.recovery.acquire.notified() => SpawnedLifeOutput::RecoverySlice { acquire: true },
+            _ = pending.recovery.release.notified() => SpawnedLifeOutput::RecoverySlice { acquire: false },
             _ = pending.scan.notified() => SpawnedLifeOutput::LocalScan,
             _ = pending.ledger.requested() => SpawnedLifeOutput::WaitForLedger,
             arrival = arrivals.recv() => {
@@ -656,6 +662,7 @@ async fn accept_spawned_life_input(pending: &PendingRequests, input: SpawnedLife
             pending.granted.notify_one();
             return Ok(());
         }
+        SpawnedLifeInput::RecoveryAck => { pending.recovery.ack.notify_one(); return Ok(()); }
         SpawnedLifeInput::LedgerChanged => return pending.ledger.acknowledge(),
         SpawnedLifeInput::DeliveryVerdict { request_id, .. } | SpawnedLifeInput::RetainedDelivery { request_id, .. } => *request_id,
     };

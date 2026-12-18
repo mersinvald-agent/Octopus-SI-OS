@@ -14,7 +14,7 @@ pub use octopus_verifiers::process_authority;
 
 pub use interface_life::{
     NEUTRAL_WORK_ROOT_ENV, INTERFACE_HOST_IO_LIMITS_ENV, InterfaceHostIoLimits, InterfaceLifeFuture, InterfaceLiftContext,
-    InterfaceLiftFn, InterfaceLifeReadyPublication, RESOLVED_INTERFACE_DESCRIPTOR_ENV, ResolvedSpawnLifeConfig,
+    InterfaceLiftFn, InterfaceLifeReadyPublication, RecoveryBudget, RESOLVED_INTERFACE_DESCRIPTOR_ENV, ResolvedSpawnLifeConfig,
     ResolvedSpawnLifeExecutable, SpawnLifeArgument, SpawnLifeCommand, SpawnLifeConfig,
     SpawnLifeDoctorCommand, SpawnLifeRepositoryFileArgument, ValidatedSpawnLifeConfig,
     INHERITED_SOCKETS_ENV, InterfaceSleepDeclaration,

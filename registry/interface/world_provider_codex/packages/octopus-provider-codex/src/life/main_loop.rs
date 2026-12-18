@@ -71,33 +71,31 @@ pub(crate) async fn codex_life(
     let admission = octopus_run_authoring::HandoffTimer::start("boot_admission");
     ctx.admit_local_scan().await?;
     drop(admission);
-    let timer = octopus_run_authoring::HandoffTimer::start("boot_catch_up");
     let mut deferred_turns = load_deferred_provider_turns(&ctx, &descriptor)?;
-    // Keep the local cold scan inside the lifecycle's bounded waking phase.
-    // Later handoff recovery may await writer lives, so it follows readiness.
-    handoff_session.advance_owner_frontier(&ctx).await?;
-    handoff_session.prepare_recovery()?;
-    {
-        let _phase = octopus_run_authoring::HandoffTimer::start("boot_completed_writers");
-        authoring_result.prepare_completed_writers(&ctx, &handoff_session)?;
-    }
-    drop(timer);
-    ctx.signal_ready().await?;
-    let timer = octopus_run_authoring::HandoffTimer::start("boot_consumed");
-    restore_consumed_provider_inputs(
+    let committed_before = reader.next_seq();
+    let committed_awaited_results = boot_recovery(
         &ctx,
-        &descriptor,
         &handoff_session,
-        &deferred_turns,
-        &interrupted_effects,
-        reader.next_seq(),
-    )
-    .await?;
-    drop(timer);
-    let timer = octopus_run_authoring::HandoffTimer::start("boot_completed");
-    let committed_awaited_results = Box::pin(restore_completed_provider_sources(&ctx, &descriptor, &handoff_session,
-        &runtime_auth, &mut driver, &active_controls, &interrupted_effects, reader.next_seq())).await?;
-    drop(timer);
+        || authoring_result.prepare_completed_writers(&ctx, &handoff_session),
+        async {
+            let timer = octopus_run_authoring::HandoffTimer::start("boot_consumed");
+            restore_consumed_provider_inputs(
+                &ctx,
+                &descriptor,
+                &handoff_session,
+                &deferred_turns,
+                &interrupted_effects,
+                committed_before,
+            )
+            .await?;
+            drop(timer);
+            let timer = octopus_run_authoring::HandoffTimer::start("boot_completed");
+            let committed_awaited_results = Box::pin(restore_completed_provider_sources(&ctx, &descriptor, &handoff_session,
+                &runtime_auth, &mut driver, &active_controls, &interrupted_effects, committed_before)).await?;
+            drop(timer);
+            Ok(committed_awaited_results)
+        },
+    ).await?;
     let mut control_task =
         tokio_util::task::AbortOnDropHandle::new(tokio::spawn(Box::pin(control_reader_life(
             ctx.clone(), descriptor.clone(), handoff_session.clone(), active_controls.clone(),
@@ -1029,5 +1027,38 @@ pub(crate) fn flatten_control_task(
     match result {
         Ok(result) => result,
         Err(error) => Err(format!("codex turn-control reader task failed: {error}")),
+    }
+}
+
+pub(super) async fn boot_recovery<T>(
+    ctx: &InterfaceLiftContext,
+    handoff_session: &ProviderHandoffSession,
+    prepare_writers: impl FnOnce() -> Result<(), String>,
+    restore: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let anchored = ctx.scan_anchor().is_some();
+    if anchored {
+        let _timer = octopus_run_authoring::HandoffTimer::start("boot_catch_up");
+        handoff_session.advance_owner_frontier(ctx).await?;
+        handoff_session.prepare_recovery()?;
+        let _phase = octopus_run_authoring::HandoffTimer::start("boot_completed_writers");
+        prepare_writers()?;
+    }
+    ctx.signal_ready().await?;
+    // Readiness releases the supervisor's wake slot, not the reader.
+    // Without a trusted prefix, authenticate from byte zero under the
+    // recovery budget before either restore, controls or tail delivery.
+    let recovery = async {
+        if !anchored {
+            let _timer = octopus_run_authoring::HandoffTimer::start("boot_catch_up");
+            handoff_session.advance_owner_frontier(ctx).await?;
+            handoff_session.prepare_recovery()?;
+        }
+        restore.await
+    };
+    if anchored {
+        recovery.await
+    } else {
+        ctx.recover_in_slices(recovery).await
     }
 }
