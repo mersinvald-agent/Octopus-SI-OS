@@ -78,14 +78,9 @@ pub(crate) fn reconcile_input_session_continuity(
             if bound.context_generation > current.context_generation {
                 return reconcile_current_session_continuity(Some(current.clone()), Some(bound.clone()));
             }
-            let mut recorded_generation = false;
-            for entry in current_session {
-                if is_foreign_provider_payload(&entry.payload, &runtime.interface)? { continue; }
-                if let Some(raw) = entry.payload.get(CODEX_CONTINUITY_FIELD) {
-                    let state = parse_codex_continuity(raw, &runtime.interface, runtime.run.as_str())?;
-                    recorded_generation |= state.context_generation >= bound.context_generation;
-                }
-            }
+            let recorded_generation = recorded_generation_at_least(
+                current_session, &runtime.interface, runtime.run.as_str(), bound.context_generation,
+            )?;
             let mut settled = bound.clone();
             let call = if bound.parallel_pending.is_empty() {
                 bound.pending.as_ref().map(pending_request_key)

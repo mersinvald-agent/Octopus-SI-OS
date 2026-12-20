@@ -313,6 +313,30 @@ impl CurrentFold {
     }
 }
 
+// Reconciliation asks only whether a parsed generation was recorded.
+// Reuse the exact immutable prefix (including provider and run), not the
+// settlement verdict. Parse even the excluded terminal input in this pass.
+pub(super) fn recorded_generation_at_least(
+    session: &[SessionContextArtifact], provider: &InterfaceId, run: &str, generation: u64,
+) -> Result<bool, InterfaceDriverError> {
+    let (skip, mut recorded) = HISTORY.try_with(|cache| {
+        let cache = cache.borrow();
+        let fold = cache.current.as_ref()?;
+        if fold.provider != *provider || fold.run != run || !fold.extends(session, &[]) {
+            return None;
+        }
+        Some((fold.prefix.len(), fold.candidates.generations.last().is_some_and(|g| *g >= generation)))
+    }).ok().flatten().unwrap_or_default();
+    for entry in &session[skip..] {
+        if is_foreign_provider_payload(&entry.payload, provider)? { continue; }
+        if let Some(raw) = entry.payload.get(CODEX_CONTINUITY_FIELD) {
+            let state = parse_codex_continuity(raw, provider, run)?;
+            recorded |= state.context_generation >= generation;
+        }
+    }
+    Ok(recorded)
+}
+
 pub(crate) fn recover_codex_continuity_from_current_session(
     session_artifacts: &[SessionContextArtifact],
     input_sources: &[ArtifactRef],
@@ -1147,6 +1171,15 @@ async fn history_cache_does_not_authorize_other_coordinates_or_changed_payload()
         next.payload[CODEX_CONTINUITY_FIELD]["context_generation"] = 2.into();
         session.push(next);
         assert_eq!(recover(&session).unwrap().unwrap().context_generation, 2);
+        assert!(recorded_generation_at_least(&session, &provider, "test", 2).unwrap());
+        assert!(!recorded_generation_at_least(&session, &provider, "test", 3).unwrap());
+        assert!(recorded_generation_at_least(&session, &provider, "other", 2).is_err());
+        let mut broken = session.clone();
+        broken[1].payload[CODEX_CONTINUITY_FIELD]["thread_id"] = "".into();
+        assert!(recorded_generation_at_least(&broken, &provider, "test", 1).is_err());
+        broken.push(broken[1].clone());
+        broken[..2].clone_from_slice(&session);
+        assert!(recorded_generation_at_least(&broken, &provider, "test", 1).is_err());
         session[0].source_movement_seq = None;
         assert!(recover(&session).is_err());
         session[0].source_movement_seq = Some(1);
