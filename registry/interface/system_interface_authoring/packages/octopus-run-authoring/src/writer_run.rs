@@ -1587,6 +1587,19 @@ fn fold_history<T>(
     let target_path = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
         .map_err(|e| e.to_string())?
         .join(format!("{}.json", config.run));
+    // Offline capture publishes only a closed prefix. Stage the single
+    // validated call until its exact receipt arrives; never clone the fold
+    // or reconstruct a prefix hash from subsequently reopened bytes.
+    struct StagedCall {
+        previous_start: Option<u64>,
+        offset: u64,
+        prefix: blake3::Hasher,
+        metadata: Vec<ContentHash>,
+        row_hash: ContentHash,
+        admission: (CheckpointId, u64),
+        preimage: Option<String>,
+    }
+    let mut staged: Option<StagedCall> = None;
     loop {
         if let Some(row) = indexed.as_mut().and_then(|rows| rows.pop_front()) {
             reader.reader.seek(std::io::SeekFrom::Start(row.start_offset)).map_err(|error| error.to_string())?;
@@ -1594,6 +1607,7 @@ fn fold_history<T>(
         }
         let seq = reader.next_seq;
         let start = reader.reader.stream_position().map_err(|e| e.to_string())?;
+        let prev_last_start = last_start;
         reader.snapshot_bytes = 0;
         let Some(movement) = reader.movement_with_grant_if(seq, |movement| {
             movement.kind == MovementKind::InterfaceOutbound
@@ -1631,9 +1645,27 @@ fn fold_history<T>(
         if runtime.run != binding.run {
             continue;
         }
-        if let Some(cap) = &mut capture { cap.edge(seq, start, &movement)?; }
-        current.row_hashes.insert(seq, reader.last_row_hash.ok_or("writer row lost its checked bytes")?);
-        if current.row_hashes.len() > 4096 { current.row_hashes.pop_first(); }
+        let row_hash = reader.last_row_hash.ok_or("writer row lost its checked bytes")?;
+        if let Some(cap) = &mut capture {
+            if !call_edge {
+                let prior = staged.take().ok_or("checkpoint result lacks staged call")?;
+                let (correlation, _, call) = current.pending.as_ref().ok_or("missing staged call")?;
+                let content = call.artifact.as_ref().ok_or("missing staged artifact")?.content;
+                cap.edge(call.seq.0, prior.offset, call)?;
+                current.row_hashes.insert(call.seq.0, prior.row_hash);
+                if current.row_hashes.len() > 4096 { current.row_hashes.pop_first(); }
+                if let Some(hash) = prior.preimage {
+                    current.conflict_preimages.insert(content.to_hex(), hash);
+                }
+                current.last_admission = Some(prior.admission);
+                current.admitted_calls.record(content, correlation, &config.run);
+                cap.edge(seq, start, &movement)?;
+            }
+        }
+        if !call_edge || capture.is_none() {
+            current.row_hashes.insert(seq, row_hash);
+            if current.row_hashes.len() > 4096 { current.row_hashes.pop_first(); }
+        }
         let reference = movement
             .artifact
             .as_ref()
@@ -1668,13 +1700,8 @@ fn fold_history<T>(
             let args: OrderedArguments =
                 serde_json::from_value(call.arguments).map_err(|e| e.to_string())?;
             let (before, _) = args.checked_call(&declared, &snapshot, &target_path, limits.max_payload_bytes)?;
-            if let Some(preimage) = preimage {
-                if preimage == ContentHash::of_bytes(&before).to_hex()
-                    && current.conflict_preimages.len() < 32768
-                {
-                    current.conflict_preimages.insert(reference.content.to_hex(), preimage);
-                }
-            }
+            let preimage = preimage.filter(|hash| current.conflict_preimages.len() < 32768
+                && *hash == ContentHash::of_bytes(&before).to_hex());
             if current.unresolved.is_some() {
                 let observed = ContentHash::of_bytes(&before).to_hex();
                 if capture.is_some() { return Err("uncertain writer needs full live resolution".into()); }
@@ -1726,9 +1753,22 @@ fn fold_history<T>(
                     "writer call differs from its exact admitted checkpoint or grant".into(),
                 );
             }
-            current.last_admission = Some((cp.id.clone(), runtime.epoch));
             let correlation = call.correlation_id.ok_or("writer call correlation absent")?;
-            current.admitted_calls.record(reference.content, &correlation, &config.run);
+            let admission = (cp.id.clone(), runtime.epoch);
+            if capture.is_some() {
+                staged = Some(StagedCall {
+                    previous_start: prev_last_start,
+                    offset: start,
+                    prefix: reader.before_edge.take().ok_or("missing staged prefix")?,
+                    metadata: std::mem::take(&mut reader.last_row_new_metadata),
+                    row_hash,
+                    admission,
+                    preimage,
+                });
+            } else {
+                current.last_admission = Some(admission);
+                current.admitted_calls.record(reference.content, &correlation, &config.run);
+            }
             current.pending = Some((
                 correlation,
                 args,
@@ -1779,6 +1819,13 @@ fn fold_history<T>(
         if capture.is_some() { return Err("unresolved writer needs full live resolution".into()); }
         let observed = ContentHash::of_bytes(&std::fs::read(&target_path).map_err(|e| e.to_string())?).to_hex();
         resolve_target_attempt(&mut current, &mut reader, &declared, &target_path, &config.provider_interface, limits.max_payload_bytes, &observed, None)?;
+    }
+    if let Some(prior) = staged {
+        let (_, _, call) = current.pending.take().ok_or("checkpoint lost its staged call")?;
+        current.next_seq = call.seq.0;
+        last_start = prior.previous_start;
+        for hash in prior.metadata { reader.prefix_metadata.remove(&hash); }
+        reader.prefix_hash = Some(prior.prefix);
     }
     if let Some(start) = last_start {
         reader

@@ -91,6 +91,45 @@ fn prefix(path: &Path, end: u64) -> Result<blake3::Hasher, String> {
     Ok(h)
 }
 
+fn checkpoint_verify_workers(len: usize) -> usize {
+    if len < 32 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(len)
+}
+
+fn verify_blobs_parallel(dir: &Path, hashes: &[&ContentHash], limit: u64) -> Result<(), String> {
+    let workers = checkpoint_verify_workers(hashes.len());
+    if workers <= 1 {
+        for hash in hashes {
+            verify_blob(dir, hash, limit)?;
+        }
+        return Ok(());
+    }
+    let chunk_size = hashes.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = hashes
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || -> Result<(), String> {
+                    for hash in chunk {
+                        verify_blob(dir, hash, limit)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().map_err(|_| "writer checkpoint verifier thread panicked".to_string())??;
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn scope(ctx: &InterfaceLiftContext, c: &RunAuthoringConfig) -> Result<ContentHash, String> {
     let l = ctx.required_host_io_limits()?;
     let root = octopus_file_storage::canonicalize(ctx.root_slot("run_records_root")?)
@@ -154,60 +193,141 @@ fn verify_dependencies(
             .parent()
             .ok_or("missing ledger parent")?
             .join("metadata");
-        for hash in &d.metadata {
-            verify_blob(&metadata, hash, l.max_payload_bytes)?;
-        }
+        let hashes: Vec<&ContentHash> = d.metadata.iter().collect();
+        verify_blobs_parallel(&metadata, &hashes, l.max_payload_bytes)?;
     }
     {
         let _phase = crate::HandoffTimer::start("checkpoint_artifacts");
+        let mut seen = BTreeSet::new();
+        let mut unique = Vec::with_capacity(d.artifacts.len());
         for reference in &d.artifacts {
-            reader.artifact(reference)?;
+            if seen.insert((reference.id.as_str(), reference.content)) {
+                unique.push(reference);
+            }
+        }
+        let workers = checkpoint_verify_workers(unique.len());
+        if workers <= 1 {
+            for reference in unique {
+                reader.artifact(reference)?;
+            }
+        } else {
+            let chunk_size = unique.len().div_ceil(workers);
+            let blobs_dir = &ctx.blobs_dir;
+            let max_manifest = l.max_manifest_bytes;
+            let max_payload = l.max_payload_bytes;
+            std::thread::scope(|scope| -> Result<(), String> {
+                let handles: Vec<_> = unique
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || -> Result<(), String> {
+                            for reference in chunk {
+                                read_pinned_artifact_with_bounds(
+                                    blobs_dir,
+                                    max_manifest,
+                                    max_payload,
+                                    reference,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| "writer checkpoint artifact verifier thread panicked".to_string())??;
+                }
+                Ok(())
+            })?;
         }
     }
     {
         let _phase = crate::HandoffTimer::start("checkpoint_snapshots");
-        for hash in &d.snapshots {
-            verify_blob(&ctx.blobs_dir, hash, l.max_payload_bytes)?;
-        }
+        let hashes: Vec<&ContentHash> = d.snapshots.iter().collect();
+        verify_blobs_parallel(&ctx.blobs_dir, &hashes, l.max_payload_bytes)?;
     }
     let phase = crate::HandoffTimer::start("checkpoint_pinned_dependencies");
     // Never reopen SQLite per dependency. A hint supplies a byte position
     // only. Check the fully hydrated movement against the authenticated read;
     // missing/stale hints fall back to the original checked reader.
-    let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
     let mut checked = BTreeSet::new();
+    let mut unique_deps = Vec::with_capacity(d.reads.len());
     for dep in &d.reads {
-        if !checked.insert(ledger_rows::replay::proof::digest(dep)?) {
-            continue;
+        if checked.insert(ledger_rows::replay::proof::digest(dep)?) {
+            unique_deps.push(dep);
         }
-        if let Dependency::Row(seq, expected) = dep {
-            let matched = (|| {
-                let row = index.as_ref()?.movement_row_range(*seq).ok()??;
-                if row.seq != *seq || row.start_offset >= row.end_offset || row.end_offset > end {
-                    return None;
+    }
+    let verify_dep_slice = |slice: &[&Dependency],
+                            local_reader: &mut FileCheckedRunReader<'_>,
+                            index: Option<&LedgerSqliteReader>|
+     -> Result<(), String> {
+        for &dep in slice {
+            if let Dependency::Row(seq, expected) = dep {
+                let matched = (|| {
+                    let row = index?.movement_row_range(*seq).ok()??;
+                    if row.seq != *seq || row.start_offset >= row.end_offset || row.end_offset > end
+                    {
+                        return None;
+                    }
+                    local_reader
+                        .reader
+                        .seek(std::io::SeekFrom::Start(row.start_offset))
+                        .ok()?;
+                    let BoundedLedgerRow::Complete(bytes) = read_bounded_ledger_row(
+                        &mut local_reader.reader,
+                        l.max_control_frame_bytes,
+                    )
+                    .ok()?
+                    else {
+                        return None;
+                    };
+                    if local_reader.reader.stream_position().ok()? != row.end_offset {
+                        return None;
+                    }
+                    let m = local_reader
+                        .rows
+                        .decoder
+                        .decode(&bytes, *seq as usize)
+                        .ok()?;
+                    (m.seq.0 == *seq
+                        && ledger_rows::replay::proof::digest(&Some(m)).ok()? == *expected)
+                        .then_some(())
+                })();
+                if matched.is_some() {
+                    continue;
                 }
-                reader
-                    .reader
-                    .seek(std::io::SeekFrom::Start(row.start_offset))
-                    .ok()?;
-                let BoundedLedgerRow::Complete(bytes) =
-                    read_bounded_ledger_row(&mut reader.reader, l.max_control_frame_bytes).ok()?
-                else {
-                    return None;
-                };
-                if reader.reader.stream_position().ok()? != row.end_offset {
-                    return None;
-                }
-                let m = reader.rows.decoder.decode(&bytes, *seq as usize).ok()?;
-                (m.seq.0 == *seq && ledger_rows::replay::proof::digest(&Some(m)).ok()? == *expected)
-                    .then_some(())
-            })();
-            if matched.is_some() {
-                continue;
             }
+            local_reader.snapshot_bytes = 0;
+            dep.check(local_reader)?;
         }
-        reader.snapshot_bytes = 0;
-        dep.check(&mut reader)?;
+        Ok(())
+    };
+    let workers = checkpoint_verify_workers(unique_deps.len());
+    if workers <= 1 {
+        let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
+        verify_dep_slice(&unique_deps, &mut reader, index.as_ref())?;
+    } else {
+        let chunk_size = unique_deps.len().div_ceil(workers);
+        let evidence_ref = &evidence;
+        std::thread::scope(|scope| -> Result<(), String> {
+            let handles: Vec<_> = unique_deps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Result<(), String> {
+                        let mut local_reader =
+                            FileCheckedRunReader::open(evidence_ref, None)?.with_provider_context(ctx);
+                        let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
+                        verify_dep_slice(chunk, &mut local_reader, index.as_ref())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| "writer checkpoint dependency verifier thread panicked".to_string())??;
+            }
+            Ok(())
+        })?;
     }
     drop(phase);
     let _timer = crate::HandoffTimer::start("checkpoint_dynamic_settlements");
@@ -748,7 +868,8 @@ pub(crate) fn load_projection(ctx:&InterfaceLiftContext, trusted:&str,head:&octo
     let expected=e.prefix;
     let dir=ctx.movements_path.parent().ok_or("ledger parent absent")?.join("metadata");
     let limit=ctx.required_host_io_limits()?.max_payload_bytes;
-    for item in &e.dependencies.metadata {verify_blob(&dir,item,limit)?;}
+    let hashes: Vec<&ContentHash> = e.dependencies.metadata.iter().collect();
+    verify_blobs_parallel(&dir, &hashes, limit)?;
     crate::checkpoint_image::restore(index,head,&expected,bytes)?;
     Ok(true)
 }

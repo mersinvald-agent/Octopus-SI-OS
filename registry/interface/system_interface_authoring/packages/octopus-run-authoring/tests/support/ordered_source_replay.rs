@@ -559,7 +559,7 @@ async fn exercise_interrupted_source_order(
         std::fs::write(&path,b"tampered").unwrap();
         assert!(replay().is_err());
         if detached { assert!(restore().is_err()); }
-        std::fs::write(path,original).unwrap();
+        std::fs::write(&path,original).unwrap();
         let write = |v:&[Movement]| std::fs::write(&attached.ctx.movements_path,
             v.iter().map(|row|format!("{}\n",serde_json::to_string(row).unwrap())).collect::<String>()).unwrap();
         let mut branch = proof.clone();
@@ -574,6 +574,21 @@ async fn exercise_interrupted_source_order(
         write(&proof[..proof.len()-1]);
         assert!(replay().is_err());
         if detached { assert!(restore().is_err()); }
+        if detached {
+            // A missing receipt belongs to the suffix, never the sealed state.
+            let pending = bootstrap(None).unwrap();
+            write(&proof[..proof.len()-2]);
+            assert_eq!(pending, bootstrap(None).unwrap());
+            write(&proof[..proof.len()-1]);
+            let resume = || bootstrap(Some((&pending.0, &pending.1)));
+            assert_eq!(resume().unwrap(), pending);
+            let payload = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"invalid pending call").unwrap();
+            assert!(resume().is_err());
+            std::fs::write(&path, payload).unwrap();
+            write(&proof);
+            assert_eq!(&resume().unwrap(), sealed.as_ref().unwrap());
+        }
         write(&proof);
         assert_eq!(replay().unwrap().len(),1);
         if detached {
