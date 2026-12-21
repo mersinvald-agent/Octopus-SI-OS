@@ -3,8 +3,9 @@
 pub mod interface_activation;
 pub use interface_activation::{
     InterfaceActivation, InterfaceActivationFile, LoadedInterfaceActivationFile,
-    load_interface_activation_file_for_interface, load_interface_activation_file_in_dir,
-    load_interface_activation_files,
+    load_interface_activation_file_for_interface,
+    load_interface_activation_file_for_interface_under, load_interface_activation_file_in_dir,
+    load_interface_activation_files, parse_interface_activation_file,
 };
 
 pub mod interface_arrival_payload;

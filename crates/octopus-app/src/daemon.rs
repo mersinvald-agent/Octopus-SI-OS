@@ -286,6 +286,40 @@ pub(crate) async fn run_daemon_on_dirs(
     boot_events: Option<tokio::sync::mpsc::UnboundedSender<DaemonBootEvent>>,
     movement_wakes: Option<octopus_interface_transport::InterfaceMovementWakes>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_daemon_on_dirs_with_projector(
+        durable_root,
+        registry_root,
+        interface_artifact_root,
+        run_records_dir,
+        ee_instances_dir,
+        blobs,
+        arrivals,
+        emissions,
+        cancel,
+        ready,
+        boot_events,
+        movement_wakes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_daemon_on_dirs_with_projector(
+    durable_root: &Path,
+    registry_root: std::path::PathBuf,
+    interface_artifact_root: std::path::PathBuf,
+    run_records_dir: std::path::PathBuf,
+    ee_instances_dir: std::path::PathBuf,
+    blobs: SharedBlobs,
+    arrivals: tokio::sync::mpsc::Receiver<Arrival>,
+    emissions: tokio::sync::mpsc::Receiver<SystemInterfaceEmission>,
+    cancel: CancellationToken,
+    ready: Option<tokio::sync::oneshot::Sender<octopus_interface_transport::BootMovementFrontier>>,
+    boot_events: Option<tokio::sync::mpsc::UnboundedSender<DaemonBootEvent>>,
+    movement_wakes: Option<octopus_interface_transport::InterfaceMovementWakes>,
+    ee_policy_projector: Option<std::sync::Arc<std::sync::OnceLock<crate::runtime_control::EePolicyProjector>>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     octopus_file_storage::publication::create_dir_all(durable_root)?;
     let durable_root = crate::canonical_local_path(durable_root)?;
     let root = crate::canonical_local_path(registry_root)?;
@@ -330,6 +364,15 @@ pub(crate) async fn run_daemon_on_dirs(
         })
         .await?,
     );
+    if let Some(slot) = ee_policy_projector {
+        let embedded_weak = std::sync::Arc::downgrade(&embedded);
+        let _ = slot.set(std::sync::Arc::new(move || {
+            let Some(runtime) = embedded_weak.upgrade() else {
+                return Err("daemon embedded runtime is no longer active".to_string());
+            };
+            runtime.project_ee_policies_fresh()
+        }));
+    }
     publish_boot_event(&boot_events, DaemonBootEvent::SpineReady);
     let embedded_run_records_dir = crate::canonical_local_path(embedded.run_records_dir())?;
     if embedded_run_records_dir != run_records_dir {

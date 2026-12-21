@@ -42,6 +42,42 @@ pub fn load_interface_activation_file_for_interface(
     load_interface_activation_file_under(registry_root, &relative, interface.as_str())
 }
 
+pub fn load_interface_activation_file_for_interface_under(
+    registry_root: &Path,
+    root_dir: &octopus_file_storage::regular::RootDir,
+    interface: &InterfaceId,
+) -> Result<LoadedInterfaceActivationFile, String> {
+    let relative = Path::new("interface")
+        .join(interface.as_str())
+        .join("activation.json");
+    let path = registry_root.join(&relative);
+    let bytes = root_dir.read(&relative).map_err(|e| {
+        format!(
+            "{}: required interface activation is missing or unreadable: {e}",
+            path.display()
+        )
+    })?;
+    parse_interface_activation_file(&bytes, &path, interface.as_str())
+}
+
+pub fn parse_interface_activation_file(
+    bytes: &[u8],
+    path: &Path,
+    expected_interface: &str,
+) -> Result<LoadedInterfaceActivationFile, String> {
+    let descriptor: InterfaceActivationFile = serde_json::from_slice(bytes).map_err(|e| {
+        format!(
+            "malformed interface activation file {}: {e}",
+            path.display()
+        )
+    })?;
+    validate_interface_activation_file(&descriptor, path, expected_interface)?;
+    Ok(LoadedInterfaceActivationFile {
+        path: path.to_path_buf(),
+        descriptor,
+    })
+}
+
 pub fn load_interface_activation_file_in_dir(
     interface_dir: &Path,
     interface: &InterfaceId,
@@ -144,17 +180,7 @@ fn load_interface_activation_file_under(
             path.display()
         )
     })?;
-    let descriptor: InterfaceActivationFile = serde_json::from_slice(&bytes).map_err(|e| {
-        format!(
-            "malformed interface activation file {}: {e}",
-            path.display()
-        )
-    })?;
-    validate_interface_activation_file(&descriptor, &path, expected_interface)?;
-    Ok(LoadedInterfaceActivationFile {
-        path,
-        descriptor,
-    })
+    parse_interface_activation_file(&bytes, &path, expected_interface)
 }
 
 fn validate_interface_activation_file(

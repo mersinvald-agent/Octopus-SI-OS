@@ -31,14 +31,17 @@ pub use artifact_arrival::{
 mod context_artifact_cache;
 mod registry_reference_graph;
 pub use registry_reference_graph::{
-    RegistryCandidateStage, RegistryCandidateValidation, RegistryCandidateWrite, RegistryValidationIssue,
-    RegistryValidationRoots, RegistryValidationStage, registry_tool_output_sources,
-    registry_worker_policy_issues, validate_registry_candidate, validate_registry_candidate_with_inspector,
+    RegistryCandidateStage, RegistryCandidateStageView, RegistryCandidateValidation,
+    RegistryCandidateWrite, RegistryValidationIssue, RegistryValidationRoots,
+    RegistryValidationStage, registry_tool_output_sources, registry_worker_policy_issues,
+    validate_registry_candidate, validate_registry_candidate_with_inspector,
+    validate_registry_candidate_with_stage_inspector,
 };
 pub mod spine_root;
 pub use spine_root::{
-    EmbeddedRuntime, SharedBlobHandle, SharedBlobs, SpineRootConfig, build_embedded_spine,
-    context_artifact_content, project_ee_policies, registry_root_from_manifest,
+    EePolicyProjectionSnapshot, EmbeddedRuntime, SharedBlobHandle, SharedBlobs, SpineRootConfig,
+    build_embedded_spine, context_artifact_content, project_ee_policies,
+    registry_root_from_manifest,
 };
 
 pub mod worker_policy;

@@ -35,6 +35,7 @@ class RuntimeHost extends EventEmitter {
       ready: false,
       ownership: "none",
       pid: null,
+      startedAtUnixMs: null,
       home: options.home(),
       sourceRegistry: options.sourceRegistry(),
       runtimeBinary: options.runtimeBinary(),
@@ -148,6 +149,7 @@ class RuntimeHost extends EventEmitter {
             ready: false,
             ownership: "none",
             pid: null,
+            startedAtUnixMs: null,
             error: formatError(error),
           });
           return this.snapshot();
@@ -192,7 +194,7 @@ class RuntimeHost extends EventEmitter {
         status = await readRuntimeControlStatus(home);
       } catch (error) {
         if (!controlSocketNotBoundYet(instance, error)) throw error;
-        this.transition("starting_runtime", { ...base, ready: false, ownership: "external", pid: instance.pid, error: null, interfaceFailures: [] });
+        this.transition("starting_runtime", { ...base, ready: false, ownership: "external", pid: instance.pid, startedAtUnixMs: instance.started_at_unix_ms, error: null, interfaceFailures: [] });
         return this.snapshot();
       }
       if (status.pid !== instance.pid || status.started_at_unix_ms !== instance.started_at_unix_ms) {
@@ -204,6 +206,7 @@ class RuntimeHost extends EventEmitter {
         ready,
         ownership: "external",
         pid: instance.pid,
+        startedAtUnixMs: instance.started_at_unix_ms,
         error: null,
         interfaceFailures: status.interface_failures.map((failure) => ({ interfaceId: failure.interface, message: failure.error })),
       });
@@ -216,6 +219,7 @@ class RuntimeHost extends EventEmitter {
         ready: false,
         ownership: "external",
         pid: null,
+        startedAtUnixMs: null,
         error: "runtime endpoint accepts connections without coherent live runtime-instance proof",
         interfaceFailures: [],
       });
@@ -227,6 +231,7 @@ class RuntimeHost extends EventEmitter {
       ready: false,
       ownership: "none",
       pid: null,
+      startedAtUnixMs: null,
       error: null,
       interfaceFailures: [],
     });
@@ -305,6 +310,74 @@ function parseRuntimeControlStatus(value) {
     interfaces.add(failure.interface);
   }
   return value;
+}
+
+const RUNTIME_CONTROL_EE_POLICIES_MAX_BYTES = 16 * 1024 * 1024;
+
+function readRuntimeControlEePolicies(home, expectedPid = null, expectedStartedAtUnixMs = null, timeoutMs = RUNTIME_CONTROL_STATUS_TIMEOUT_MS) {
+  const socketPath = path.join(home, "state", "runtime-instance", "control.sock");
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(hostPlatform.localEndpoint(socketPath));
+    let bytes = Buffer.alloc(0), settled = false;
+    const finish = (error, projection) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error); else resolve(projection);
+    };
+    const timer = setTimeout(
+      () => finish(new Error(`runtime control ee_policies did not answer within ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    socket.once("connect", () => socket.write('{"request":"ee_policies"}\n'));
+    socket.once("error", (error) => finish(error));
+    socket.once("end", () => finish(new Error("runtime control ee_policies ended without a complete frame")));
+    socket.on("data", (chunk) => {
+      bytes = Buffer.concat([bytes, chunk]);
+      if (bytes.length > RUNTIME_CONTROL_EE_POLICIES_MAX_BYTES) {
+        finish(new Error("runtime control ee_policies exceeds 16 MiB"));
+        return;
+      }
+      const newline = bytes.indexOf(10);
+      if (newline < 0) return;
+      try {
+        if (bytes.subarray(newline + 1).toString("utf8").trim()) {
+          throw new Error("runtime control ee_policies contains trailing data");
+        }
+        finish(null, parseRuntimeControlEePolicies(
+          JSON.parse(bytes.subarray(0, newline).toString("utf8")),
+          expectedPid,
+          expectedStartedAtUnixMs,
+        ));
+      } catch (error) { finish(error); }
+    });
+  });
+}
+
+function parseRuntimeControlEePolicies(value, expectedPid, expectedStartedAtUnixMs) {
+  if (value?.outcome === "refused") {
+    if (Object.keys(value).sort().join(",") !== "error,outcome" || typeof value.error !== "string" || !value.error.trim()) {
+      throw new Error("runtime control refusal is malformed");
+    }
+    throw new Error(`runtime refused the control ee_policies request: ${value.error}`);
+  }
+  const fields = ["outcome", "pid", "projection", "started_at_unix_ms"];
+  const keys = value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value).sort() : [];
+  if (keys.length !== fields.length || keys.some((key, index) => key !== fields[index])
+    || value.outcome !== "ee_policies"
+    || !Number.isSafeInteger(value.pid) || value.pid <= 0 || value.pid > 0xffff_ffff
+    || !Number.isSafeInteger(value.started_at_unix_ms) || value.started_at_unix_ms <= 0
+    || !value.projection || typeof value.projection !== "object" || Array.isArray(value.projection)) {
+    throw new Error("runtime control ee_policies response is malformed");
+  }
+  if (expectedPid != null && value.pid !== expectedPid) {
+    throw new Error(`runtime control ee_policies pid ${value.pid} does not match expected pid ${expectedPid}`);
+  }
+  if (expectedStartedAtUnixMs != null && value.started_at_unix_ms !== expectedStartedAtUnixMs) {
+    throw new Error("runtime control ee_policies started_at_unix_ms does not match live runtime instance");
+  }
+  return value.projection;
 }
 
 async function readRuntimeInstance(home) {
@@ -436,4 +509,4 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-module.exports = { createRuntimeHost };
+module.exports = { createRuntimeHost, readRuntimeControlEePolicies };

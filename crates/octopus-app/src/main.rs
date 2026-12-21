@@ -374,6 +374,9 @@ fn control_request(
 ) -> Result<Option<runtime_control::RuntimeControlStatus>, Box<dyn std::error::Error>> {
     match runtime_control::request(octopus_home, request)? {
         runtime_control::Answer::Status(status) => Ok(Some(status)),
+        runtime_control::Answer::EePolicies(_) => {
+            Err("unexpected EE policy response for runtime control status request".into())
+        }
         runtime_control::Answer::Unreachable(error) => match runtime_instance::observe(octopus_home) {
             Ok(None) => Ok(None),
             Ok(Some(record)) => Err(format!(
@@ -606,6 +609,7 @@ async fn up(restart: Arc<std::sync::atomic::AtomicBool>) -> Result<(), Box<dyn s
     survive_terminal_hangup(&octopus_home.join("state").join("runtime-instance").join("output.log"))?;
     let runtime_control = runtime_control::RuntimeControl::bind(&octopus_home)?;
     let interface_failure_status = runtime_control.interface_failures();
+    let ee_policy_projector = runtime_control.ee_policy_projector();
     boot.stage("control", runtime_control.path().display());
     let _runtime_control_thread =
         runtime_control.serve_on_own_thread(octopus_home.clone(), cancel.clone(), restart)?;
@@ -661,7 +665,7 @@ async fn up(restart: Arc<std::sync::atomic::AtomicBool>) -> Result<(), Box<dyn s
             let daemon_cancel = cancel.clone();
             let (movement_wakes, movement_wake_rx) = octopus_interface_transport::interface_movement_wakes();
             let mut daemon_task = tokio::task::spawn_local(async move {
-                daemon::run_daemon_on_dirs(
+                daemon::run_daemon_on_dirs_with_projector(
                     &daemon_durable_root,
                     daemon_registry_root,
                     interface_artifact_root,
@@ -674,6 +678,7 @@ async fn up(restart: Arc<std::sync::atomic::AtomicBool>) -> Result<(), Box<dyn s
                     Some(ready_tx),
                     Some(daemon_boot_tx),
                     Some(movement_wakes),
+                    Some(ee_policy_projector),
                 )
                 .await
                 .map_err(|error| error.to_string())

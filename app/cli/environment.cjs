@@ -11,10 +11,10 @@ const { environmentKeys, readHomeEnvironment, clientProcessEnvironment } = requi
 const { localEndpoint, executableName, isExecutable, windowsRuntimeEnvironment, windowsCodexHome } = require("../electron/hostPlatform.cjs");
 const { absoluteHostPath, privateDirectorySync, privateEntry, openPlainFile, preparePublicationLock } = require("../electron/windowsStorage.cjs");
 const windows = process.platform === "win32";
-const { createRuntimeHost } = require("../electron/runtimeHost.cjs");
+const { createRuntimeHost, readRuntimeControlEePolicies } = require("../electron/runtimeHost.cjs");
 const { normalizedEndpoint } = require("../electron/interfaceTransport.cjs");
 const { createChatgptSignIn } = require("../electron/chatgptSignIn.cjs");
-const { createProjectionStore } = require("../electron/projection.cjs");
+const { createProjectionStore, readStatusOperatorOsScope } = require("../electron/projection.cjs");
 const { projectionReadRequest } = require("../electron/projectionReadContract.cjs");
 const { recoverLocalPackageTransactions, registerLocalPackageMutationGuard } = require("../electron/localPackages.cjs");
 const { recoverWorkspaceTransactions } = require("../electron/workspaceSetup.cjs");
@@ -201,9 +201,27 @@ async function status(environment, options = {}, currentProjection) {
   if (!observed.ready || options.runtimeOnly === true) return result;
   let interfaceId = options.interfaceId;
   if (interfaceId === undefined) {
-    const store = currentProjection ? currentProjection() : projectionStore(environment);
+    let scope = null;
+    if (typeof readStatusOperatorOsScope === "function") {
+      try {
+        scope = await readStatusOperatorOsScope({
+          octopusHome: environment.home,
+          readEePolicyProjection: () => readStatusEePolicies(environment, observed),
+        });
+      } catch {
+        scope = null;
+      }
+    }
+    if (!scope) {
+      const store = currentProjection ? currentProjection() : projectionStore(environment);
+      try {
+        scope = await store.read(projectionReadRequest("projection.operator.os.scope"));
+      } catch (error) {
+        result.reason = `Home scope cannot be read: ${error.message}`;
+        return result;
+      } finally { if (!currentProjection) store.close(); }
+    }
     try {
-      const scope = await store.read(projectionReadRequest("projection.operator.os.scope"));
       if (scope.status === "invalid") {
         result.reason = `Home scope is invalid: ${(scope.errors ?? []).join("; ")}`;
         return result;
@@ -216,7 +234,7 @@ async function status(environment, options = {}, currentProjection) {
     } catch (error) {
       result.reason = `Home scope cannot be read: ${error.message}`;
       return result;
-    } finally { if (!currentProjection) store.close(); }
+    }
   }
   if (typeof interfaceId !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(interfaceId)) throw new Error("Home endpoint requires an exact interface id.");
   result.endpoint = privateEnvironments.get(environment)?.configuredEndpoint
@@ -230,13 +248,40 @@ async function status(environment, options = {}, currentProjection) {
     : `Home interface '${interfaceId}' is not accepting connections yet.`;
   if (result.clientReady) {
     const confirmed = await host.probe();
-    if (!confirmed.ready || confirmed.pid !== result.pid) {
+    const startedMismatch = (observed.startedAtUnixMs ?? null) !== (confirmed.startedAtUnixMs ?? null);
+    if (!confirmed.ready || confirmed.pid !== result.pid || startedMismatch) {
       result.runtimeReady = false;
       result.ready = false;
       result.reason = "Runtime changed while the Home endpoint was being checked. Retry status.";
     }
   }
   return result;
+}
+
+async function readStatusEePolicies(environment, observed) {
+  if (
+    typeof readRuntimeControlEePolicies === "function"
+    && observed?.pid != null
+    && observed?.startedAtUnixMs != null
+  ) {
+    try {
+      return await readRuntimeControlEePolicies(
+        environment.home,
+        observed.pid,
+        observed.startedAtUnixMs,
+      );
+    } catch {
+      // Fail closed to the canonical CLI binary projection when daemon projection is unavailable or mismatched.
+    }
+  }
+  const { stdout } = await execute(environment.runtimeBinary, ["project-ee-policies"], {
+    cwd: environment.installationRoot,
+    env: runtimeChildEnv(environment),
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 120_000,
+  });
+  return JSON.parse(stdout);
 }
 
 async function start(environment, options = {}) {

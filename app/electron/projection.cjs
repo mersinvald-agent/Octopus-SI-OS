@@ -18,7 +18,7 @@ const { workerEnvironmentsProjection } = require("./projection/workerEnvironment
 const { descriptorRowsProjection } = require("./projection/descriptorRows.cjs");
 const { ledgerProjection } = require("./projection/ledger.cjs");
 const { operatorChatIndexProjection } = require("./projection/operatorChatIndex.cjs");
-const { operatorOsProjection } = require("./projection/operatorOs.cjs");
+const { operatorOsProjection, readStatusOperatorOsScope } = require("./projection/operatorOs.cjs");
 const { operatorChatContextProjection } = require("./projection/operatorChatContext.cjs");
 const { operatorChatTurnsProjection } = require("./projection/operatorChatTurns.cjs");
 const { operatorChatListProjection } = require("./projection/operatorChatList.cjs");
@@ -93,6 +93,7 @@ module.exports = {
   nativeTurnRecordedInputs,
   topologyArtifactRow,
   createProjectionStore,
+  readStatusOperatorOsScope,
   mutateApplicationPrivateConfiguration,
   mutateOctopusOsWorkspace,
   mutateScheduledInterface,

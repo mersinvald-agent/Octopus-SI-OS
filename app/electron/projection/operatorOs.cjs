@@ -1,10 +1,15 @@
-module.exports = { operatorOsProjection };
+module.exports = { operatorOsProjection, readStatusOperatorOsScope };
 
-const { clientAgentCatalogPath } = require("../clientAgentCatalog.cjs");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { clientAgentCatalogPath, readClientAgentCatalog } = require("../clientAgentCatalog.cjs");
 const { applicationInterfaceUsage, applicationUsage } = require("./applicationCatalog.cjs");
 const { applicationTaskCapabilityReferences } = require("./applicationPackages.cjs");
-const { applicationPrivateConfigurationProjection, descendantEnvironmentIds, descriptorRows, eeInstanceRows, environmentLineage, lowestCommonEnvironment, octopusOsInterfaceSidecars, operatorOsProjectRows, projectedRunInterfaceIds, projectionMemo, runRows, workerEnvironmentRows } = require("./registryRows.cjs");
-const { arrayValue, isPlainRecord, numberValue, objectOrEmpty, stringValue } = require("./values.cjs");
+const { DESCRIPTOR_REGISTRIES } = require("./constants.cjs");
+const { readOptionalRegularJsonDocument } = require("./jsonFiles.cjs");
+const { applicationPrivateConfigurationProjection, descendantEnvironmentIds, descriptorRows, eeInstanceRows, environmentLineage, lowestCommonEnvironment, normalizeDescriptorRow, octopusOsInterfaceSidecars, operatorOsProjectRows, projectedRunInterfaceIds, projectionMemo, readEeInstanceRecords, readRunRecords, runRows, validateEePolicyProjectionSnapshot, workerEnvironmentRows } = require("./registryRows.cjs");
+const { parseClientWorkerTemplate, parseOctopusOsSidecar } = require("./sidecars.cjs");
+const { arrayValue, isPlainRecord, mapConcurrentOrdered, numberValue, objectOrEmpty, stringValue } = require("./values.cjs");
 
 function checkpointAdmitsEvent(checkpoint, label) {
   const requirements = arrayValue(checkpoint.required_verified_artifacts);
@@ -761,4 +766,180 @@ function operatorOsProjection(store) {
   }
 
   return { operatorOsApplications, operatorOsDrivers, operatorOsScope };
+}
+
+async function readStatusInterfaceRow(registryRoot, interfaceRegistry, dirName, options = {}) {
+  const dir = path.join(registryRoot, "interface", dirName);
+  const descriptorPath = path.join(dir, interfaceRegistry.file);
+  let descriptor;
+  try {
+    descriptor = JSON.parse(await fs.readFile(descriptorPath, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return { missing: true, row: null };
+    return { missing: false, row: null };
+  }
+  const row = normalizeDescriptorRow(registryRoot, interfaceRegistry, dirName, descriptorPath, descriptor);
+  if (options.octopusOs) {
+    row.octopus_os_sidecar = options.octopusOs;
+  }
+  if (
+    options.loadClientTemplate === true
+    && stringValue(descriptor.interface_type).toLowerCase() === "system"
+    && stringValue(descriptor.role).toLowerCase() === "worker"
+  ) {
+    const clientTemplatePath = path.join(dir, "client_template.json");
+    row.client_worker_template_path = clientTemplatePath;
+    try {
+      const clientTemplate = await readOptionalRegularJsonDocument(
+        clientTemplatePath,
+        `client worker template ${dirName}`,
+      );
+      row.client_worker_template = clientTemplate
+        ? parseClientWorkerTemplate(clientTemplate.document, dirName, clientTemplatePath)
+        : null;
+      row.client_worker_template_digest = clientTemplate?.digest ?? "";
+      row.client_worker_template_status = clientTemplate ? "registered" : "absent";
+    } catch {
+      row.client_worker_template = null;
+      row.client_worker_template_digest = "";
+      row.client_worker_template_status = "invalid";
+    }
+  }
+  return { missing: false, row };
+}
+
+function indexInterfaceRow(index, row) {
+  const identities = new Set([
+    stringValue(row.id),
+    stringValue(row.rule_id),
+    stringValue(row.name),
+    stringValue(row.registry_dir),
+  ].filter(Boolean));
+  for (const identity of identities) {
+    index.set(identity, row);
+  }
+}
+
+async function readStatusOperatorOsScope({ octopusHome, readEePolicyProjection }) {
+  const interfaceRegistry = DESCRIPTOR_REGISTRIES.find((entry) => entry.kind === "interface");
+  if (!interfaceRegistry) return null;
+  const registryRoot = path.join(octopusHome, "registry");
+  const interfaceRoot = path.join(registryRoot, "interface");
+  const stateRoot = path.join(octopusHome, "state");
+
+  const [interfaceEntries, runRead, eeInstances, agentCatalogRead, policyRead] = await Promise.all([
+    fs.readdir(interfaceRoot, { withFileTypes: true }).catch((error) => {
+      if (error?.code === "ENOENT") return [];
+      throw error;
+    }),
+    readRunRecords(path.join(stateRoot, "runs"), []),
+    readEeInstanceRecords(path.join(stateRoot, "ee_instances"), []),
+    readClientAgentCatalog(octopusHome).then(
+      (catalog) => ({
+        catalog,
+        error: catalog.exists ? "" : `Client Agent catalog is absent: ${catalog.file}`,
+      }),
+      (error) => ({ catalog: null, error: String(error?.message ?? error) }),
+    ),
+    Promise.resolve()
+      .then(() => readEePolicyProjection())
+      .then(validateEePolicyProjectionSnapshot)
+      .then(
+        (value) => ({ value, error: "" }),
+        (error) => ({ value: { environments: [], issues: [] }, error: String(error?.message ?? error) }),
+      ),
+  ]);
+
+  const dirEntries = interfaceEntries.filter((entry) => entry.isDirectory());
+  const sidecarRows = (await mapConcurrentOrdered(dirEntries, 32, async (entry) => {
+    const octopusOsPath = path.join(interfaceRoot, entry.name, "octopus_os.json");
+    let octopusOs;
+    try {
+      octopusOs = await readOptionalRegularJsonDocument(
+        octopusOsPath,
+        `Octopus OS sidecar ${entry.name}`,
+      );
+    } catch {
+      return null;
+    }
+    if (!octopusOs) return null;
+    let parsedSidecar = null;
+    try {
+      parsedSidecar = {
+        ...parseOctopusOsSidecar(octopusOs.document, entry.name, octopusOsPath),
+        source_digest: octopusOs.digest,
+      };
+    } catch {
+      return null;
+    }
+    const loaded = await readStatusInterfaceRow(registryRoot, interfaceRegistry, entry.name, {
+      octopusOs: parsedSidecar,
+    });
+    return loaded.row;
+  })).filter(Boolean);
+
+  const interfaceIndex = new Map();
+  for (const row of sidecarRows) indexInterfaceRow(interfaceIndex, row);
+
+  const neededWorkers = new Map();
+  for (const row of sidecarRows) {
+    for (const profile of arrayValue(row.octopus_os_sidecar?.task_authoring_profiles)) {
+      const workerId = stringValue(profile?.worker_choice_interface);
+      if (workerId && !neededWorkers.has(workerId)) neededWorkers.set(workerId, false);
+    }
+  }
+  for (const agent of arrayValue(agentCatalogRead.catalog?.document?.agents)) {
+    if (numberValue(agent?.deleted_at_ms, 0) !== 0) continue;
+    const workerId = stringValue(agent?.worker_interface);
+    if (workerId) neededWorkers.set(workerId, true);
+  }
+
+  const extraRows = [];
+  for (const [workerId, loadClientTemplate] of neededWorkers) {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(workerId) || workerId === "." || workerId === "..") {
+      return null;
+    }
+    const existing = interfaceIndex.get(workerId);
+    if (existing && (!loadClientTemplate || existing.client_worker_template !== undefined)) continue;
+    const dirName = existing?.registry_dir || workerId;
+    const loaded = await readStatusInterfaceRow(registryRoot, interfaceRegistry, dirName, {
+      octopusOs: existing?.octopus_os_sidecar ?? null,
+      loadClientTemplate,
+    });
+    if (loaded.missing || !loaded.row) {
+      // Fail closed to the full projection store if a referenced worker is missing or lives under a non-canonical directory name.
+      return null;
+    }
+    if (existing) {
+      Object.assign(existing, loaded.row);
+      indexInterfaceRow(interfaceIndex, existing);
+    } else {
+      extraRows.push(loaded.row);
+      indexInterfaceRow(interfaceIndex, loaded.row);
+    }
+  }
+
+  const allInterfaceRows = [...sidecarRows, ...extraRows]
+    .sort((a, b) => stringValue(a.name ?? a.id).localeCompare(stringValue(b.name ?? b.id)));
+
+  const projection = {
+    octopusHome,
+    registryRoot,
+    descriptors: {
+      interface: allInterfaceRows,
+      ee_template: [],
+    },
+    descriptorIndexes: {
+      interface: interfaceIndex,
+    },
+    runRecords: runRead.records,
+    eeInstances,
+    eePolicyProjection: policyRead.value,
+    eePolicyProjectionError: policyRead.error,
+    clientAgentCatalog: agentCatalogRead.catalog,
+    clientAgentCatalogError: agentCatalogRead.error,
+    structureMemo: new Map(),
+  };
+  const { operatorOsScope } = operatorOsProjection({ octopusHome: () => octopusHome });
+  return operatorOsScope(projection);
 }

@@ -10,6 +10,8 @@ mod compression;
 pub mod publication;
 pub mod metadata;
 pub mod regular;
+#[cfg(target_os = "linux")]
+pub mod dir_watch;
 #[cfg(windows)]
 pub mod windows;
 

@@ -20,8 +20,9 @@ pub mod worker_interface_registry;
 #[cfg(feature = "ledger-wake")]
 pub mod ledger_wake;
 pub use worker_interface_registry::{
-    dangling_worker_interface_refs, interface_is_worker_pin, load_worker_interface_policies,
-    scan_worker_interface_policies, DanglingWorkerInterfaceRef, WorkerInterfacePolicyScan,
+    DanglingWorkerInterfaceRef, WorkerInterfacePolicyScan, dangling_worker_interface_refs,
+    evaluate_worker_interface_policy, interface_is_worker_pin, load_worker_interface_policies,
+    scan_worker_interface_policies,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +206,30 @@ pub fn form_interface_runtime_disposition(
     worker_policy_loaded: bool,
 ) -> Result<InterfaceRuntimeDisposition, String> {
     let life_declared = interface_life_declared(instance, interface_root)?;
+    form_interface_runtime_disposition_from_life(instance, life_declared, worker_policy_loaded)
+}
+
+pub fn form_interface_runtime_disposition_under(
+    instance: &InterfaceDescriptor,
+    interface_root: &Path,
+    root_dir: &octopus_file_storage::regular::RootDir,
+    worker_policy_loaded: bool,
+) -> Result<InterfaceRuntimeDisposition, String> {
+    let relative = Path::new(instance.id.as_str()).join("life.json");
+    let path = interface_root.join(&relative);
+    let life_declared = match root_dir.open_regular(&relative) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("cannot inspect '{}': {e}", path.display())),
+    };
+    form_interface_runtime_disposition_from_life(instance, life_declared, worker_policy_loaded)
+}
+
+pub fn form_interface_runtime_disposition_from_life(
+    instance: &InterfaceDescriptor,
+    life_declared: bool,
+    worker_policy_loaded: bool,
+) -> Result<InterfaceRuntimeDisposition, String> {
     let external_reader = instance.has_interface_driver();
     if life_declared && !external_reader {
         return Err(format!(

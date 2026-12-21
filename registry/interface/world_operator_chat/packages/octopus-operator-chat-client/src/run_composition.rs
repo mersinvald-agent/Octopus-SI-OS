@@ -403,7 +403,7 @@ pub fn plan_authored_run_composition(
         .filter(|write| write.path.parent() == Some(roots.run_records_root.as_path()))
         .map(|write| RunRecord::from_bytes(write.content.as_bytes()).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    let validation = octopus_app_server::validate_registry_candidate_with_inspector(
+    let validation = octopus_app_server::validate_registry_candidate_with_stage_inspector(
         &validation_roots(roots), &writes, |index, view| {
             if index != writes.len() { return Ok(()); }
             for record in &records {
@@ -412,7 +412,7 @@ pub fn plan_authored_run_composition(
                     .filter_map(|checkpoint| checkpoint.inbound_interface())
                     .collect::<BTreeSet<_>>();
                 for interface in interfaces {
-                    let descriptor = load_interface_descriptor(&view.roots.registry_root.join("interface"), interface.as_str())?;
+                    let descriptor = view.interface_descriptor(interface.as_str())?;
                     if descriptor.role.0 != "provider" { continue; }
                     let Some(profile) = descriptor.interface_driver_config.as_ref()
                         .and_then(|config| config.private_config.get("run_authoring_profile")) else { continue; };

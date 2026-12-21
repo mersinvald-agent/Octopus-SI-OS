@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use octopus_descriptors::{ArtifactId, Descriptor, DescriptorHash, DescriptorName, InterfaceId};
+use octopus_descriptors::{
+    ArtifactId, Descriptor, DescriptorHash, DescriptorName, EeId, InterfaceId, ToolId,
+    WorkerEnvironmentKindId,
+};
 use octopus_ee::EeTemplateDescriptor;
 use octopus_interfaces::{
-    InterfaceDescriptor, InterfaceRuntimeDisposition, form_interface_runtime_disposition,
+    InterfaceDescriptor, InterfaceRuntimeDisposition, evaluate_worker_interface_policy,
+    form_interface_runtime_disposition, form_interface_runtime_disposition_from_life,
+    form_interface_runtime_disposition_under,
     scan_worker_interface_policies,
 };
 use octopus_marks::MarkDescriptor;
@@ -332,30 +338,40 @@ struct PackageInputs {
 
 impl PackageInputs {
     fn load(registry_root: &Path) -> Result<Self, String> {
+        let root_dir = octopus_file_storage::regular::RootDir::open(registry_root).ok();
         let interface_load = load_kind::<InterfaceDescriptor>(
             registry_root,
+            root_dir.as_ref(),
             RegistryNodeKind::Interface,
             false,
         )?;
         let tool_load = load_kind::<ToolDescriptor>(
             registry_root,
+            root_dir.as_ref(),
             RegistryNodeKind::Tool,
             false,
         )?;
         let wek_load = load_kind::<WorkerEnvKindSpec>(
             registry_root,
+            root_dir.as_ref(),
             RegistryNodeKind::WorkerEnvironmentKind,
             false,
         )?;
         let ee_load = load_kind::<EeTemplateDescriptor>(
             registry_root,
+            root_dir.as_ref(),
             RegistryNodeKind::EeTemplate,
             false,
         )?;
-        let mark_load =
-            load_kind::<MarkDescriptor>(registry_root, RegistryNodeKind::Mark, true)?;
+        let mark_load = load_kind::<MarkDescriptor>(
+            registry_root,
+            root_dir.as_ref(),
+            RegistryNodeKind::Mark,
+            true,
+        )?;
         let verifier_load = load_kind::<VerifierDescriptor>(
             registry_root,
+            root_dir.as_ref(),
             RegistryNodeKind::Verifier,
             true,
         )?;
@@ -390,6 +406,7 @@ impl RegistryPackages {
     }
 
     fn form(registry_root: &Path, inputs: PackageInputs) -> Result<Self, String> {
+        let root_dir = octopus_file_storage::regular::RootDir::open(registry_root).ok();
         let PackageInputs { mut interface_load, tool_load, wek_load, ee_load, mark_load, verifier_load } = inputs;
         let mut graph = RegistryReferenceGraph::default();
         for unavailable in [
@@ -432,7 +449,7 @@ impl RegistryPackages {
         for (_, verifier) in &verifier_load.loaded {
             graph.register(RegistryNode::verifier(verifier.id.as_str()));
         }
-        load_artifacts(registry_root, &mut graph)?;
+        load_artifacts(registry_root, root_dir.as_ref(), &mut graph)?;
 
         link_tools(&tool_load.loaded, &mut graph);
         let interface_dispositions = form_interface_dispositions(
@@ -451,7 +468,7 @@ impl RegistryPackages {
         );
         let dangling_ceiling_refs = link_worker_ceilings(&worker_policies, &mut graph);
         let activations =
-            load_activation_references(registry_root, &interface_load.loaded, &mut graph)?;
+            load_activation_references(registry_root, root_dir.as_ref(), &interface_load.loaded, &mut graph)?;
 
         interface_load.loaded.retain(|(_, descriptor)| {
             graph.is_available(&RegistryNode::interface(descriptor.id.as_str()))
@@ -508,17 +525,27 @@ fn form_interface_dispositions(
     graph: &mut RegistryReferenceGraph,
 ) -> BTreeMap<InterfaceId, InterfaceRuntimeDisposition> {
     let interface_root = registry_root.join("interface");
+    let root_dir = octopus_file_storage::regular::RootDir::open(&interface_root).ok();
     let mut dispositions = BTreeMap::new();
     for (_, interface) in interfaces {
         let node = RegistryNode::interface(interface.id.as_str());
         if !graph.is_available(&node) {
             continue;
         }
-        match form_interface_runtime_disposition(
-            interface,
-            &interface_root,
-            policies.contains_key(&interface.id),
-        ) {
+        let result = match root_dir.as_ref() {
+            Some(dir) => form_interface_runtime_disposition_under(
+                interface,
+                &interface_root,
+                dir,
+                policies.contains_key(&interface.id),
+            ),
+            None => form_interface_runtime_disposition(
+                interface,
+                &interface_root,
+                policies.contains_key(&interface.id),
+            ),
+        };
+        match result {
             Ok(InterfaceRuntimeDisposition::Inert) => {
                 graph.refuse(
                     node,
@@ -712,7 +739,7 @@ pub fn validate_registry_candidate(
     roots: &RegistryValidationRoots,
     writes: &[RegistryCandidateWrite],
 ) -> Result<RegistryCandidateValidation, String> {
-    validate_registry_candidate_with_inspector(roots, writes, |_, _| Ok(()))
+    validate_registry_candidate_with_stage_inspector(roots, writes, |_, _| Ok(()))
 }
 
 pub struct RegistryCandidateStage<'a> {
@@ -730,6 +757,43 @@ impl RegistryCandidateStage<'_> {
     }
 }
 
+pub struct RegistryCandidateStageView<'a> {
+    snapshot: &'a Result<crate::spine_root::LoadedRegistrySnapshot, String>,
+    interfaces: &'a [(DescriptorName, InterfaceDescriptor)],
+    registry_root: &'a Path,
+}
+
+impl RegistryCandidateStageView<'_> {
+    pub fn run_grant(
+        &self,
+        record: &octopus_run_record::RunRecord,
+        checkpoint: &octopus_descriptors::CheckpointId,
+    ) -> Result<octopus_interfaces::GrantProjection, String> {
+        crate::spine_root::prospective_run_grant(record, checkpoint, || {
+            self.snapshot.as_ref().map_err(Clone::clone)
+        })
+    }
+
+    pub fn interface_descriptor(&self, id: &str) -> Result<InterfaceDescriptor, String> {
+        if let Ok(snapshot) = self.snapshot {
+            if let Some(descriptor) = snapshot.interface_descriptor(&InterfaceId::new(id)) {
+                return Ok(descriptor.clone());
+            }
+        }
+        if let Some((_, descriptor)) = self
+            .interfaces
+            .iter()
+            .find(|(_, descriptor)| descriptor.id.as_str() == id)
+        {
+            return Ok(descriptor.clone());
+        }
+        Err(format!(
+            "interface descriptor '{}/interface/{id}/interface.json' is unavailable in candidate stage",
+            self.registry_root.display()
+        ))
+    }
+}
+
 pub fn validate_registry_candidate_with_inspector(
     roots: &RegistryValidationRoots,
     writes: &[RegistryCandidateWrite],
@@ -738,12 +802,22 @@ pub fn validate_registry_candidate_with_inspector(
     validate_prefixes(roots, writes, true, inspect)
 }
 
-fn validate_prefixes(
+/// Zero-copy in-memory candidate validation. Preserves the exact fail-closed
+/// root-relative no-symlink contract, FileStamp checks, prefix staging, and
+/// grant formation of [`validate_registry_candidate_with_inspector`] without
+/// copying untouched registry/EE/run trees to a temporary directory.
+pub fn validate_registry_candidate_with_stage_inspector(
     roots: &RegistryValidationRoots,
     writes: &[RegistryCandidateWrite],
-    incremental: bool,
-    mut inspect: impl FnMut(usize, &RegistryCandidateStage<'_>) -> Result<(), String>,
+    inspect: impl FnMut(usize, &RegistryCandidateStageView<'_>) -> Result<(), String>,
 ) -> Result<RegistryCandidateValidation, String> {
+    validate_in_memory(roots, writes, inspect)
+}
+
+fn verify_write_preimages(
+    roots: &RegistryValidationRoots,
+    writes: &[RegistryCandidateWrite],
+) -> Result<(), String> {
     let mut targets = BTreeSet::new();
     for write in writes {
         roots.relative_target(&write.path)?;
@@ -755,12 +829,10 @@ fn validate_prefixes(
             ));
         }
         let before = match std::fs::symlink_metadata(&write.path) {
-            Ok(metadata) if metadata.is_file() => {
-                Some(
-                    octopus_file_storage::regular::read_under(source_root, &source_relative)
-                        .map_err(|error| error.to_string())?,
-                )
-            }
+            Ok(metadata) if metadata.is_file() => Some(
+                octopus_file_storage::regular::read_under(source_root, &source_relative)
+                    .map_err(|error| error.to_string())?,
+            ),
             Ok(_) => {
                 return Err(format!(
                     "candidate target '{}' must be a regular file",
@@ -782,33 +854,15 @@ fn validate_prefixes(
             ));
         }
     }
-    let mut view = CandidateView::new(roots)?;
-    let (stage, snapshot) = view.inspect(0, None)?;
-    let mut stages = vec![stage];
-    let prospective = RegistryValidationRoots {
-        registry_root:view.root.join("registry"), ee_instances_root:view.root.join("ee"), run_records_root:view.root.join("runs"),
-    };
-    inspect(0, &RegistryCandidateStage { roots: &prospective, snapshot: &snapshot })?;
-    for (index, write) in writes.iter().enumerate() {
-        let path = view.root.join(roots.relative_target(&write.path)?);
-        view.materialize_parent(&path)?;
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        std::fs::write(&path, &write.content).map_err(|error| error.to_string())?;
-        let relative = roots.relative_target(&write.path)?;
-        if relative.starts_with("runs") {
-            view.refresh_run_record(&path)?;
-        }
-        let (stage, snapshot) = view.inspect(index + 1, incremental.then_some(relative.as_path()))?;
-        stages.push(stage);
-        inspect(index + 1, &RegistryCandidateStage { roots: &prospective, snapshot: &snapshot })?;
-    }
+    Ok(())
+}
+
+fn finish_candidate_validation(
+    roots: &RegistryValidationRoots,
+    writes: &[RegistryCandidateWrite],
+    mut stages: Vec<RegistryValidationStage>,
+    dependencies: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<RegistryCandidateValidation, String> {
     let baseline = stages[0].issues.iter().cloned().collect::<BTreeSet<_>>();
     let existing = stages[0].available.iter().cloned().collect::<BTreeSet<_>>();
     let mut regressions = BTreeSet::new();
@@ -836,15 +890,25 @@ fn validate_prefixes(
                     parts[2].as_os_str().to_string_lossy()
                 )
             } else {
-                format!("ee/{}", relative.file_stem().unwrap_or_default().to_string_lossy())
+                format!(
+                    "ee/{}",
+                    relative.file_stem().unwrap_or_default().to_string_lossy()
+                )
             };
-            let complete = stages.last().ok_or("candidate has no complete validation stage")?;
+            let complete = stages
+                .last()
+                .ok_or("candidate has no complete validation stage")?;
             if !complete.available.contains(&subject) {
-                let issue = complete.issues.iter().find(|issue| issue.subject == subject)
-                    .cloned().unwrap_or_else(|| RegistryValidationIssue {
+                let issue = complete
+                    .issues
+                    .iter()
+                    .find(|issue| issue.subject == subject)
+                    .cloned()
+                    .unwrap_or_else(|| RegistryValidationIssue {
                         subject,
                         checkpoint: None,
-                        reason: "authored package or EE is unavailable in the complete candidate".into(),
+                        reason: "authored package or EE is unavailable in the complete candidate"
+                            .into(),
                     });
                 regressions.insert(issue);
             }
@@ -863,16 +927,19 @@ fn validate_prefixes(
         } else {
             format!(
                 "{}/{}",
-                parts[0].as_os_str().to_string_lossy().trim_end_matches('s'),
+                parts[0]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .trim_end_matches('s'),
                 relative.file_stem().unwrap_or_default().to_string_lossy()
             )
         });
     }
     let changed_subjects = checked_subjects.clone();
-    for (run, dependencies) in &view.dependencies {
-        if !dependencies.is_disjoint(&changed_subjects) {
+    for (run, deps) in dependencies {
+        if !deps.is_disjoint(&changed_subjects) {
             checked_subjects.insert(run.clone());
-            checked_subjects.extend(dependencies.iter().cloned());
+            checked_subjects.extend(deps.iter().cloned());
         }
     }
     checked_subjects.extend(regressions.iter().map(|issue| issue.subject.clone()));
@@ -892,6 +959,1467 @@ fn validate_prefixes(
         stages,
         regressions: regressions.into_iter().collect(),
     })
+}
+
+fn validate_in_memory(
+    roots: &RegistryValidationRoots,
+    writes: &[RegistryCandidateWrite],
+    mut inspect: impl FnMut(usize, &RegistryCandidateStageView<'_>) -> Result<(), String>,
+) -> Result<RegistryCandidateValidation, String> {
+    verify_write_preimages(roots, writes)?;
+    let mut view = MemoryCandidateView::new(roots)?;
+    let (stage, snapshot) = view.inspect(0, None)?;
+    let mut stages = vec![stage];
+    inspect(
+        0,
+        &RegistryCandidateStageView {
+            snapshot: snapshot.as_ref(),
+            interfaces: &view.inputs.interface_load.loaded,
+            registry_root: &view.roots.registry_root,
+        },
+    )?;
+    for (index, write) in writes.iter().enumerate() {
+        let relative = roots.relative_target(&write.path)?;
+        view.apply_write(&relative, &write.content)?;
+        let (stage, snapshot) = view.inspect(index + 1, Some(relative.as_path()))?;
+        stages.push(stage);
+        inspect(
+            index + 1,
+            &RegistryCandidateStageView {
+                snapshot: snapshot.as_ref(),
+                interfaces: &view.inputs.interface_load.loaded,
+                registry_root: &view.roots.registry_root,
+            },
+        )?;
+    }
+    finish_candidate_validation(roots, writes, stages, &view.dependencies)
+}
+
+#[derive(Clone, Default)]
+struct InterfaceSidecars {
+    policy: Option<Result<Vec<u8>, (std::io::ErrorKind, String)>>,
+    life_state: Option<Result<bool, String>>,
+    activation: Option<Result<Vec<u8>, String>>,
+}
+
+#[derive(Clone)]
+enum ArtifactPackageState {
+    Valid { bytes: Vec<u8>, hash: DescriptorHash },
+    Refused(String),
+}
+
+#[derive(Clone)]
+enum EeEntryState {
+    Valid(octopus_ee::EeInstance),
+    Invalid(String),
+}
+
+struct CachedCandidateBase {
+    snapshot: Arc<Result<crate::spine_root::LoadedRegistrySnapshot, String>>,
+    base_issues: Vec<RegistryValidationIssue>,
+    available_packages: Vec<String>,
+}
+
+struct VerifierStageDir {
+    root: PathBuf,
+    staged_revision: BTreeMap<String, u64>,
+}
+
+impl Drop for VerifierStageDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl VerifierStageDir {
+    fn create() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "octopus-verifier-stage-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            #[cfg(windows)]
+            let created = octopus_file_storage::windows::create_private_directory(&candidate);
+            #[cfg(unix)]
+            let created = std::fs::create_dir(&candidate);
+            match created {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        std::fs::create_dir_all(root.join("registry").join("verifier"))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            root,
+            staged_revision: BTreeMap::new(),
+        })
+    }
+}
+
+struct MemoryCandidateView {
+    roots: RegistryValidationRoots,
+    inputs: PackageInputs,
+    interface_sidecars: BTreeMap<String, InterfaceSidecars>,
+    artifacts: BTreeMap<String, ArtifactPackageState>,
+    verifier_files: BTreeMap<String, BTreeMap<PathBuf, (Vec<u8>, Option<std::fs::Permissions>)>>,
+    verifier_revisions: BTreeMap<String, u64>,
+    verifier_stage: Option<VerifierStageDir>,
+    ee_entries: BTreeMap<String, (PathBuf, EeEntryState)>,
+    records: BTreeMap<String, octopus_run_record::RunRecord>,
+    record_issues: BTreeMap<String, RegistryValidationIssue>,
+    run_issues: Vec<RegistryValidationIssue>,
+    dependencies: BTreeMap<String, BTreeSet<String>>,
+    snapshot_failed: bool,
+    formation_hash_cache: BTreeMap<DescriptorName, DescriptorHash>,
+    cached_base: Option<CachedCandidateBase>,
+}
+
+fn not_found_io_error() -> std::io::Error {
+    #[cfg(unix)]
+    {
+        // ENOENT = 2 on Unix/Linux/macOS; matches std::fs::read / openat error formatting.
+        std::io::Error::from_raw_os_error(2)
+    }
+    #[cfg(not(unix))]
+    {
+        std::io::Error::from(std::io::ErrorKind::NotFound)
+    }
+}
+
+fn read_observed_file_bytes(
+    root_dir: &octopus_file_storage::regular::RootDir,
+    source: &Path,
+    relative: &Path,
+) -> Result<(Vec<u8>, std::fs::Permissions), String> {
+    use std::io::Read;
+    let observed = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if !observed.is_file() {
+        return Err(format!("candidate input '{}' is not a regular file", source.display()));
+    }
+    let mut input = root_dir
+        .open_regular(relative)
+        .map_err(|error| error.to_string())?;
+    let opened = input.metadata().map_err(|error| error.to_string())?;
+    if octopus_file_storage::metadata::FileStamp::of(&opened)
+        != octopus_file_storage::metadata::FileStamp::of(&observed)
+        || !opened.is_file()
+        || opened.len() != observed.len()
+        || opened.modified().map_err(|error| error.to_string())?
+            != observed.modified().map_err(|error| error.to_string())?
+    {
+        return Err(format!("candidate input '{}' changed before copying", source.display()));
+    }
+    let limit = observed
+        .len()
+        .checked_add(1)
+        .ok_or("candidate input length overflow")?;
+    let mut bytes = Vec::with_capacity(observed.len().min(1024 * 1024) as usize);
+    (&mut input)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let current = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if octopus_file_storage::metadata::FileStamp::of(&current)
+        != octopus_file_storage::metadata::FileStamp::of(&observed)
+        || bytes.len() as u64 != observed.len()
+        || !current.is_file()
+        || current.len() != observed.len()
+        || current.modified().map_err(|error| error.to_string())?
+            != observed.modified().map_err(|error| error.to_string())?
+    {
+        return Err(format!("candidate input '{}' changed while copying", source.display()));
+    }
+    Ok((bytes, observed.permissions()))
+}
+
+fn verify_observed_regular_file(
+    root_dir: &octopus_file_storage::regular::RootDir,
+    source: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    let observed = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if !observed.is_file() {
+        return Err(format!("candidate input '{}' is not a regular file", source.display()));
+    }
+    let input = root_dir
+        .open_regular(relative)
+        .map_err(|error| error.to_string())?;
+    let opened = input.metadata().map_err(|error| error.to_string())?;
+    if octopus_file_storage::metadata::FileStamp::of(&opened)
+        != octopus_file_storage::metadata::FileStamp::of(&observed)
+        || !opened.is_file()
+        || opened.len() != observed.len()
+        || opened.modified().map_err(|error| error.to_string())?
+            != observed.modified().map_err(|error| error.to_string())?
+    {
+        return Err(format!("candidate input '{}' changed before copying", source.display()));
+    }
+    Ok(())
+}
+
+fn collect_verifier_dir_recursive(
+    root_dir: &octopus_file_storage::regular::RootDir,
+    registry_root: &Path,
+    package_root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<PathBuf, (Vec<u8>, Option<std::fs::Permissions>)>,
+) -> Result<(), String> {
+    crate::spine_root::check_directory(dir).map_err(|e| e.to_string())?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let file_type = crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
+        if file_type.is_dir() {
+            collect_verifier_dir_recursive(root_dir, registry_root, package_root, &path, files)?;
+        } else if file_type.is_file() {
+            let rel_from_registry = path
+                .strip_prefix(registry_root)
+                .map_err(|error| error.to_string())?;
+            let rel_from_package = path
+                .strip_prefix(package_root)
+                .map_err(|error| error.to_string())?
+                .to_path_buf();
+            let (bytes, perms) = read_observed_file_bytes(root_dir, &path, rel_from_registry)?;
+            files.insert(rel_from_package, (bytes, Some(perms)));
+        } else {
+            #[cfg(windows)]
+            return Err(format!(
+                "candidate input '{}' is not a regular file or directory",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl MemoryCandidateView {
+    fn new(roots: &RegistryValidationRoots) -> Result<Self, String> {
+        normal_absolute_path(&roots.registry_root)?;
+        crate::spine_root::check_directory(&roots.registry_root).map_err(|e| e.to_string())?;
+        normal_absolute_path(&roots.ee_instances_root)?;
+        crate::spine_root::check_directory(&roots.ee_instances_root).map_err(|e| e.to_string())?;
+        normal_absolute_path(&roots.run_records_root)?;
+        crate::spine_root::check_directory(&roots.run_records_root).map_err(|e| e.to_string())?;
+
+        let mut view = Self {
+            roots: roots.clone(),
+            inputs: PackageInputs {
+                interface_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+                tool_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+                wek_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+                ee_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+                mark_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+                verifier_load: KindLoad { loaded: Vec::new(), unavailable: BTreeMap::new() },
+            },
+            interface_sidecars: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            verifier_files: BTreeMap::new(),
+            verifier_revisions: BTreeMap::new(),
+            verifier_stage: None,
+            ee_entries: BTreeMap::new(),
+            records: BTreeMap::new(),
+            record_issues: BTreeMap::new(),
+            run_issues: Vec::new(),
+            dependencies: BTreeMap::new(),
+            snapshot_failed: false,
+            formation_hash_cache: BTreeMap::new(),
+            cached_base: None,
+        };
+
+        // Registry kinds
+        let registry_root_dir = match octopus_file_storage::regular::RootDir::open(&roots.registry_root) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(root_dir) = registry_root_dir.as_ref() {
+            for kind in [
+                "interface",
+                "tool",
+                "worker_environment_kind",
+                "ee_template",
+                "artifact",
+                "mark",
+                "verifier",
+            ] {
+                view.scan_registry_kind(root_dir, kind)?;
+            }
+        }
+
+        // EE instances
+        let ee_root_dir = match octopus_file_storage::regular::RootDir::open(&roots.ee_instances_root) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(root_dir) = ee_root_dir.as_ref() {
+            let entries = match std::fs::read_dir(&roots.ee_instances_root) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string()),
+            };
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let entry = entry.map_err(|error| error.to_string())?;
+                    let path = entry.path();
+                    let file_type =
+                        crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
+                    if !file_type.is_file() {
+                        #[cfg(windows)]
+                        if !file_type.is_dir() {
+                            return Err(format!(
+                                "candidate input '{}' is not a regular file or directory",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
+                    if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let (bytes, _) =
+                        read_observed_file_bytes(root_dir, &path, Path::new(&file_name))?;
+                    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                        let id = path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        view.ee_entries.insert(
+                            id,
+                            (
+                                path.clone(),
+                                EeEntryState::Invalid(format!(
+                                    "EE instance '{}' has a non-UTF8 id",
+                                    path.display()
+                                )),
+                            ),
+                        );
+                        continue;
+                    };
+                    let state = match crate::spine_root::parse_persisted_ee_instance(
+                        &path, stem, &bytes,
+                    ) {
+                        Ok(instance) => EeEntryState::Valid(instance),
+                        Err(reason) => EeEntryState::Invalid(reason),
+                    };
+                    view.ee_entries.insert(stem.to_string(), (path, state));
+                }
+            }
+        }
+
+        // Run records
+        let run_root_dir = match octopus_file_storage::regular::RootDir::open(&roots.run_records_root) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(root_dir) = run_root_dir.as_ref() {
+            let entries = match std::fs::read_dir(&roots.run_records_root) {
+                Ok(entries) => Some(entries),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string()),
+            };
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let entry = entry.map_err(|error| error.to_string())?;
+                    let path = entry.path();
+                    let file_type =
+                        crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
+                    if !file_type.is_file() {
+                        #[cfg(windows)]
+                        if !file_type.is_dir() {
+                            return Err(format!(
+                                "candidate input '{}' is not a regular file or directory",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
+                    if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let file_name = entry.file_name();
+                    let (bytes, _) =
+                        read_observed_file_bytes(root_dir, &path, Path::new(&file_name))?;
+                    view.ingest_run_bytes(&path, &bytes)?;
+                }
+            }
+        }
+
+        Ok(view)
+    }
+
+    fn scan_registry_kind(
+        &mut self,
+        root_dir: &octopus_file_storage::regular::RootDir,
+        kind: &str,
+    ) -> Result<(), String> {
+        let kind_dir = self.roots.registry_root.join(kind);
+        crate::spine_root::check_directory(&kind_dir).map_err(|e| e.to_string())?;
+        let entries = match std::fs::read_dir(&kind_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut folders = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let file_type = crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
+            if file_type.is_dir() {
+                if entry.file_name() == octopus_file_storage::publication::COORDINATION_DIRECTORY {
+                    // Still validate entries inside coordination dir do not contain symlinks
+                    crate::spine_root::check_directory(&path).map_err(|e| e.to_string())?;
+                    if let Ok(coord_entries) = std::fs::read_dir(&path) {
+                        for coord in coord_entries {
+                            let coord = coord.map_err(|error| error.to_string())?;
+                            crate::spine_root::checked_type(&coord).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    continue;
+                }
+                folders.push((entry.file_name(), path));
+            } else if file_type.is_file() {
+                if kind == "verifier"
+                    || path.extension().and_then(|v| v.to_str()) == Some("json")
+                {
+                    let rel = path
+                        .strip_prefix(&self.roots.registry_root)
+                        .map_err(|error| error.to_string())?;
+                    let _ = read_observed_file_bytes(root_dir, &path, rel)?;
+                }
+            } else {
+                #[cfg(windows)]
+                return Err(format!(
+                    "candidate input '{}' is not a regular file or directory",
+                    path.display()
+                ));
+            }
+        }
+        folders.sort_by(|a, b| a.1.cmp(&b.1));
+
+        for (folder_os, pkg_dir) in folders {
+            crate::spine_root::check_directory(&pkg_dir).map_err(|e| e.to_string())?;
+            if kind == "verifier" {
+                let mut files = BTreeMap::new();
+                collect_verifier_dir_recursive(
+                    root_dir,
+                    &self.roots.registry_root,
+                    &pkg_dir,
+                    &pkg_dir,
+                    &mut files,
+                )?;
+                if let Some(folder) = folder_os.to_str() {
+                    let desc_rel = Path::new("verifier.json");
+                    let desc_path = pkg_dir.join(desc_rel);
+                    match files.get(desc_rel) {
+                        Some((bytes, _)) => {
+                            match parse_descriptor_bytes::<VerifierDescriptor>(
+                                &desc_path, folder, bytes,
+                            ) {
+                                Ok(desc) => self.inputs.verifier_load.loaded.push((
+                                    DescriptorName::new(format!("verifier/{folder}")),
+                                    desc,
+                                )),
+                                Err(reason) => {
+                                    self.inputs
+                                        .verifier_load
+                                        .unavailable
+                                        .insert(RegistryNode::verifier(folder), reason);
+                                }
+                            }
+                        }
+                        None => {
+                            let err = not_found_io_error();
+                            self.inputs.verifier_load.unavailable.insert(
+                                RegistryNode::verifier(folder),
+                                format!(
+                                    "descriptor '{}' cannot be read: {err}",
+                                    desc_path.display()
+                                ),
+                            );
+                        }
+                    }
+                    self.verifier_files.insert(folder.to_string(), files);
+                    self.verifier_revisions.insert(folder.to_string(), 0);
+                }
+                continue;
+            }
+
+            let pkg_entries = match std::fs::read_dir(&pkg_dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            let main_name = format!("{kind}.json");
+            let mut main_bytes: Option<Result<Vec<u8>, String>> = None;
+            let mut sidecars = InterfaceSidecars::default();
+            for entry in pkg_entries {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let path = entry.path();
+                let file_type =
+                    crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
+                let name = entry.file_name();
+                let name_str = name.to_str();
+                if file_type.is_file() {
+                    let rel = Path::new(kind).join(&folder_os).join(&name);
+                    if name_str == Some(main_name.as_str()) {
+                        let (bytes, _) = read_observed_file_bytes(root_dir, &path, &rel)?;
+                        main_bytes = Some(Ok(bytes));
+                    } else if kind == "interface" && name_str == Some("policy.json") {
+                        let (bytes, _) = read_observed_file_bytes(root_dir, &path, &rel)?;
+                        sidecars.policy = Some(Ok(bytes));
+                    } else if kind == "interface" && name_str == Some("life.json") {
+                        verify_observed_regular_file(root_dir, &path, &rel)?;
+                        sidecars.life_state = Some(Ok(true));
+                    } else if kind == "interface" && name_str == Some("activation.json") {
+                        let (bytes, _) = read_observed_file_bytes(root_dir, &path, &rel)?;
+                        sidecars.activation = Some(Ok(bytes));
+                    } else if path.extension().and_then(|v| v.to_str()) == Some("json") {
+                        verify_observed_regular_file(root_dir, &path, &rel)?;
+                    }
+                } else if file_type.is_dir() {
+                    if name_str == Some(main_name.as_str()) {
+                        main_bytes = Some(Err(format!(
+                            "descriptor '{}' cannot be read: target is not a regular file",
+                            path.display()
+                        )));
+                    } else if kind == "interface" && name_str == Some("policy.json") {
+                        sidecars.policy = Some(Err((
+                            std::io::ErrorKind::InvalidInput,
+                            "target is not a regular file".into(),
+                        )));
+                    } else if kind == "interface" && name_str == Some("life.json") {
+                        sidecars.life_state = Some(Err(format!(
+                            "cannot inspect '{}': target is not a regular file",
+                            path.display()
+                        )));
+                    } else if kind == "interface" && name_str == Some("activation.json") {
+                        sidecars.activation = Some(Err(format!(
+                            "{}: required interface activation is missing or unreadable: target is not a regular file",
+                            path.display()
+                        )));
+                    }
+                } else {
+                    #[cfg(windows)]
+                    return Err(format!(
+                        "candidate input '{}' is not a regular file or directory",
+                        path.display()
+                    ));
+                }
+            }
+
+            let Some(folder) = folder_os.to_str() else {
+                continue;
+            };
+            let desc_path = pkg_dir.join(&main_name);
+            if kind == "interface"
+                && (sidecars.policy.is_some()
+                    || sidecars.life_state.is_some()
+                    || sidecars.activation.is_some())
+            {
+                self.interface_sidecars.insert(folder.to_string(), sidecars);
+            }
+            if kind == "artifact" {
+                let state = match main_bytes {
+                    Some(Ok(bytes)) => match parse_artifact_bytes(&desc_path, folder, &bytes) {
+                        Ok((bytes, hash)) => ArtifactPackageState::Valid { bytes, hash },
+                        Err(reason) => ArtifactPackageState::Refused(reason),
+                    },
+                    Some(Err(reason)) => ArtifactPackageState::Refused(reason.replace(
+                        "descriptor '",
+                        "artifact descriptor '",
+                    )),
+                    None => {
+                        let err = not_found_io_error();
+                        ArtifactPackageState::Refused(format!(
+                            "artifact descriptor '{}' cannot be read: {err}",
+                            desc_path.display()
+                        ))
+                    }
+                };
+                self.artifacts.insert(folder.to_string(), state);
+                continue;
+            }
+
+            let read_res = match main_bytes {
+                Some(res) => res,
+                None => {
+                    let err = not_found_io_error();
+                    Err(format!(
+                        "descriptor '{}' cannot be read: {err}",
+                        desc_path.display()
+                    ))
+                }
+            };
+            match kind {
+                "interface" => match read_res
+                    .and_then(|b| parse_descriptor_bytes::<InterfaceDescriptor>(&desc_path, folder, &b))
+                {
+                    Ok(desc) => self
+                        .inputs
+                        .interface_load
+                        .loaded
+                        .push((DescriptorName::new(format!("interface/{folder}")), desc)),
+                    Err(reason) => {
+                        self.inputs
+                            .interface_load
+                            .unavailable
+                            .insert(RegistryNode::interface(folder), reason);
+                    }
+                },
+                "tool" => match read_res
+                    .and_then(|b| parse_descriptor_bytes::<ToolDescriptor>(&desc_path, folder, &b))
+                {
+                    Ok(desc) => self
+                        .inputs
+                        .tool_load
+                        .loaded
+                        .push((DescriptorName::new(format!("tool/{folder}")), desc)),
+                    Err(reason) => {
+                        self.inputs
+                            .tool_load
+                            .unavailable
+                            .insert(RegistryNode::tool(folder), reason);
+                    }
+                },
+                "worker_environment_kind" => match read_res
+                    .and_then(|b| parse_descriptor_bytes::<WorkerEnvKindSpec>(&desc_path, folder, &b))
+                {
+                    Ok(desc) => self.inputs.wek_load.loaded.push((
+                        DescriptorName::new(format!("worker_environment_kind/{folder}")),
+                        desc,
+                    )),
+                    Err(reason) => {
+                        self.inputs
+                            .wek_load
+                            .unavailable
+                            .insert(RegistryNode::wek(folder), reason);
+                    }
+                },
+                "ee_template" => match read_res
+                    .and_then(|b| parse_descriptor_bytes::<EeTemplateDescriptor>(&desc_path, folder, &b))
+                {
+                    Ok(desc) => self
+                        .inputs
+                        .ee_load
+                        .loaded
+                        .push((DescriptorName::new(format!("ee_template/{folder}")), desc)),
+                    Err(reason) => {
+                        self.inputs
+                            .ee_load
+                            .unavailable
+                            .insert(RegistryNode::ee_template(folder), reason);
+                    }
+                },
+                "mark" => match read_res
+                    .and_then(|b| parse_descriptor_bytes::<MarkDescriptor>(&desc_path, folder, &b))
+                {
+                    Ok(desc) => self
+                        .inputs
+                        .mark_load
+                        .loaded
+                        .push((DescriptorName::new(format!("mark/{folder}")), desc)),
+                    Err(reason) => {
+                        self.inputs
+                            .mark_load
+                            .unavailable
+                            .insert(RegistryNode::mark(folder), reason);
+                    }
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_run_bytes(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let id = path
+            .file_stem()
+            .ok_or("candidate run path has no id")?
+            .to_string_lossy()
+            .to_string();
+        let subject = format!("run/{id}");
+        self.records.remove(&subject);
+        self.record_issues.remove(&subject);
+        match octopus_run_record::RunRecord::from_bytes(bytes).map_err(|error| error.to_string()) {
+            Ok(record) if record.id.as_str() == id => {
+                self.records.insert(subject, record);
+            }
+            Ok(_) => {
+                self.record_issues.insert(
+                    subject.clone(),
+                    RegistryValidationIssue {
+                        subject,
+                        checkpoint: None,
+                        reason: "run identity differs from its filename".into(),
+                    },
+                );
+            }
+            Err(reason) => {
+                self.record_issues.insert(
+                    subject.clone(),
+                    RegistryValidationIssue {
+                        subject,
+                        checkpoint: None,
+                        reason,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_write(&mut self, relative: &Path, content: &str) -> Result<(), String> {
+        let bytes = content.as_bytes();
+        if let Ok(run_rel) = relative.strip_prefix("runs") {
+            let path = self.roots.run_records_root.join(run_rel);
+            return self.ingest_run_bytes(&path, bytes);
+        }
+        self.cached_base = None;
+        if let Ok(ee_rel) = relative.strip_prefix("ee") {
+            let path = self.roots.ee_instances_root.join(ee_rel);
+            let stem = path
+                .file_stem()
+                .ok_or("candidate EE path has no id")?
+                .to_string_lossy()
+                .to_string();
+            self.formation_hash_cache
+                .remove(&crate::worker_policy::ee_instance_source_name(&EeId::new(&stem)));
+            let state = match crate::spine_root::parse_persisted_ee_instance(&path, &stem, bytes) {
+                Ok(instance) => EeEntryState::Valid(instance),
+                Err(reason) => EeEntryState::Invalid(reason),
+            };
+            self.ee_entries.insert(stem, (path, state));
+            return Ok(());
+        }
+        let reg_rel = relative
+            .strip_prefix("registry")
+            .map_err(|_| format!("unexpected candidate relative target '{}'", relative.display()))?;
+        let mut components = reg_rel.components();
+        let kind = components
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .ok_or("missing registry kind")?;
+        let folder = components
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .ok_or("missing registry folder")?;
+        if folder == octopus_file_storage::publication::COORDINATION_DIRECTORY {
+            return Ok(());
+        }
+        let rest: PathBuf = components.collect();
+        let full_path = self.roots.registry_root.join(reg_rel);
+        match kind {
+            "interface" => {
+                let id = InterfaceId::new(folder);
+                self.formation_hash_cache
+                    .remove(&crate::worker_policy::interface_descriptor_source_name(&id));
+                self.formation_hash_cache
+                    .remove(&crate::worker_policy::worker_interface_descriptor_name(&id));
+                match rest.to_str() {
+                    Some("interface.json") => {
+                        match parse_descriptor_bytes::<InterfaceDescriptor>(&full_path, folder, bytes)
+                        {
+                            Ok(desc) => self.inputs.interface_load.upsert_loaded(
+                                RegistryNodeKind::Interface,
+                                folder,
+                                desc,
+                            ),
+                            Err(reason) => self.inputs.interface_load.mark_unavailable(
+                                RegistryNodeKind::Interface,
+                                folder,
+                                reason,
+                            ),
+                        }
+                    }
+                    Some("policy.json") => {
+                        self.inputs.interface_load.ensure_folder_known(
+                            &self.roots.registry_root,
+                            RegistryNodeKind::Interface,
+                            folder,
+                        );
+                        self.interface_sidecars
+                            .entry(folder.to_string())
+                            .or_default()
+                            .policy = Some(Ok(bytes.to_vec()));
+                    }
+                    Some("life.json") => {
+                        self.inputs.interface_load.ensure_folder_known(
+                            &self.roots.registry_root,
+                            RegistryNodeKind::Interface,
+                            folder,
+                        );
+                        self.interface_sidecars
+                            .entry(folder.to_string())
+                            .or_default()
+                            .life_state = Some(Ok(true));
+                    }
+                    Some("activation.json") => {
+                        self.inputs.interface_load.ensure_folder_known(
+                            &self.roots.registry_root,
+                            RegistryNodeKind::Interface,
+                            folder,
+                        );
+                        self.interface_sidecars
+                            .entry(folder.to_string())
+                            .or_default()
+                            .activation = Some(Ok(bytes.to_vec()));
+                    }
+                    _ => {
+                        self.inputs.interface_load.ensure_folder_known(
+                            &self.roots.registry_root,
+                            RegistryNodeKind::Interface,
+                            folder,
+                        );
+                    }
+                }
+            }
+            "tool" => {
+                self.formation_hash_cache
+                    .remove(&crate::worker_policy::tool_descriptor_source_name(&ToolId::new(folder)));
+                if rest == Path::new("tool.json") {
+                    match parse_descriptor_bytes::<ToolDescriptor>(&full_path, folder, bytes) {
+                        Ok(desc) => self.inputs.tool_load.upsert_loaded(
+                            RegistryNodeKind::Tool,
+                            folder,
+                            desc,
+                        ),
+                        Err(reason) => self.inputs.tool_load.mark_unavailable(
+                            RegistryNodeKind::Tool,
+                            folder,
+                            reason,
+                        ),
+                    }
+                } else {
+                    self.inputs.tool_load.ensure_folder_known(
+                        &self.roots.registry_root,
+                        RegistryNodeKind::Tool,
+                        folder,
+                    );
+                }
+            }
+            "worker_environment_kind" => {
+                self.formation_hash_cache.remove(
+                    &crate::worker_policy::worker_environment_kind_source_name(
+                        &WorkerEnvironmentKindId::new(folder),
+                    ),
+                );
+                if rest == Path::new("worker_environment_kind.json") {
+                    match parse_descriptor_bytes::<WorkerEnvKindSpec>(&full_path, folder, bytes) {
+                        Ok(desc) => self.inputs.wek_load.upsert_loaded(
+                            RegistryNodeKind::WorkerEnvironmentKind,
+                            folder,
+                            desc,
+                        ),
+                        Err(reason) => self.inputs.wek_load.mark_unavailable(
+                            RegistryNodeKind::WorkerEnvironmentKind,
+                            folder,
+                            reason,
+                        ),
+                    }
+                } else {
+                    self.inputs.wek_load.ensure_folder_known(
+                        &self.roots.registry_root,
+                        RegistryNodeKind::WorkerEnvironmentKind,
+                        folder,
+                    );
+                }
+            }
+            "ee_template" => {
+                self.formation_hash_cache
+                    .remove(&crate::worker_policy::ee_template_source_name(folder));
+                if rest == Path::new("ee_template.json") {
+                    match parse_descriptor_bytes::<EeTemplateDescriptor>(&full_path, folder, bytes)
+                    {
+                        Ok(desc) => self.inputs.ee_load.upsert_loaded(
+                            RegistryNodeKind::EeTemplate,
+                            folder,
+                            desc,
+                        ),
+                        Err(reason) => self.inputs.ee_load.mark_unavailable(
+                            RegistryNodeKind::EeTemplate,
+                            folder,
+                            reason,
+                        ),
+                    }
+                } else {
+                    self.inputs.ee_load.ensure_folder_known(
+                        &self.roots.registry_root,
+                        RegistryNodeKind::EeTemplate,
+                        folder,
+                    );
+                }
+            }
+            "mark" => {
+                if rest == Path::new("mark.json") {
+                    match parse_descriptor_bytes::<MarkDescriptor>(&full_path, folder, bytes) {
+                        Ok(desc) => self.inputs.mark_load.upsert_loaded(
+                            RegistryNodeKind::Mark,
+                            folder,
+                            desc,
+                        ),
+                        Err(reason) => self.inputs.mark_load.mark_unavailable(
+                            RegistryNodeKind::Mark,
+                            folder,
+                            reason,
+                        ),
+                    }
+                } else {
+                    self.inputs.mark_load.ensure_folder_known(
+                        &self.roots.registry_root,
+                        RegistryNodeKind::Mark,
+                        folder,
+                    );
+                }
+            }
+            "verifier" => {
+                self.verifier_files
+                    .entry(folder.to_string())
+                    .or_default()
+                    .insert(rest.clone(), (bytes.to_vec(), None));
+                *self.verifier_revisions.entry(folder.to_string()).or_default() += 1;
+                if rest == Path::new("verifier.json") {
+                    match parse_descriptor_bytes::<VerifierDescriptor>(&full_path, folder, bytes) {
+                        Ok(desc) => self.inputs.verifier_load.upsert_loaded(
+                            RegistryNodeKind::Verifier,
+                            folder,
+                            desc,
+                        ),
+                        Err(reason) => self.inputs.verifier_load.mark_unavailable(
+                            RegistryNodeKind::Verifier,
+                            folder,
+                            reason,
+                        ),
+                    }
+                } else {
+                    self.inputs.verifier_load.ensure_folder_known(
+                        &self.roots.registry_root,
+                        RegistryNodeKind::Verifier,
+                        folder,
+                    );
+                }
+            }
+            "artifact" => {
+                if rest == Path::new("artifact.json") {
+                    let state = match parse_artifact_bytes(&full_path, folder, bytes) {
+                        Ok((bytes, hash)) => ArtifactPackageState::Valid { bytes, hash },
+                        Err(reason) => ArtifactPackageState::Refused(reason),
+                    };
+                    self.artifacts.insert(folder.to_string(), state);
+                } else if !self.artifacts.contains_key(folder) {
+                    let art_path = self
+                        .roots
+                        .registry_root
+                        .join("artifact")
+                        .join(folder)
+                        .join("artifact.json");
+                    let err = not_found_io_error();
+                    self.artifacts.insert(
+                        folder.to_string(),
+                        ArtifactPackageState::Refused(format!(
+                            "artifact descriptor '{}' cannot be read: {err}",
+                            art_path.display()
+                        )),
+                    );
+                }
+            }
+            _ => return Err(format!("unknown candidate registry kind '{kind}'")),
+        }
+        Ok(())
+    }
+
+    fn form_packages(&self) -> RegistryPackages {
+        let mut graph = RegistryReferenceGraph::default();
+        for unavailable in [
+            &self.inputs.interface_load.unavailable,
+            &self.inputs.tool_load.unavailable,
+            &self.inputs.wek_load.unavailable,
+            &self.inputs.ee_load.unavailable,
+            &self.inputs.mark_load.unavailable,
+            &self.inputs.verifier_load.unavailable,
+        ] {
+            for (node, reason) in unavailable {
+                graph.refuse(node.clone(), reason.clone());
+            }
+        }
+
+        let interface_root = self.roots.registry_root.join("interface");
+        let mut worker_policies = BTreeMap::new();
+        for (_, descriptor) in &self.inputs.interface_load.loaded {
+            let sidecar_path = interface_root
+                .join(descriptor.id.as_str())
+                .join("policy.json");
+            let read_result = match self
+                .interface_sidecars
+                .get(descriptor.id.as_str())
+                .and_then(|s| s.policy.as_ref())
+            {
+                Some(Ok(bytes)) => Ok(bytes.clone()),
+                Some(Err((kind, msg))) => Err(std::io::Error::new(*kind, msg.clone())),
+                None => Err(not_found_io_error()),
+            };
+            match evaluate_worker_interface_policy(descriptor, &sidecar_path, read_result) {
+                Ok(Some(policy)) => {
+                    if worker_policies.insert(policy.id.clone(), policy).is_some() {
+                        graph.refuse(
+                            RegistryNode::interface(descriptor.id.as_str()),
+                            "duplicate worker interface policy",
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    graph.refuse(RegistryNode::interface(descriptor.id.as_str()), reason);
+                }
+            }
+        }
+
+        for (_, interface) in &self.inputs.interface_load.loaded {
+            graph.register(RegistryNode::interface(interface.id.as_str()));
+        }
+        for (_, tool) in &self.inputs.tool_load.loaded {
+            graph.register(RegistryNode::tool(tool.id.as_str()));
+        }
+        for (_, wek) in &self.inputs.wek_load.loaded {
+            graph.register(RegistryNode::wek(wek.worker_environment_kind_id.as_str()));
+        }
+        for (_, template) in &self.inputs.ee_load.loaded {
+            graph.register(RegistryNode::ee_template(template.id.as_str()));
+        }
+        for (_, mark) in &self.inputs.mark_load.loaded {
+            graph.register(RegistryNode::mark(mark.id.as_str()));
+        }
+        for (_, verifier) in &self.inputs.verifier_load.loaded {
+            graph.register(RegistryNode::verifier(verifier.id.as_str()));
+        }
+        for (id, state) in &self.artifacts {
+            let node = RegistryNode::artifact(id.as_str());
+            match state {
+                ArtifactPackageState::Valid { bytes, hash } => {
+                    graph
+                        .artifact_descriptor_bytes
+                        .insert(ArtifactId::new(id), bytes.clone());
+                    graph.register(node);
+                    graph
+                        .artifact_descriptor_hashes
+                        .insert(ArtifactId::new(id), *hash);
+                }
+                ArtifactPackageState::Refused(reason) => {
+                    graph.refuse(node, reason.clone());
+                }
+            }
+        }
+
+        link_tools(&self.inputs.tool_load.loaded, &mut graph);
+
+        let mut interface_dispositions = BTreeMap::new();
+        for (_, interface) in &self.inputs.interface_load.loaded {
+            let node = RegistryNode::interface(interface.id.as_str());
+            if !graph.is_available(&node) {
+                continue;
+            }
+            let life_state = self
+                .interface_sidecars
+                .get(interface.id.as_str())
+                .and_then(|s| s.life_state.as_ref())
+                .cloned()
+                .unwrap_or(Ok(false));
+            let result = life_state.and_then(|life_declared| {
+                form_interface_runtime_disposition_from_life(
+                    interface,
+                    life_declared,
+                    worker_policies.contains_key(&interface.id),
+                )
+            });
+            match result {
+                Ok(InterfaceRuntimeDisposition::Inert) => {
+                    graph.refuse(
+                        node,
+                        "interface declares neither an external reader nor a worker policy relay",
+                    );
+                }
+                Ok(disposition) => {
+                    interface_dispositions.insert(interface.id.clone(), disposition);
+                }
+                Err(error) => graph.refuse(node, error),
+            }
+        }
+
+        refuse_cross_package_mismatches(
+            &worker_policies,
+            &self.inputs.tool_load.loaded,
+            &self.inputs.wek_load.loaded,
+            &self.inputs.interface_load.loaded,
+            &interface_dispositions,
+            &mut graph,
+        );
+        let dangling_ceiling_refs = link_worker_ceilings(&worker_policies, &mut graph);
+
+        let mut activations = Vec::new();
+        for (_, interface) in &self.inputs.interface_load.loaded {
+            let node = RegistryNode::interface(interface.id.as_str());
+            if !graph.is_available(&node) {
+                continue;
+            }
+            let Some(activation_entry) = self
+                .interface_sidecars
+                .get(interface.id.as_str())
+                .and_then(|s| s.activation.as_ref())
+            else {
+                continue;
+            };
+            let path = interface_root
+                .join(interface.id.as_str())
+                .join("activation.json");
+            let loaded = match activation_entry {
+                Ok(bytes) => octopus_interface_projection::parse_interface_activation_file(
+                    bytes,
+                    &path,
+                    interface.id.as_str(),
+                ),
+                Err(err) => Err(err.clone()),
+            };
+            match loaded {
+                Ok(loaded) => {
+                    for (index, activation) in loaded.descriptor.activations.iter().enumerate() {
+                        if !activation.enabled {
+                            continue;
+                        }
+                        let source = format!("activation/{}#{index}", interface.id.as_str());
+                        let references = vec![(
+                            "interface".to_string(),
+                            RegistryNode::interface(interface.id.as_str()),
+                        )];
+                        activations.push(ActivationReferenceSet { source, references });
+                    }
+                }
+                Err(error) => {
+                    graph.refuse(
+                        node,
+                        format!("activation sidecar '{}' is invalid: {error}", path.display()),
+                    );
+                }
+            }
+        }
+
+        let interfaces = self
+            .inputs
+            .interface_load
+            .loaded
+            .iter()
+            .filter(|(_, descriptor)| {
+                graph.is_available(&RegistryNode::interface(descriptor.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        let worker_policies = worker_policies
+            .into_iter()
+            .filter(|(id, _)| graph.is_available(&RegistryNode::interface(id.as_str())))
+            .collect();
+        let interface_dispositions = interface_dispositions
+            .into_iter()
+            .filter(|(id, _)| graph.is_available(&RegistryNode::interface(id.as_str())))
+            .collect();
+        let tools = self
+            .inputs
+            .tool_load
+            .loaded
+            .iter()
+            .filter(|(_, descriptor)| {
+                graph.is_available(&RegistryNode::tool(descriptor.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        let worker_environment_kinds = self
+            .inputs
+            .wek_load
+            .loaded
+            .iter()
+            .filter(|(_, descriptor)| {
+                graph.is_available(&RegistryNode::wek(
+                    descriptor.worker_environment_kind_id.as_str(),
+                ))
+            })
+            .cloned()
+            .collect();
+        let ee_templates = self
+            .inputs
+            .ee_load
+            .loaded
+            .iter()
+            .filter(|(_, descriptor)| {
+                graph.is_available(&RegistryNode::ee_template(descriptor.id.as_str()))
+            })
+            .cloned()
+            .collect();
+
+        RegistryPackages {
+            interfaces,
+            interface_dispositions,
+            worker_policies,
+            tools,
+            worker_environment_kinds,
+            ee_templates,
+            graph,
+            activations,
+            dangling_ceiling_refs,
+        }
+    }
+
+    fn pin_verifier_in_memory(&mut self, verifier: &str) -> Result<(), String> {
+        let Some(files) = self.verifier_files.get(verifier) else {
+            let missing = self
+                .roots
+                .registry_root
+                .join("verifier")
+                .join(verifier)
+                .join("verifier.json");
+            return Err(format!(
+                "{}: {}",
+                missing.display(),
+                not_found_io_error()
+            ));
+        };
+        let revision = self.verifier_revisions.get(verifier).copied().unwrap_or(0);
+        if self.verifier_stage.is_none() {
+            self.verifier_stage = Some(VerifierStageDir::create()?);
+        }
+        let stage = self.verifier_stage.as_mut().unwrap();
+        let stage_registry = stage.root.join("registry");
+        let package_dir = stage_registry.join("verifier").join(verifier);
+        if stage.staged_revision.get(verifier).copied() != Some(revision) {
+            let _ = std::fs::remove_dir_all(&package_dir);
+            std::fs::create_dir_all(&package_dir).map_err(|error| error.to_string())?;
+            for (rel, (bytes, perms)) in files {
+                let target = package_dir.join(rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                std::fs::write(&target, bytes).map_err(|error| error.to_string())?;
+                if let Some(perms) = perms {
+                    let _ = std::fs::set_permissions(&target, perms.clone());
+                }
+            }
+            stage.staged_revision.insert(verifier.to_string(), revision);
+        }
+        let descriptor_bytes = std::fs::read(package_dir.join("verifier.json"))
+            .map_err(|error| error.to_string())?;
+        let descriptor = octopus_descriptors::parse_strict::<VerifierDescriptor>(&descriptor_bytes)
+            .map_err(|error| error.to_string())?;
+        octopus_verifiers::pin_verifier_package(&octopus_verifiers::VerifierPackageContext {
+            descriptor,
+            package_dir: Some(package_dir),
+            repository_root: stage_registry
+                .parent()
+                .unwrap_or(&stage_registry)
+                .to_path_buf(),
+            scratch_root: stage_registry.clone(),
+        })
+        .map(|_| ())
+        .map_err(|details| {
+            let msg = format!(
+                "required verifier package '{}' is unavailable: {details}",
+                verifier
+            );
+            msg.replace(
+                &stage_registry.to_string_lossy().to_string(),
+                &self.roots.registry_root.to_string_lossy(),
+            )
+        })
+    }
+
+    fn inspect(
+        &mut self,
+        after_write: usize,
+        changed: Option<&Path>,
+    ) -> Result<
+        (
+            RegistryValidationStage,
+            Arc<Result<crate::spine_root::LoadedRegistrySnapshot, String>>,
+        ),
+        String,
+    > {
+        if self.cached_base.is_none() {
+            let packages = self.form_packages();
+            let base_issues = packages
+                .graph
+                .unavailable
+                .iter()
+                .map(|(node, reason)| RegistryValidationIssue {
+                    subject: node.to_string(),
+                    checkpoint: None,
+                    reason: reason.clone(),
+                })
+                .collect::<Vec<_>>();
+            let available_packages = packages
+                .graph
+                .available
+                .iter()
+                .filter(|node| packages.graph.is_available(node))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let mut ee_instances = crate::spine_root::PersistedEeInstances::default();
+            for (_, state) in self.ee_entries.values() {
+                match state {
+                    EeEntryState::Valid(instance) => ee_instances.valid.push(instance.clone()),
+                    EeEntryState::Invalid(reason) => ee_instances.issues.push(reason.clone()),
+                }
+            }
+            let snapshot = Arc::new(
+                crate::spine_root::LoadedRegistrySnapshot::from_packages_for_validation(
+                    packages,
+                    ee_instances,
+                    &mut self.formation_hash_cache,
+                ),
+            );
+            self.cached_base = Some(CachedCandidateBase {
+                snapshot,
+                base_issues,
+                available_packages,
+            });
+        }
+
+        let base = self.cached_base.as_ref().unwrap();
+        let snapshot = Arc::clone(&base.snapshot);
+        let mut issues = base.base_issues.clone();
+        let available_packages = base.available_packages.clone();
+
+        let changed_subject = changed.map(|path| {
+            let parts = path.components().collect::<Vec<_>>();
+            if parts[0].as_os_str() == "registry" {
+                format!(
+                    "{}/{}",
+                    parts[1].as_os_str().to_string_lossy(),
+                    parts[2].as_os_str().to_string_lossy()
+                )
+            } else {
+                format!(
+                    "{}/{}",
+                    parts[0]
+                        .as_os_str()
+                        .to_string_lossy()
+                        .trim_end_matches('s'),
+                    path.file_stem().unwrap_or_default().to_string_lossy()
+                )
+            }
+        });
+        let records = self
+            .records
+            .iter()
+            .filter(|(subject, _)| {
+                changed_subject.as_ref().is_none_or(|changed| {
+                    self.snapshot_failed
+                        || self
+                            .run_issues
+                            .iter()
+                            .any(|issue| &issue.subject == *subject)
+                        || self
+                            .dependencies
+                            .get(*subject)
+                            .is_none_or(|inputs| inputs.contains(changed))
+                })
+            })
+            .map(|(_, record)| record.clone())
+            .collect::<Vec<_>>();
+        let affected = records
+            .iter()
+            .map(|record| format!("run/{}", record.id))
+            .collect::<BTreeSet<_>>();
+        let ee_entry_paths = self
+            .ee_entries
+            .iter()
+            .map(|(id, (path, _))| (id.clone(), path.clone()))
+            .collect::<Vec<_>>();
+        let mut available_ee = BTreeSet::new();
+        let contract_result = match snapshot.as_ref() {
+            Ok(snap) => crate::spine_root::validate_registry_run_contracts_with_verifiers(
+                snap,
+                &ee_entry_paths,
+                &records,
+                |verifier| self.pin_verifier_in_memory(verifier),
+            ),
+            Err(reason) => Err(reason.clone()),
+        };
+        match contract_result {
+            Ok((faults, dependencies, ee)) => {
+                self.snapshot_failed = false;
+                available_ee = ee;
+                self.run_issues.retain(|issue| {
+                    issue.subject.starts_with("run/") && !affected.contains(&issue.subject)
+                });
+                self.run_issues.extend(faults);
+                self.dependencies.extend(dependencies);
+            }
+            Err(reason) => {
+                self.snapshot_failed = true;
+                issues.push(RegistryValidationIssue {
+                    subject: "snapshot".into(),
+                    checkpoint: None,
+                    reason,
+                });
+            }
+        }
+        issues.extend(self.record_issues.values().cloned());
+        issues.extend(self.run_issues.iter().cloned());
+        issues.sort();
+        Ok((
+            RegistryValidationStage {
+                after_write,
+                issues,
+                available: available_packages.into_iter().chain(available_ee).collect(),
+            },
+            snapshot,
+        ))
+    }
+}
+
+fn validate_prefixes(
+    roots: &RegistryValidationRoots,
+    writes: &[RegistryCandidateWrite],
+    incremental: bool,
+    mut inspect: impl FnMut(usize, &RegistryCandidateStage<'_>) -> Result<(), String>,
+) -> Result<RegistryCandidateValidation, String> {
+    verify_write_preimages(roots, writes)?;
+    let mut view = CandidateView::new(roots)?;
+    let (stage, snapshot) = view.inspect(0, None)?;
+    let mut stages = vec![stage];
+    let prospective = RegistryValidationRoots {
+        registry_root:view.root.join("registry"), ee_instances_root:view.root.join("ee"), run_records_root:view.root.join("runs"),
+    };
+    inspect(0, &RegistryCandidateStage { roots: &prospective, snapshot: &snapshot })?;
+    for (index, write) in writes.iter().enumerate() {
+        let path = view.root.join(roots.relative_target(&write.path)?);
+        view.materialize_parent(&path)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                std::fs::remove_file(&path).map_err(|error| error.to_string())?
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        std::fs::write(&path, &write.content).map_err(|error| error.to_string())?;
+        let relative = roots.relative_target(&write.path)?;
+        if relative.starts_with("runs") {
+            view.refresh_run_record(&path)?;
+        }
+        let (stage, snapshot) = view.inspect(index + 1, incremental.then_some(relative.as_path()))?;
+        stages.push(stage);
+        inspect(index + 1, &RegistryCandidateStage { roots: &prospective, snapshot: &snapshot })?;
+    }
+    finish_candidate_validation(roots, writes, stages, &view.dependencies)
 }
 
 struct CandidateView {
@@ -1278,6 +2806,7 @@ fn retained_link(source: &Path, target: &Path) -> Result<(), String> {
 
 fn load_kind<T: Descriptor>(
     registry_root: &Path,
+    root_dir: Option<&octopus_file_storage::regular::RootDir>,
     kind: RegistryNodeKind,
     optional_root: bool,
 ) -> Result<KindLoad<T>, String> {
@@ -1328,7 +2857,7 @@ fn load_kind<T: Descriptor>(
         let Some(folder) = dir.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        match read_descriptor::<T>(registry_root, folder) {
+        match read_descriptor::<T>(registry_root, root_dir, folder) {
             Ok(descriptor) => loaded.push((DescriptorName::new(format!("{}/{folder}", T::KIND)), descriptor)),
             Err(reason) => { unavailable.insert(RegistryNode::new(kind, folder), reason); }
         }
@@ -1339,24 +2868,81 @@ fn load_kind<T: Descriptor>(
     })
 }
 
-fn read_descriptor<T: Descriptor>(registry_root: &Path, folder: &str) -> Result<T, String> {
-    let relative = Path::new(T::KIND)
-        .join(folder)
-        .join(format!("{}.json", T::KIND));
-    let path = registry_root.join(&relative);
-    let bytes = octopus_file_storage::regular::read_under(registry_root, &relative)
-        .map_err(|error| format!("descriptor '{}' cannot be read: {error}", path.display()))?;
-    let descriptor = octopus_descriptors::parse_strict::<T>(&bytes)
+fn parse_descriptor_bytes<T: Descriptor>(path: &Path, folder: &str, bytes: &[u8]) -> Result<T, String> {
+    let descriptor = octopus_descriptors::parse_strict::<T>(bytes)
         .map_err(|error| format!("descriptor '{}' is invalid: {error}", path.display()))?;
     if let Some(declared) = descriptor.declared_name() {
         if declared != folder {
-            return Err(format!("descriptor '{}' declares '{}' instead of folder id '{}'", path.display(), declared, folder));
+            return Err(format!(
+                "descriptor '{}' declares '{}' instead of folder id '{}'",
+                path.display(),
+                declared,
+                folder
+            ));
         }
     }
     Ok(descriptor)
 }
 
+fn read_descriptor<T: Descriptor>(
+    registry_root: &Path,
+    root_dir: Option<&octopus_file_storage::regular::RootDir>,
+    folder: &str,
+) -> Result<T, String> {
+    let relative = Path::new(T::KIND)
+        .join(folder)
+        .join(format!("{}.json", T::KIND));
+    let path = registry_root.join(&relative);
+    let bytes = match root_dir {
+        Some(dir) => dir.read(&relative),
+        None => octopus_file_storage::regular::read_under(registry_root, &relative),
+    }
+        .map_err(|error| format!("descriptor '{}' cannot be read: {error}", path.display()))?;
+    parse_descriptor_bytes::<T>(&path, folder, &bytes)
+}
+
 impl<T: Descriptor> KindLoad<T> {
+    fn upsert_loaded(&mut self, kind: RegistryNodeKind, folder: &str, value: T) {
+        let node = RegistryNode::new(kind, folder);
+        let name = DescriptorName::new(format!("{}/{folder}", T::KIND));
+        self.unavailable.remove(&node);
+        match self.loaded.binary_search_by(|(n, _)| n.as_str().cmp(name.as_str())) {
+            Ok(i) => self.loaded[i] = (name, value),
+            Err(i) => self.loaded.insert(i, (name, value)),
+        }
+    }
+
+    fn mark_unavailable(&mut self, kind: RegistryNodeKind, folder: &str, reason: String) {
+        let node = RegistryNode::new(kind, folder);
+        let name = DescriptorName::new(format!("{}/{folder}", T::KIND));
+        if let Ok(i) = self.loaded.binary_search_by(|(n, _)| n.as_str().cmp(name.as_str())) {
+            self.loaded.remove(i);
+        }
+        self.unavailable.insert(node, reason);
+    }
+
+    fn ensure_folder_known(&mut self, registry_root: &Path, kind: RegistryNodeKind, folder: &str) {
+        let node = RegistryNode::new(kind, folder);
+        let name = DescriptorName::new(format!("{}/{folder}", T::KIND));
+        if self.unavailable.contains_key(&node)
+            || self
+                .loaded
+                .binary_search_by(|(n, _)| n.as_str().cmp(name.as_str()))
+                .is_ok()
+        {
+            return;
+        }
+        let path = registry_root
+            .join(T::KIND)
+            .join(folder)
+            .join(format!("{}.json", T::KIND));
+        let err = not_found_io_error();
+        self.unavailable.insert(
+            node,
+            format!("descriptor '{}' cannot be read: {err}", path.display()),
+        );
+    }
+
     fn refresh(&mut self, registry_root: &Path, kind: RegistryNodeKind, folder: &str) {
         let node = RegistryNode::new(kind, folder);
         let name = DescriptorName::new(format!("{}/{folder}", T::KIND));
@@ -1367,14 +2953,37 @@ impl<T: Descriptor> KindLoad<T> {
         };
         let dir = registry_root.join(T::KIND).join(folder);
         if matches!(dir.try_exists(), Ok(false)) { return; }
-        match read_descriptor::<T>(registry_root, folder) {
+        match read_descriptor::<T>(registry_root, None, folder) {
             Ok(value) => self.loaded.insert(index, (name, value)),
             Err(reason) => { self.unavailable.insert(node, reason); }
         }
     }
 }
 
-fn load_artifacts(registry_root: &Path, graph: &mut RegistryReferenceGraph) -> Result<(), String> {
+fn parse_artifact_bytes(
+    path: &Path,
+    id: &str,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, DescriptorHash), String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("artifact descriptor '{}' is malformed: {error}", path.display()))?;
+    if value.get("id").and_then(serde_json::Value::as_str) != Some(id) {
+        return Err(format!(
+            "artifact descriptor '{}' does not declare folder id '{}'",
+            path.display(),
+            id
+        ));
+    }
+    let canonical = octopus_descriptors::canonical_bytes(&value);
+    let hash = DescriptorHash::of_bytes(&canonical);
+    Ok((canonical, hash))
+}
+
+fn load_artifacts(
+    registry_root: &Path,
+    root_dir: Option<&octopus_file_storage::regular::RootDir>,
+    graph: &mut RegistryReferenceGraph,
+) -> Result<(), String> {
     let root = registry_root.join("artifact");
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -1409,7 +3018,10 @@ fn load_artifacts(registry_root: &Path, graph: &mut RegistryReferenceGraph) -> R
         let node = RegistryNode::artifact(&id);
         let relative = Path::new("artifact").join(&id).join("artifact.json");
         let path = registry_root.join(&relative);
-        let bytes = match octopus_file_storage::regular::read_under(registry_root, &relative) {
+        let bytes = match match root_dir {
+            Some(dir) => dir.read(&relative),
+            None => octopus_file_storage::regular::read_under(registry_root, &relative),
+        } {
             Ok(bytes) => bytes,
             Err(error) => {
                 graph.refuse(
@@ -1422,32 +3034,13 @@ fn load_artifacts(registry_root: &Path, graph: &mut RegistryReferenceGraph) -> R
                 continue;
             }
         };
-        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
+        let (bytes, hash) = match parse_artifact_bytes(&path, &id, &bytes) {
+            Ok(parsed) => parsed,
             Err(error) => {
-                graph.refuse(
-                    node,
-                    format!(
-                        "artifact descriptor '{}' is malformed: {error}",
-                        path.display()
-                    ),
-                );
+                graph.refuse(node, error);
                 continue;
             }
         };
-        if value.get("id").and_then(serde_json::Value::as_str) != Some(id.as_str()) {
-            graph.refuse(
-                node,
-                format!(
-                    "artifact descriptor '{}' does not declare folder id '{}'",
-                    path.display(),
-                    id
-                ),
-            );
-            continue;
-        }
-        let bytes = octopus_descriptors::canonical_bytes(&value);
-        let hash = DescriptorHash::of_bytes(&bytes);
         graph.artifact_descriptor_bytes.insert(ArtifactId::new(&id), bytes);
         graph.register(node);
         graph
@@ -1704,6 +3297,7 @@ fn refuse_cross_package_mismatches(
 
 fn load_activation_references(
     registry_root: &Path,
+    root_dir: Option<&octopus_file_storage::regular::RootDir>,
     interfaces: &[(DescriptorName, InterfaceDescriptor)],
     graph: &mut RegistryReferenceGraph,
 ) -> Result<Vec<ActivationReferenceSet>, String> {
@@ -1718,10 +3312,17 @@ fn load_activation_references(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             _ => {}
         }
-        let loaded = match octopus_interface_projection::load_interface_activation_file_for_interface(
-            registry_root,
-            &interface.id,
-        ) {
+        let loaded = match match root_dir {
+            Some(dir) => octopus_interface_projection::load_interface_activation_file_for_interface_under(
+                registry_root,
+                dir,
+                &interface.id,
+            ),
+            None => octopus_interface_projection::load_interface_activation_file_for_interface(
+                registry_root,
+                &interface.id,
+            ),
+        } {
             Ok(loaded) => loaded,
             Err(error) => {
                 graph.refuse(
@@ -2630,5 +4231,255 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p52c_in_memory_matches_disk_candidate_validation() {
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_base = temp.path().join("real");
+        let alias_base = temp.path().join("alias");
+        std::fs::create_dir_all(&real_base).unwrap();
+        symlink(&real_base, &alias_base).unwrap();
+
+        let roots = RegistryValidationRoots {
+            registry_root: alias_base.join("registry"),
+            ee_instances_root: alias_base.join("ee"),
+            run_records_root: alias_base.join("runs"),
+        };
+        for kind in [
+            "interface",
+            "tool",
+            "worker_environment_kind",
+            "ee_template",
+            "mark",
+            "verifier",
+            "artifact",
+        ] {
+            std::fs::create_dir_all(real_base.join("registry").join(kind)).unwrap();
+        }
+        std::fs::create_dir_all(real_base.join("ee")).unwrap();
+        std::fs::create_dir_all(real_base.join("runs")).unwrap();
+
+        write(
+            &real_base.join("registry/interface/world_present/interface.json"),
+            r#"{"id":"world_present","interface_type":"world","role":"probe","direction":"outbound","source_names":["p"],"interface_driver_ref":"probe_reader"}"#,
+        );
+        write(
+            &real_base.join("registry/interface/world_present/life.json"),
+            r#"{"schema_version":1,"enabled":true,"command":["true"]}"#,
+        );
+        write(
+            &real_base.join("registry/interface/system_worker_base/interface.json"),
+            r#"{"id":"system_worker_base","interface_type":"system","role":"worker","direction":"bidirectional","source_names":["base"]}"#,
+        );
+        write(
+            &real_base.join("registry/interface/system_worker_base/policy.json"),
+            r#"{"id":"system_worker_base","ceiling":{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":["ok_mark"],"hard_blocked_tools":[]},"role_artifacts":[]}"#,
+        );
+        write(
+            &real_base.join("registry/mark/ok_mark/mark.json"),
+            r#"{"id":"ok_mark","package":"ok_mark","class":"success"}"#,
+        );
+        write(
+            &real_base.join("registry/verifier/v_ok/verifier.json"),
+            r#"{"id":"v_ok","package":"v_ok","script":"check.sh","authority":{"read_root_slots":[],"write_root_slots":[],"executable_root_slots":[],"read_paths":[],"write_paths":[],"executable_paths":[],"executable_commands":["/bin/sh"],"read_executable_relative_paths":[],"read_env_paths":[],"write_env_paths":[],"executable_env_paths":[],"allow_network":false,"allow_local_ipc":false}}"#,
+        );
+        write(&real_base.join("registry/verifier/v_ok/check.sh"), "#!/bin/sh\nexit 0\n");
+        write(
+            &real_base.join("registry/ee_template/existence/ee_template.json"),
+            r#"{"id":"existence","goal_class":"existence","bootstrap_root":true,"allowed_child_ee_templates":["existence"]}"#,
+        );
+        write(
+            &real_base.join("ee/ee_existence.json"),
+            r#"{"ee_id":"ee_existence","template_name":"existence","parent_ee_id":null,"goal":"existence"}"#,
+        );
+        let run_base_json = json!({
+            "id": "run_base",
+            "ee": "ee_existence",
+            "worker": "system_worker_base",
+            "trace": "trace",
+            "status": "idle",
+            "interface_state": {},
+            "checkpoints": [{
+                "id": "cp_verified",
+                "run": "run_base",
+                "trace": "trace",
+                "epoch": 0,
+                "interface_binding": octopus_runtime::AuthoredInterfaceBinding::all("world_present".into()),
+                "required_verified_artifacts": [{
+                    "artifact_label": "probe.out",
+                    "verifier": "v_ok",
+                    "mark": "ok_mark",
+                    "params": {}
+                }]
+            }],
+            "active_checkpoints": ["cp_verified"]
+        })
+        .to_string();
+        write(&real_base.join("runs/run_base.json"), &run_base_json);
+        let run_base_rec =
+            octopus_run_record::RunRecord::from_bytes(run_base_json.as_bytes()).unwrap();
+        let cp_verified = octopus_descriptors::CheckpointId::new("cp_verified");
+
+        let run_new_json = json!({
+            "id": "run_new",
+            "ee": "ee_child",
+            "worker": "system_worker_new",
+            "trace": "trace",
+            "status": "idle",
+            "interface_state": {},
+            "checkpoints": [{
+                "id": "cp_v_new",
+                "run": "run_new",
+                "trace": "trace",
+                "epoch": 0,
+                "interface_binding": octopus_runtime::AuthoredInterfaceBinding::all("world_present".into()),
+                "required_verified_artifacts": [{
+                    "artifact_label": "probe.out",
+                    "verifier": "v_new",
+                    "mark": "ok_mark",
+                    "params": {}
+                }]
+            }],
+            "active_checkpoints": ["cp_v_new"]
+        })
+        .to_string();
+        let run_new_rec =
+            octopus_run_record::RunRecord::from_bytes(run_new_json.as_bytes()).unwrap();
+        let cp_v_new = octopus_descriptors::CheckpointId::new("cp_v_new");
+
+        let run_both = |writes: &[RegistryCandidateWrite],
+                        checks: &[(&octopus_run_record::RunRecord, &octopus_descriptors::CheckpointId)]| {
+            let mut disk_grants = Vec::new();
+            let disk_res = validate_registry_candidate_with_inspector(&roots, writes, |_idx, stage| {
+                let mut stage_grants = Vec::new();
+                for (rec, cp) in checks {
+                    stage_grants.push(
+                        stage
+                            .run_grant(rec, cp)
+                            .map(|g| serde_json::to_value(g).unwrap()),
+                    );
+                }
+                disk_grants.push(stage_grants);
+                Ok(())
+            });
+            let mut mem_grants = Vec::new();
+            let mem_res =
+                validate_registry_candidate_with_stage_inspector(&roots, writes, |_idx, stage| {
+                    let mut stage_grants = Vec::new();
+                    for (rec, cp) in checks {
+                        stage_grants.push(
+                            stage
+                                .run_grant(rec, cp)
+                                .map(|g| serde_json::to_value(g).unwrap()),
+                        );
+                    }
+                    mem_grants.push(stage_grants);
+                    Ok(())
+                });
+            (disk_res, disk_grants, mem_res, mem_grants)
+        };
+
+        // 1. Multi-stage valid writes: interface + policy + artifact + verifier + EE + new run
+        let multi_writes = vec![
+            RegistryCandidateWrite {
+                path: roots.registry_root.join("artifact/art_new/artifact.json"),
+                content: r#"{"label":"context.reference","id":"art_new","description":"new artifact","text":"hello"}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.registry_root.join("verifier/v_new/run.sh"),
+                content: "#!/bin/sh\nexit 0\n".into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.registry_root.join("verifier/v_new/verifier.json"),
+                content: r#"{"id":"v_new","package":"v_new","script":"run.sh","authority":{"read_root_slots":[],"write_root_slots":[],"executable_root_slots":[],"read_paths":[],"write_paths":[],"executable_paths":[],"executable_commands":["/bin/sh"],"read_executable_relative_paths":[],"read_env_paths":[],"write_env_paths":[],"executable_env_paths":[],"allow_network":false,"allow_local_ipc":false}}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.registry_root.join("interface/system_worker_new/interface.json"),
+                content: r#"{"id":"system_worker_new","interface_type":"system","role":"worker","direction":"bidirectional","source_names":["new"]}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.registry_root.join("interface/system_worker_new/policy.json"),
+                content: r#"{"id":"system_worker_new","ceiling":{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":["ok_mark"],"hard_blocked_tools":[]},"role_artifacts":[]}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.ee_instances_root.join("ee_child.json"),
+                content: r#"{"ee_id":"ee_child","template_name":"existence","parent_ee_id":"ee_existence","goal":"child"}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: roots.run_records_root.join("run_new.json"),
+                content: run_new_json.clone(),
+                expected_before_hash: None,
+            },
+        ];
+        let (disk_res, disk_grants, mem_res, mem_grants) =
+            run_both(&multi_writes, &[(&run_base_rec, &cp_verified), (&run_new_rec, &cp_v_new)]);
+        assert_eq!(
+            serde_json::to_value(&disk_res).unwrap(),
+            serde_json::to_value(&mem_res).unwrap(),
+            "multi-stage validation mismatch"
+        );
+        assert_eq!(disk_grants, mem_grants, "multi-stage grants mismatch");
+        assert!(
+            mem_res.as_ref().unwrap().safe_to_apply,
+            "regressions: {:?}",
+            mem_res.as_ref().unwrap().regressions
+        );
+
+        // 2. Broken policy write must produce identical refusal/regression
+        let broken = vec![RegistryCandidateWrite {
+            path: roots.registry_root.join("interface/system_worker_base/policy.json"),
+            content: "{".into(),
+            expected_before_hash: Some(
+                octopus_ledger::ContentHash::of_bytes(
+                    &std::fs::read(real_base.join("registry/interface/system_worker_base/policy.json"))
+                        .unwrap(),
+                )
+                .to_hex(),
+            ),
+        }];
+        let (disk_res, disk_grants, mem_res, mem_grants) =
+            run_both(&broken, &[(&run_base_rec, &cp_verified)]);
+        assert_eq!(
+            serde_json::to_value(&disk_res).unwrap(),
+            serde_json::to_value(&mem_res).unwrap(),
+            "broken policy validation mismatch"
+        );
+        assert_eq!(disk_grants, mem_grants, "broken policy grants mismatch");
+        assert!(!mem_res.as_ref().unwrap().safe_to_apply);
+
+        // 3. Preimage mismatch must be refused identically
+        let bad_preimage = vec![RegistryCandidateWrite {
+            path: roots.registry_root.join("interface/system_worker_base/policy.json"),
+            content: "{}".into(),
+            expected_before_hash: Some("0".repeat(64)),
+        }];
+        let (disk_res, _, mem_res, _) = run_both(&bad_preimage, &[(&run_base_rec, &cp_verified)]);
+        assert_eq!(
+            serde_json::to_value(&disk_res).unwrap(),
+            serde_json::to_value(&mem_res).unwrap(),
+            "preimage mismatch must match"
+        );
+        assert!(mem_res.is_err());
+
+        // 4. Symlink under root must be rejected by both
+        let external = temp.path().join("outside.json");
+        write(&external, r#"{"id":"x"}"#);
+        let link_path = real_base.join("registry/interface/world_present/extra.json");
+        symlink(&external, &link_path).unwrap();
+        let (disk_res, _, mem_res, _) = run_both(&[], &[(&run_base_rec, &cp_verified)]);
+        assert!(disk_res.is_err(), "disk must reject symlink under root");
+        assert!(mem_res.is_err(), "in-memory must reject symlink under root");
+        std::fs::remove_file(&link_path).unwrap();
     }
 }

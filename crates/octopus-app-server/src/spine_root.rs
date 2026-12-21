@@ -64,7 +64,7 @@ pub(crate) struct LoadedRegistrySnapshot {
     source_file_hashes: Arc<BTreeMap<PathBuf, ContentHash>>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EePolicyProjection {
     pub allowed_interfaces: Vec<String>,
     pub allowed_tools: Vec<String>,
@@ -74,7 +74,7 @@ pub struct EePolicyProjection {
     pub hard_blocked_tools: Vec<String>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EePolicyProjectionRow {
     pub ee_id: String,
     pub effective_policy: EePolicyProjection,
@@ -82,13 +82,13 @@ pub struct EePolicyProjectionRow {
     pub workers: Vec<EeWorkerInterfacePolicyProjection>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EeWorkerInterfacePolicyProjection {
     pub worker_interface_id: String,
     pub interface_policy: InterfacePolicyGrant,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EePolicyProjectionSnapshot {
     pub environments: Vec<EePolicyProjectionRow>,
     pub issues: Vec<String>,
@@ -101,14 +101,150 @@ struct RegistryDescriptorFingerprint {
 }
 
 #[derive(Default)]
-struct RegistryFileCache(BTreeMap<PathBuf, RegistryFileObservation>);
+struct RegistryFileCache {
+    files: BTreeMap<PathBuf, RegistryFileObservation>,
+    #[cfg(target_os = "linux")]
+    watch: Option<octopus_file_storage::dir_watch::PersistentDirWatch>,
+}
 
 impl RegistryFileCache {
     fn content_hashes(&self) -> BTreeMap<PathBuf, ContentHash> {
-        self.0
+        self.files
             .iter()
             .map(|(path, observation)| (path.clone(), observation.content_hash))
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reset_all(&mut self) {
+        self.files.clear();
+        self.watch = None;
+    }
+
+    fn arm_watch(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = self.watch.as_mut() {
+            watch.arm();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn begin_watch_walk(&mut self, registry_root: &Path, ee_instances_dir: &Path) {
+        use octopus_file_storage::dir_watch::{DrainOutcome, PersistentDirWatch};
+        if let Some(watch) = self.watch.as_mut() {
+            match watch.drain() {
+                DrainOutcome::Clean => {}
+                DrainOutcome::FileChanges(paths) => {
+                    for path in paths {
+                        self.files.remove(&path);
+                    }
+                }
+                DrainOutcome::ResetRequired => {
+                    self.reset_all();
+                }
+            }
+        }
+        if self.watch.is_none() {
+            self.watch = PersistentDirWatch::new().ok();
+        }
+        if let Some(watch) = self.watch.as_mut() {
+            if watch.begin_walk(&[registry_root, ee_instances_dir]).is_err() {
+                self.watch = None;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn begin_watch_walk(&mut self, _registry_root: &Path, _ee_instances_dir: &Path) {}
+
+    #[cfg(target_os = "linux")]
+    fn finish_watch_walk(&mut self) {
+        if let Some(watch) = self.watch.as_mut() {
+            if watch.finish_walk().is_err() {
+                self.watch = None;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn finish_watch_walk(&mut self) {}
+
+    #[cfg(target_os = "linux")]
+    fn fast_clean(&mut self) -> bool {
+        use octopus_file_storage::dir_watch::DrainOutcome;
+        let Some(watch) = self.watch.as_mut() else {
+            return false;
+        };
+        if !watch.is_armed() {
+            return false;
+        }
+        match watch.drain() {
+            DrainOutcome::Clean => {}
+            DrainOutcome::FileChanges(paths) => {
+                watch.disarm();
+                for path in paths {
+                    self.files.remove(&path);
+                }
+                return false;
+            }
+            DrainOutcome::ResetRequired => {
+                self.reset_all();
+                return false;
+            }
+        }
+        if !watch.verify_roots() {
+            self.reset_all();
+            return false;
+        }
+        let now = std::time::SystemTime::now();
+        let mut dirty_path: Option<PathBuf> = None;
+        let mut unsettled = false;
+        for (path, obs) in &self.files {
+            if !obs.settled || !obs.stamp.is_settled(now) {
+                unsettled = true;
+                break;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(meta)
+                    if meta.is_file()
+                        && octopus_file_storage::metadata::FileStamp::of(&meta) == obs.stamp => {}
+                _ => {
+                    dirty_path = Some(path.clone());
+                    break;
+                }
+            }
+        }
+        if unsettled || dirty_path.is_some() {
+            if let Some(watch) = self.watch.as_mut() {
+                watch.disarm();
+            }
+            if let Some(path) = dirty_path {
+                self.files.remove(&path);
+            }
+            return false;
+        }
+        let Some(watch) = self.watch.as_mut() else {
+            return false;
+        };
+        match watch.drain() {
+            DrainOutcome::Clean => true,
+            DrainOutcome::FileChanges(paths) => {
+                watch.disarm();
+                for path in paths {
+                    self.files.remove(&path);
+                }
+                false
+            }
+            DrainOutcome::ResetRequired => {
+                self.reset_all();
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn fast_clean(&mut self) -> bool {
+        false
     }
 }
 
@@ -137,29 +273,70 @@ impl From<String> for RegistrySnapshotError {
 
 type RegistryRead = Result<Option<()>, RegistrySnapshotError>;
 
+enum RegistryReadReply {
+    Async(tokio::sync::oneshot::Sender<RegistryRead>),
+    Blocking(std::sync::mpsc::SyncSender<RegistryRead>),
+}
+
+impl RegistryReadReply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Async(tx) => tx.is_closed(),
+            Self::Blocking(_) => false,
+        }
+    }
+
+    fn send(self, result: RegistryRead) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Blocking(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
 /// Registry snapshots are serial observations. Keep their temporary allocation
 /// arena on one blocking thread rather than retaining one per executor thread.
-struct RegistryReader(tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<RegistryRead>>);
+struct RegistryReader(Mutex<std::sync::mpsc::Sender<RegistryReadReply>>);
 
 impl RegistryReader {
     fn new(mut read: impl FnMut() -> RegistryRead + Send + 'static) -> std::io::Result<Self> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<RegistryRead>>(1);
+        let (tx, rx) = std::sync::mpsc::channel::<RegistryReadReply>();
         std::thread::Builder::new().name("registry-reader".into()).spawn(move || {
-            while let Some(reply) = rx.blocking_recv() {
+            while let Ok(reply) = rx.recv() {
                 if !reply.is_closed() {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut read))
                         .unwrap_or_else(|_| Err(RegistrySnapshotError::Invalid("registry read panicked".into())));
-                    let _ = reply.send(result);
+                    reply.send(result);
                 }
             }
         })?;
-        Ok(Self(tx))
+        Ok(Self(Mutex::new(tx)))
+    }
+
+    fn enqueue(&self, reply: RegistryReadReply) -> Result<(), RegistrySnapshotError> {
+        let tx = self
+            .0
+            .lock()
+            .map_err(|_| RegistrySnapshotError::Invalid("registry reader lock poisoned".into()))?;
+        tx.send(reply)
+            .map_err(|_| RegistrySnapshotError::Invalid("registry reader closed".into()))
     }
 
     async fn observe(&self) -> RegistryRead {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.0.send(tx).await.map_err(|_| RegistrySnapshotError::Invalid("registry reader closed".into()))?;
+        self.enqueue(RegistryReadReply::Async(tx))?;
         rx.await.map_err(|_| RegistrySnapshotError::Invalid("registry reader lost its observation".into()))?
+    }
+
+    fn observe_blocking(&self) -> RegistryRead {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.enqueue(RegistryReadReply::Blocking(tx))?;
+        rx.recv()
+            .map_err(|_| RegistrySnapshotError::Invalid("registry reader lost its observation".into()))?
     }
 }
 
@@ -270,7 +447,7 @@ pub(super) fn checked_type(entry: &std::fs::DirEntry) -> std::io::Result<std::fs
     Ok(kind)
 }
 
-pub(super) fn check_directory(path: &Path) -> std::io::Result<()> {
+fn check_directory_exists(path: &Path) -> std::io::Result<bool> {
     let clean: PathBuf = path.components().collect();
     match std::fs::symlink_metadata(&clean) {
         Ok(meta) if meta.is_dir() => {
@@ -281,19 +458,34 @@ pub(super) fn check_directory(path: &Path) -> std::io::Result<()> {
                     return Err(std::io::Error::other(format!("reparse point '{}'", path.display())));
                 }
             }
-            Ok(())
+            Ok(true)
         }
         Ok(_) => Err(std::io::Error::other(format!("expected directory at '{}'", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e)
     }
 }
 
+pub(super) fn check_directory(path: &Path) -> std::io::Result<()> {
+    check_directory_exists(path).map(|_| ())
+}
+
 pub(super) fn walk_registry(registry_root: &Path, mut fold_file: impl FnMut(PathBuf) -> std::io::Result<()>) -> std::io::Result<()> {
+    walk_registry_with_dir(registry_root, |_| {}, &mut fold_file)
+}
+
+fn walk_registry_with_dir(
+    registry_root: &Path,
+    mut on_dir: impl FnMut(&Path),
+    mut fold_file: impl FnMut(PathBuf) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     check_directory(registry_root)?;
     for kind in REGISTRY_DESCRIPTOR_KINDS {
         let kind_root = registry_root.join(kind);
-        check_directory(&kind_root)?;
+        if !check_directory_exists(&kind_root)? {
+            continue;
+        }
+        on_dir(&kind_root);
         let packages = match std::fs::read_dir(&kind_root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -307,7 +499,9 @@ pub(super) fn walk_registry(registry_root: &Path, mut fold_file: impl FnMut(Path
             if !checked_type(&package)?.is_dir() {
                 continue;
             }
-            for file in std::fs::read_dir(package.path())? {
+            let package_path = package.path();
+            on_dir(&package_path);
+            for file in std::fs::read_dir(&package_path)? {
                 let file = file?;
                 if checked_type(&file)?.is_file() {
                     fold_file(file.path())?;
@@ -331,7 +525,14 @@ fn registry_descriptor_fingerprint(
     use std::hash::{Hash, Hasher};
     let mut file_count: u64 = 0;
     let mut digest: u128 = 0;
-    let mut fold_file = |root: &Path, path: PathBuf| -> std::io::Result<()> {
+    files.begin_watch_walk(registry_root, ee_instances_dir);
+    let fold_file = |file_map: &mut BTreeMap<PathBuf, RegistryFileObservation>,
+                     file_count: &mut u64,
+                     digest: &mut u128,
+                     root: &Path,
+                     root_dir: Option<&octopus_file_storage::regular::RootDir>,
+                     path: PathBuf|
+     -> std::io::Result<()> {
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             return Ok(());
         }
@@ -354,16 +555,17 @@ fn registry_descriptor_fingerprint(
         #[cfg(windows)]
         stamp.hash(&mut hasher);
         let settled = stamp.is_settled(observed_before_read);
-        let content = if let Some(cached) = files.0.get_mut(&path)
+        let content = if let Some(cached) = file_map.get_mut(&path)
             .filter(|cached| cached.stamp == stamp && cached.settled && settled)
         {
             cached.observed = true;
             cached.content_hash
         } else {
             #[cfg(unix)]
-            let content_hash = ContentHash::of_bytes(
-                &octopus_file_storage::regular::read_under(root, relative)?,
-            );
+            let content_hash = ContentHash::of_bytes(&match root_dir {
+                Some(dir) => dir.read(relative)?,
+                None => octopus_file_storage::regular::read_under(root, relative)?,
+            });
             #[cfg(windows)]
             let content_hash = {
                 use std::io::Read;
@@ -371,7 +573,7 @@ fn registry_descriptor_fingerprint(
                 file.read_to_end(&mut bytes)?;
                 ContentHash::of_bytes(&bytes)
             };
-            files.0.insert(path.clone(), RegistryFileObservation {
+            file_map.insert(path.clone(), RegistryFileObservation {
                 stamp, settled, content_hash, observed: true,
             });
             content_hash
@@ -387,36 +589,106 @@ fn registry_descriptor_fingerprint(
             metadata.ctime().hash(&mut hasher);
             metadata.ctime_nsec().hash(&mut hasher);
         }
-        digest = digest.wrapping_add((hasher.finish() as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        file_count += 1;
+        *digest = digest.wrapping_add((hasher.finish() as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        *file_count += 1;
         Ok(())
     };
-    walk_registry(registry_root, |path| fold_file(registry_root, path))?;
-    check_directory(ee_instances_dir)?;
+    {
+        let registry_root_dir = if check_directory_exists(registry_root)? {
+            Some(octopus_file_storage::regular::RootDir::open(registry_root)?)
+        } else {
+            None
+        };
+        let file_map = &mut files.files;
+        #[cfg(target_os = "linux")]
+        let watch = &mut files.watch;
+        walk_registry_with_dir(
+            registry_root,
+            |dir| {
+                #[cfg(target_os = "linux")]
+                if let Some(w) = watch.as_mut() {
+                    if w.sync_dir(dir).is_err() {
+                        *watch = None;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = dir;
+            },
+            |path| {
+                fold_file(
+                    file_map,
+                    &mut file_count,
+                    &mut digest,
+                    registry_root,
+                    registry_root_dir.as_ref(),
+                    path,
+                )
+            },
+        )?;
+    }
+    let ee_root_dir = if check_directory_exists(ee_instances_dir)? {
+        Some(octopus_file_storage::regular::RootDir::open(ee_instances_dir)?)
+    } else {
+        None
+    };
     match std::fs::read_dir(ee_instances_dir) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
                 if checked_type(&entry)?.is_file() {
-                    fold_file(ee_instances_dir, entry.path())?;
+                    fold_file(
+                        &mut files.files,
+                        &mut file_count,
+                        &mut digest,
+                        ee_instances_dir,
+                        ee_root_dir.as_ref(),
+                        entry.path(),
+                    )?;
                 }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    files.0.retain(|_, entry| std::mem::take(&mut entry.observed));
+    files.files.retain(|_, entry| std::mem::take(&mut entry.observed));
+    files.finish_watch_walk();
     Ok(RegistryDescriptorFingerprint { file_count, digest })
 }
 
 #[derive(Default)]
-struct PersistedEeInstances {
-    valid: Vec<EeInstance>,
-    issues: Vec<String>,
+pub(crate) struct PersistedEeInstances {
+    pub(crate) valid: Vec<EeInstance>,
+    pub(crate) issues: Vec<String>,
+}
+
+pub(crate) fn parse_persisted_ee_instance(
+    path: &Path,
+    stem: &str,
+    bytes: &[u8],
+) -> Result<EeInstance, String> {
+    if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') {
+        return Err(format!("EE instance '{}' has an unsafe id", path.display()));
+    }
+    let expected = EeId::new(stem);
+    let instance: EeInstance = serde_json::from_slice(bytes)
+        .map_err(|error| format!("EE instance '{}' is invalid: {error}", path.display()))?;
+    if instance.ee_id != expected {
+        return Err(format!(
+            "EE instance '{}' declares id '{}' instead of filename id '{}'",
+            path.display(),
+            instance.ee_id.as_str(),
+            expected.as_str()
+        ));
+    }
+    Ok(instance)
 }
 
 fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeInstances, String> {
-    check_directory(ee_instances_dir).map_err(|e| e.to_string())?;
+    if !check_directory_exists(ee_instances_dir).map_err(|e| e.to_string())? {
+        return Ok(PersistedEeInstances::default());
+    }
+    let root_dir = octopus_file_storage::regular::RootDir::open(ee_instances_dir)
+        .map_err(|error| format!("EE instance directory '{}' cannot be read: {error}", ee_instances_dir.display()))?;
     let entries = match std::fs::read_dir(ee_instances_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -457,18 +729,8 @@ fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeIns
             ));
             continue;
         };
-        if stem.is_empty() || stem == "." || stem == ".." || stem.contains('/') {
-            loaded
-                .issues
-                .push(format!("EE instance '{}' has an unsafe id", path.display()));
-            continue;
-        }
-        let expected = EeId::new(stem);
         let file_name = entry.file_name();
-        let bytes = match octopus_file_storage::regular::read_under(
-            ee_instances_dir,
-            Path::new(&file_name),
-        ) {
+        let bytes = match root_dir.read(Path::new(&file_name)) {
             Ok(bytes) => bytes,
             Err(error) => {
                 loaded.issues.push(format!(
@@ -478,26 +740,12 @@ fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeIns
                 continue;
             }
         };
-        let instance: EeInstance = match serde_json::from_slice(&bytes) {
-            Ok(instance) => instance,
+        match parse_persisted_ee_instance(&path, stem, &bytes) {
+            Ok(instance) => loaded.valid.push(instance),
             Err(error) => {
-                loaded.issues.push(format!(
-                    "EE instance '{}' is invalid: {error}",
-                    path.display()
-                ));
-                continue;
+                loaded.issues.push(error);
             }
         };
-        if instance.ee_id != expected {
-            loaded.issues.push(format!(
-                "EE instance '{}' declares id '{}' instead of filename id '{}'",
-                path.display(),
-                instance.ee_id.as_str(),
-                expected.as_str()
-            ));
-            continue;
-        }
-        loaded.valid.push(instance);
     }
     Ok(loaded)
 }
@@ -552,12 +800,7 @@ pub(crate) fn validate_registry_run_contracts(
     ),
     String,
 > {
-    let mut issues = Vec::new();
-    let available_ee = snapshot
-        .ee_tree
-        .instances()
-        .map(|(id, _)| format!("ee/{id}"))
-        .collect::<BTreeSet<_>>();
+    let mut ee_entries = Vec::new();
     for entry in std::fs::read_dir(ee_instances_root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let path = entry.path();
@@ -566,7 +809,55 @@ pub(crate) fn validate_registry_run_contracts(
         {
             continue;
         }
-        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let id = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        ee_entries.push((id, path));
+    }
+    validate_registry_run_contracts_with_verifiers(snapshot, &ee_entries, records, |verifier| {
+        let package_dir = registry_root.join("verifier").join(verifier);
+        let descriptor = parse_strict::<VerifierDescriptor>(
+            &std::fs::read(package_dir.join("verifier.json"))
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        pin_verifier_package(&VerifierPackageContext {
+            descriptor,
+            package_dir: Some(package_dir),
+            repository_root: registry_root
+                .parent()
+                .unwrap_or(registry_root)
+                .to_path_buf(),
+            scratch_root: registry_root.to_path_buf(),
+        })
+        .map(|_| ())
+        .map_err(|details| {
+            format!(
+                "required verifier package '{}' is unavailable: {details}",
+                verifier
+            )
+        })
+    })
+}
+
+pub(crate) fn validate_registry_run_contracts_with_verifiers(
+    snapshot: &LoadedRegistrySnapshot,
+    ee_entries: &[(String, PathBuf)],
+    records: &[octopus_run_record::RunRecord],
+    mut pin_verifier: impl FnMut(&str) -> Result<(), String>,
+) -> Result<
+    (
+        Vec<crate::RegistryValidationIssue>,
+        BTreeMap<String, BTreeSet<String>>,
+        BTreeSet<String>,
+    ),
+    String,
+> {
+    let mut issues = Vec::new();
+    let available_ee = snapshot
+        .ee_tree
+        .instances()
+        .map(|(id, _)| format!("ee/{id}"))
+        .collect::<BTreeSet<_>>();
+    for (id, path) in ee_entries {
         let subject = format!("ee/{id}");
         if !available_ee.contains(&subject) {
             let reason = snapshot
@@ -696,29 +987,7 @@ pub(crate) fn validate_registry_run_contracts(
                             required.mark
                         ));
                     }
-                    let package_dir = registry_root
-                        .join("verifier")
-                        .join(required.verifier.as_str());
-                    let descriptor = parse_strict::<VerifierDescriptor>(
-                        &std::fs::read(package_dir.join("verifier.json"))
-                            .map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    pin_verifier_package(&VerifierPackageContext {
-                        descriptor,
-                        package_dir: Some(package_dir),
-                        repository_root: registry_root
-                            .parent()
-                            .unwrap_or(registry_root)
-                            .to_path_buf(),
-                        scratch_root: registry_root.to_path_buf(),
-                    })
-                    .map_err(|details| {
-                        format!(
-                            "required verifier package '{}' is unavailable: {details}",
-                            required.verifier
-                        )
-                    })?;
+                    pin_verifier(required.verifier.as_str())?;
                 }
                 Ok(())
             })();
@@ -750,6 +1019,29 @@ fn insert_formation_source(
     let bytes = octopus_descriptors::canonical_bytes(&value);
     hashes.insert(name.clone(), DescriptorHash::of_bytes(&bytes));
     sources.insert(name, bytes);
+    Ok(())
+}
+
+fn insert_formation_source_hash_only(
+    hashes: &mut BTreeMap<DescriptorName, DescriptorHash>,
+    cache: &mut BTreeMap<DescriptorName, DescriptorHash>,
+    name: DescriptorName,
+    value: &impl serde::Serialize,
+) -> Result<(), String> {
+    if let Some(&hash) = cache.get(&name) {
+        hashes.insert(name, hash);
+        return Ok(());
+    }
+    let value = serde_json::to_value(value).map_err(|error| {
+        format!(
+            "formation source '{}' could not be encoded: {error}",
+            name.as_str()
+        )
+    })?;
+    let bytes = octopus_descriptors::canonical_bytes(&value);
+    let hash = DescriptorHash::of_bytes(&bytes);
+    cache.insert(name.clone(), hash);
+    hashes.insert(name, hash);
     Ok(())
 }
 
@@ -847,6 +1139,32 @@ impl LoadedRegistrySnapshot {
         ee_templates: &[(DescriptorName, EeTemplateDescriptor)],
         ee_instance_issues: Vec<String>,
     ) -> Result<Self, String> {
+        Self::from_loaded_inner(
+            interfaces_loaded,
+            interface_dispositions,
+            worker_interface_policies,
+            tool_descriptors_loaded,
+            worker_environment_kinds_loaded,
+            reference_graph,
+            ee_tree,
+            ee_templates,
+            ee_instance_issues,
+            None,
+        )
+    }
+
+    fn from_loaded_inner(
+        interfaces_loaded: Vec<(DescriptorName, InterfaceDescriptor)>,
+        interface_dispositions: BTreeMap<InterfaceId, InterfaceRuntimeDisposition>,
+        worker_interface_policies: BTreeMap<InterfaceId, WorkerInterfacePolicy>,
+        tool_descriptors_loaded: Vec<(DescriptorName, ToolDescriptor)>,
+        worker_environment_kinds_loaded: Vec<(DescriptorName, WorkerEnvKindSpec)>,
+        reference_graph: RegistryReferenceGraph,
+        ee_tree: EeTree,
+        ee_templates: &[(DescriptorName, EeTemplateDescriptor)],
+        ee_instance_issues: Vec<String>,
+        mut validation_hash_cache: Option<&mut BTreeMap<DescriptorName, DescriptorHash>>,
+    ) -> Result<Self, String> {
         let interfaces_by_id = interface_map(&interfaces_loaded);
         let tool_descriptions = RegistryToolDescriptions::from_loaded(&tool_descriptors_loaded);
         let tool_ownership = tool_descriptions.owner_map();
@@ -884,57 +1202,112 @@ impl LoadedRegistrySnapshot {
         }
         let mut formation_source_hashes = BTreeMap::new();
         let mut formation_source_bytes = BTreeMap::new();
-        for (_, instance) in ee_tree.instances() {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::ee_instance_source_name(&instance.ee_id),
-                instance,
-            )?;
-        }
-        for (_, descriptor) in &interfaces_loaded {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::interface_descriptor_source_name(&descriptor.id),
-                descriptor,
-            )?;
-        }
-        for (worker, policy) in &worker_interface_policies {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::worker_interface_descriptor_name(worker),
-                policy,
-            )?;
-        }
-        for (_, descriptor) in &tool_descriptors_loaded {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::tool_descriptor_source_name(&ToolId::new(
-                    descriptor.id.as_str(),
-                )),
-                descriptor,
-            )?;
-        }
-        for (_, descriptor) in &worker_environment_kinds_loaded {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::worker_environment_kind_source_name(
-                    &descriptor.worker_environment_kind_id,
-                ),
-                descriptor,
-            )?;
-        }
-        for (_, template) in ee_templates {
-            insert_formation_source(
-                &mut formation_source_hashes,
-                &mut formation_source_bytes,
-                crate::worker_policy::ee_template_source_name(template.id.as_str()),
-                template,
-            )?;
+        if let Some(cache) = validation_hash_cache.as_deref_mut() {
+            for (_, instance) in ee_tree.instances() {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::ee_instance_source_name(&instance.ee_id),
+                    instance,
+                )?;
+            }
+            for (_, descriptor) in &interfaces_loaded {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::interface_descriptor_source_name(&descriptor.id),
+                    descriptor,
+                )?;
+            }
+            for (worker, policy) in &worker_interface_policies {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::worker_interface_descriptor_name(worker),
+                    policy,
+                )?;
+            }
+            for (_, descriptor) in &tool_descriptors_loaded {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::tool_descriptor_source_name(&ToolId::new(
+                        descriptor.id.as_str(),
+                    )),
+                    descriptor,
+                )?;
+            }
+            for (_, descriptor) in &worker_environment_kinds_loaded {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::worker_environment_kind_source_name(
+                        &descriptor.worker_environment_kind_id,
+                    ),
+                    descriptor,
+                )?;
+            }
+            for (_, template) in ee_templates {
+                insert_formation_source_hash_only(
+                    &mut formation_source_hashes,
+                    cache,
+                    crate::worker_policy::ee_template_source_name(template.id.as_str()),
+                    template,
+                )?;
+            }
+        } else {
+            for (_, instance) in ee_tree.instances() {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::ee_instance_source_name(&instance.ee_id),
+                    instance,
+                )?;
+            }
+            for (_, descriptor) in &interfaces_loaded {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::interface_descriptor_source_name(&descriptor.id),
+                    descriptor,
+                )?;
+            }
+            for (worker, policy) in &worker_interface_policies {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::worker_interface_descriptor_name(worker),
+                    policy,
+                )?;
+            }
+            for (_, descriptor) in &tool_descriptors_loaded {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::tool_descriptor_source_name(&ToolId::new(
+                        descriptor.id.as_str(),
+                    )),
+                    descriptor,
+                )?;
+            }
+            for (_, descriptor) in &worker_environment_kinds_loaded {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::worker_environment_kind_source_name(
+                        &descriptor.worker_environment_kind_id,
+                    ),
+                    descriptor,
+                )?;
+            }
+            for (_, template) in ee_templates {
+                insert_formation_source(
+                    &mut formation_source_hashes,
+                    &mut formation_source_bytes,
+                    crate::worker_policy::ee_template_source_name(template.id.as_str()),
+                    template,
+                )?;
+            }
         }
         Ok(Self {
             interfaces_loaded,
@@ -1304,6 +1677,37 @@ impl LoadedRegistrySnapshot {
         Self::from_packages(packages, ee_instances)
     }
 
+    pub(crate) fn from_packages_for_validation(
+        packages: RegistryPackages,
+        mut ee_instances: PersistedEeInstances,
+        hash_cache: &mut BTreeMap<DescriptorName, DescriptorHash>,
+    ) -> Result<Self, String> {
+        let (ee_tree, _, mut topology_issues) = registry_ee_state(
+            &packages.ee_templates,
+            &packages.graph,
+            &packages.activations,
+            &ee_instances.valid,
+            "artifact-arrival registry read",
+        )?;
+        ee_instances.issues.append(&mut topology_issues);
+        Self::from_loaded_inner(
+            packages.interfaces,
+            packages.interface_dispositions,
+            packages.worker_policies,
+            packages.tools,
+            packages.worker_environment_kinds,
+            packages.graph,
+            ee_tree,
+            &packages.ee_templates,
+            ee_instances.issues,
+            Some(hash_cache),
+        )
+    }
+
+    pub(crate) fn interface_descriptor(&self, id: &InterfaceId) -> Option<&InterfaceDescriptor> {
+        self.interfaces_by_id.get(id)
+    }
+
     fn from_packages(packages: RegistryPackages, mut ee_instances: PersistedEeInstances) -> Result<Self, String> {
         let (ee_tree, _, mut topology_issues) = registry_ee_state(
             &packages.ee_templates,
@@ -1452,6 +1856,12 @@ pub fn project_ee_policies(
     ee_instances_dir: &Path,
 ) -> Result<EePolicyProjectionSnapshot, String> {
     let snapshot = LoadedRegistrySnapshot::load(registry_root, ee_instances_dir)?;
+    project_ee_policies_from_snapshot(&snapshot)
+}
+
+pub(crate) fn project_ee_policies_from_snapshot(
+    snapshot: &LoadedRegistrySnapshot,
+) -> Result<EePolicyProjectionSnapshot, String> {
     let mut environments = snapshot
         .ee_tree
         .instances()
@@ -1468,7 +1878,7 @@ pub fn project_ee_policies(
     environments.sort_by(|left, right| left.ee_id.cmp(&right.ee_id));
     Ok(EePolicyProjectionSnapshot {
         environments,
-        issues: snapshot.ee_instance_issues,
+        issues: snapshot.ee_instance_issues.clone(),
     })
 }
 
@@ -1836,6 +2246,30 @@ impl EmbeddedRuntime {
         share_registry_observation(&self.registry_observation, requested, observation).await
     }
 
+    pub fn project_ee_policies_fresh(&self) -> Result<EePolicyProjectionSnapshot, String> {
+        const BLOCKING_OBSERVATION_ATTEMPTS: usize = 6;
+        for attempt in 0..BLOCKING_OBSERVATION_ATTEMPTS {
+            match self.registry_reader.observe_blocking() {
+                Ok(Some(())) => {
+                    let snapshot = self
+                        .live_registry
+                        .read()
+                        .map_err(|_| "live registry snapshot lock is poisoned".to_string())?;
+                    return project_ee_policies_from_snapshot(&snapshot);
+                }
+                Ok(None) => {
+                    if attempt + 1 < BLOCKING_OBSERVATION_ATTEMPTS {
+                        std::thread::sleep(registry_retry_delay(attempt));
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err(format!(
+            "registry descriptors changed while projecting EE policies; no stable observation after {BLOCKING_OBSERVATION_ATTEMPTS} attempts"
+        ))
+    }
+
     fn try_reload_registry_snapshot_inner(
         registry_root: &Path,
         ee_instances_root: &Path,
@@ -1849,6 +2283,9 @@ impl EmbeddedRuntime {
             .map_err(|_| "registry fingerprint lock is poisoned".to_string())?;
         let mut files = registry_files.lock()
             .map_err(|_| "registry file cache lock is poisoned".to_string())?;
+        if current.is_some() && files.fast_clean() {
+            return Ok(Some(()));
+        }
         let Some(candidate) = observe_registry_once(
             *current,
             || registry_descriptor_fingerprint(registry_root, ee_instances_root, &mut files),
@@ -1865,6 +2302,9 @@ impl EmbeddedRuntime {
             let snapshot = snapshot.with_source_file_hashes(files.content_hashes());
             Self::install_registry_snapshot_into(live_registry, runtime, snapshot)?;
             *current = Some(fingerprint);
+        }
+        if current.is_some() {
+            files.arm_watch();
         }
         Ok(Some(()))
     }
@@ -2142,6 +2582,7 @@ pub async fn build_embedded_spine(
     if boot_fingerprint != Some(before) {
         return Err("registry changed during embedded boot".into());
     }
+    registry_files.arm_watch();
     let (ee_tree, bootstrap_ee, mut topology_issues) = registry_ee_state(
         &packages.ee_templates,
         &packages.graph,
@@ -2782,5 +3223,174 @@ description: ""
             blobs.lock().unwrap().get(&hash).is_some(),
             "the seeded blob is retrievable at the pinned content hash"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod p52c_dir_watch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn wait_until_settled() {
+        // FileStamp::is_settled requires both mtime and ctime age >= 1s.
+        std::thread::sleep(Duration::from_millis(1050));
+    }
+
+    #[test]
+    fn p52c_fast_clean_and_incremental_watch_preserve_fd_on_side_json() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let registry = temp.path().join("registry");
+        let ee = temp.path().join("ee_instances");
+        let pkg = registry.join("interface").join("pkg_a");
+        std::fs::create_dir_all(&pkg).expect("mkdir pkg_a");
+        std::fs::create_dir_all(&ee).expect("mkdir ee");
+        let iface_json = pkg.join("interface.json");
+        std::fs::write(&iface_json, b"{\"id\":\"pkg_a\"}").expect("write interface.json");
+
+        let mut cache = RegistryFileCache::default();
+        // Before 1s settling, fast_clean must fail closed even when no inotify events occurred.
+        let fp1 = registry_descriptor_fingerprint(&registry, &ee, &mut cache).expect("fp1");
+        cache.arm_watch();
+        assert!(!cache.fast_clean(), "unsettled (<1s) file must fail closed");
+
+        wait_until_settled();
+        let fp1_settled = registry_descriptor_fingerprint(&registry, &ee, &mut cache).expect("fp1_settled");
+        assert_eq!(fp1, fp1_settled);
+        cache.arm_watch();
+        let initial_fd = cache.watch.as_ref().expect("watch armed").raw_fd();
+        let initial_watches = cache.watch.as_ref().expect("watch armed").watch_count();
+        assert!(initial_watches >= 4, "expected root + ee + kind + pkg watches");
+        assert!(cache.fast_clean(), "settled untouched registry hits fast_clean");
+
+        // Non-directory single file edit (side.json) must trigger reload WITHOUT tearing down inotify fd.
+        let side = pkg.join("side.json");
+        std::fs::write(&side, b"{\"v\":1}").expect("write side.json");
+        assert!(!cache.fast_clean(), "side.json create must invalidate fast_clean");
+        assert_eq!(
+            cache.watch.as_ref().expect("watch kept alive").raw_fd(),
+            initial_fd,
+            "inotify fd must be preserved across non-dir file change"
+        );
+        wait_until_settled();
+        let fp2 = registry_descriptor_fingerprint(&registry, &ee, &mut cache).expect("fp2");
+        assert_ne!(fp1, fp2);
+        cache.arm_watch();
+        assert_eq!(cache.watch.as_ref().unwrap().raw_fd(), initial_fd);
+        assert_eq!(cache.watch.as_ref().unwrap().watch_count(), initial_watches);
+        assert!(cache.fast_clean(), "settled after side.json hits fast_clean");
+
+        // Hardlink mutation via external directory must still be caught by FileStamp check.
+        let outside = temp.path().join("outside_link.json");
+        std::fs::hard_link(&side, &outside).expect("hard_link");
+        std::fs::write(&outside, b"{\"v\":2222}").expect("overwrite via hardlink");
+        assert!(!cache.fast_clean(), "hardlink edit must invalidate fast_clean");
+        wait_until_settled();
+        let fp3 = registry_descriptor_fingerprint(&registry, &ee, &mut cache).expect("fp3");
+        assert_ne!(fp2, fp3);
+        cache.arm_watch();
+        assert!(cache.fast_clean(), "settled after hardlink edit hits fast_clean");
+
+        // Structural directory creation must trigger fail-closed reset and pick up the new dir watch.
+        let pkg_b = registry.join("interface").join("pkg_b");
+        std::fs::create_dir_all(&pkg_b).expect("mkdir pkg_b");
+        let pkg_b_file = pkg_b.join("interface.json");
+        std::fs::write(&pkg_b_file, b"{\"id\":\"pkg_b\"}").expect("write pkg_b");
+        assert!(!cache.fast_clean(), "new package dir must reset fast_clean");
+        assert!(cache.watch.is_none(), "structural dir event must fail-closed reset watch");
+        wait_until_settled();
+        let fp4 = registry_descriptor_fingerprint(&registry, &ee, &mut cache).expect("fp4");
+        assert_ne!(fp3, fp4);
+        cache.arm_watch();
+        assert_eq!(cache.watch.as_ref().unwrap().watch_count(), initial_watches + 1);
+        assert!(cache.fast_clean());
+    }
+
+    #[tokio::test]
+    async fn p52c_project_ee_policies_fresh_matches_cold_before_and_after_change() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let registry = temp.path().join("registry");
+        for kind in [
+            "artifact",
+            "interface",
+            "mark",
+            "tool",
+            "verifier",
+            "worker_environment_kind",
+        ] {
+            std::fs::create_dir_all(registry.join(kind)).unwrap();
+        }
+        let existence_tpl = registry.join("ee_template/existence");
+        std::fs::create_dir_all(&existence_tpl).unwrap();
+        std::fs::write(
+            existence_tpl.join("ee_template.json"),
+            br#"{"id":"existence","goal_class":"existence","allowed_child_ee_templates":["project"],"bootstrap_root":true}"#,
+        )
+        .unwrap();
+        let project_tpl = registry.join("ee_template/project");
+        std::fs::create_dir_all(&project_tpl).unwrap();
+        std::fs::write(
+            project_tpl.join("ee_template.json"),
+            br#"{"id":"project","goal_class":"project","allowed_child_ee_templates":[]}"#,
+        )
+        .unwrap();
+        let ee_dir = temp.path().join("state/ee_instances");
+        std::fs::create_dir_all(&ee_dir).unwrap();
+        std::fs::write(
+            ee_dir.join("ee_existence.json"),
+            serde_json::to_vec_pretty(&EeInstance {
+                name: None,
+                ee_id: EeId::new("ee_existence"),
+                template: octopus_descriptors::EeTemplateId::new("existence"),
+                parent_ee: None,
+                goal: "existence".to_string(),
+                config: Default::default(),
+                policy_narrowing: Default::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let blobs: SharedBlobs = Arc::new(std::sync::Mutex::new(octopus_ledger::InMemoryBlobs::new()));
+
+        let embedded = build_embedded_spine(SpineRootConfig {
+            registry_root: registry.clone(),
+            run: RunId::new("run_bootstrap"),
+            blobs,
+            interface_artifact_root: temp.path().join("state/interface-artifacts"),
+            run_records_root: temp.path().join("state/runs"),
+            ee_instances_root: ee_dir.clone(),
+        })
+        .await
+        .expect("embedded spine builds");
+
+        let cold1 = project_ee_policies(&registry, &ee_dir).expect("cold1");
+        let live1 = embedded.project_ee_policies_fresh().expect("live1");
+        assert_eq!(
+            serde_json::to_value(&live1).unwrap(),
+            serde_json::to_value(&cold1).unwrap()
+        );
+
+        // Mutate EE instances on disk: add a child project EE.
+        std::fs::write(
+            ee_dir.join("ee_project_probe.json"),
+            serde_json::to_vec_pretty(&EeInstance {
+                name: None,
+                ee_id: EeId::new("ee_project_probe"),
+                template: octopus_descriptors::EeTemplateId::new("project"),
+                parent_ee: Some(EeId::new("ee_existence")),
+                goal: "probe".to_string(),
+                config: Default::default(),
+                policy_narrowing: Default::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cold2 = project_ee_policies(&registry, &ee_dir).expect("cold2");
+        let live2 = embedded.project_ee_policies_fresh().expect("live2");
+        assert_eq!(
+            serde_json::to_value(&live2).unwrap(),
+            serde_json::to_value(&cold2).unwrap()
+        );
+        assert_eq!(live2.environments.len(), live1.environments.len() + 1);
     }
 }

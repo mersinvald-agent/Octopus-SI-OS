@@ -658,3 +658,300 @@ test("CLI connect checks, connects with stderr progress/auth links, and disconne
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("CLI status uses daemon ee_policies fast path, preserves invalid scope diagnostics, and fails closed on mismatch or restart", async () => {
+  const net = require("node:net");
+  const { createEnvironment } = require("../cli/environment.cjs");
+  const { createProjectionStore, readStatusOperatorOsScope } = require("../electron/projection.cjs");
+  const { projectionReadRequest } = require("../electron/projectionReadContract.cjs");
+  const { normalizedEndpoint } = require("../electron/interfaceTransport.cjs");
+  const root = await fs.realpath(await fs.mkdtemp("/tmp/oct-cli-status-"));
+  const servers = [];
+  try {
+    const home = path.join(root, "home");
+    const distRoot = path.join(root, "dist");
+    const homeInterfaceId = "world_operator_chat_home_demo";
+    const workerId = "system_worker_demo";
+    const rootEeId = "ee_root_demo";
+    const runId = "run_home_demo";
+    await fs.mkdir(path.join(home, "registry/interface", homeInterfaceId), { recursive: true });
+    await fs.mkdir(path.join(home, "registry/interface", workerId), { recursive: true });
+    await fs.mkdir(path.join(home, "state/runs"), { recursive: true });
+    await fs.mkdir(path.join(home, "state/ee_instances"), { recursive: true });
+    await fs.mkdir(path.join(home, "client/agents"), { recursive: true });
+    await fs.mkdir(path.join(home, "state/runtime-instance"), { recursive: true });
+    await fs.mkdir(path.join(home, "app-server-control"), { recursive: true });
+    await fs.mkdir(path.join(distRoot, "bin"), { recursive: true });
+    await fs.mkdir(path.join(distRoot, "registry"), { recursive: true });
+
+    const writeJson = async (file, value) => {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, JSON.stringify(value, null, 2) + "\n");
+    };
+
+    const eePolicySnapshot = {
+      environments: [{
+        ee_id: rootEeId,
+        effective_policy: {
+          allowed_interfaces: [workerId, homeInterfaceId],
+          allowed_tools: [],
+          allowed_worker_environment_kinds: [],
+          allowed_root_slots: null,
+          allowed_artifact_verbs: ["read"],
+          hard_blocked_tools: [],
+        },
+        policy_ceiling: {
+          allowed_interfaces: [workerId, homeInterfaceId],
+          allowed_tools: [],
+          allowed_worker_environment_kinds: [],
+          allowed_root_slots: null,
+          allowed_artifact_verbs: ["read"],
+          hard_blocked_tools: [],
+        },
+        workers: [],
+      }],
+      issues: [],
+    };
+    const binaryInvocationsFile = path.join(root, "binary-invocations.log");
+    const fakeBin = path.join(distRoot, "bin/octopus");
+    await fs.writeFile(fakeBin, [
+      `#!${process.execPath}`,
+      `const fs = require("node:fs");`,
+      `fs.appendFileSync(${JSON.stringify(binaryInvocationsFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");`,
+      `process.stdout.write(${JSON.stringify(JSON.stringify(eePolicySnapshot))});`,
+    ].join("\n") + "\n", { mode: 0o700 });
+
+    await writeJson(path.join(home, "registry/interface", homeInterfaceId, "interface.json"), {
+      id: homeInterfaceId,
+      interface_type: "world",
+      role: "client",
+    });
+    await writeJson(path.join(home, "registry/interface", homeInterfaceId, "octopus_os.json"), {
+      schema_version: 1,
+      workspace: "octopus_os",
+      interface: homeInterfaceId,
+      owner_interface: homeInterfaceId,
+      component: "client",
+      surface_role: "home",
+      provider_choice_interface: "world_provider_demo",
+      worker_choice_interface: workerId,
+      authoring_profile: {
+        ee_id: rootEeId,
+        worker_choice_interface: workerId,
+        door_host_slots: {},
+      },
+      task_authoring_profiles: [{
+        ee_id: rootEeId,
+        worker_choice_interface: workerId,
+        door_host_slots: {},
+      }],
+    });
+    await writeJson(path.join(home, "registry/interface", workerId, "interface.json"), {
+      id: workerId,
+      interface_type: "system",
+      role: "worker",
+    });
+    await writeJson(path.join(home, "state/ee_instances", `${rootEeId}.json`), {
+      ee_id: rootEeId,
+      name: "Root",
+      template_name: "ee_root",
+      parent_ee_id: null,
+      goal: "Root",
+    });
+    await writeJson(path.join(home, "state/runs", `${runId}.json`), {
+      id: runId,
+      ee: rootEeId,
+      worker: workerId,
+      trace: "trace_demo",
+      status: "idle",
+      active_checkpoints: ["cp_home"],
+      checkpoints: [{
+        id: "cp_home",
+        run: runId,
+        trace: "trace_demo",
+        epoch: 1,
+        interface_binding: { interface: homeInterfaceId, config: { artifact_policy: { mode: "all" } } },
+        outbound_interface_bindings: [],
+        artifact_bindings: [],
+      }],
+      interface_state: {
+        [homeInterfaceId]: { client_surface_role: "home" },
+      },
+    });
+    await writeJson(path.join(home, "client/agents/catalog.json"), {
+      schema: "octopus.client.agent_catalog",
+      schema_version: 1,
+      project_sources: [],
+      agents: [],
+    });
+
+    const homeEndpoint = normalizedEndpoint("", home, homeInterfaceId).slice(7);
+    const homeServer = net.createServer((socket) => { socket.end(); });
+    await new Promise((resolve, reject) => homeServer.listen(homeEndpoint, resolve).once("error", reject));
+    servers.push(homeServer);
+
+    let daemonPid = process.pid;
+    let daemonStartedAt = 1700000001000;
+    let eePoliciesMode = "ok";
+    let eePoliciesHits = 0;
+    let statusHits = 0;
+    let mutateStartAfterFirstStatus = false;
+    const instanceFile = path.join(home, "state/runtime-instance/state.json");
+    const writeInstance = async (startedAt) => writeJson(instanceFile, {
+      schema_version: 3,
+      pid: daemonPid,
+      phase: "ready",
+      started_at_unix_ms: startedAt,
+      updated_at_unix_ms: startedAt,
+      launch_owner: null,
+    });
+    await writeInstance(daemonStartedAt);
+
+    const controlSocket = path.join(home, "state/runtime-instance/control.sock");
+    const controlServer = net.createServer((socket) => {
+      let buf = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => {
+        buf += chunk;
+        const newline = buf.indexOf("\n");
+        if (newline === -1) return;
+        const request = JSON.parse(buf.slice(0, newline));
+        if (request.request === "status") {
+          statusHits += 1;
+          const started = mutateStartAfterFirstStatus && statusHits > 1 ? daemonStartedAt + 5000 : daemonStartedAt;
+          socket.end(JSON.stringify({
+            outcome: "status",
+            pid: daemonPid,
+            phase: "ready",
+            stopping: null,
+            started_at_unix_ms: started,
+            interface_failures: [],
+          }) + "\n");
+          if (mutateStartAfterFirstStatus && statusHits === 1) {
+            require("node:fs").writeFileSync(instanceFile, JSON.stringify({
+              schema_version: 3,
+              pid: daemonPid,
+              phase: "ready",
+              started_at_unix_ms: daemonStartedAt + 5000,
+              updated_at_unix_ms: daemonStartedAt + 5000,
+              launch_owner: null,
+            }) + "\n");
+          }
+        } else if (request.request === "ee_policies") {
+          eePoliciesHits += 1;
+          if (eePoliciesMode === "ok") {
+            socket.end(JSON.stringify({
+              outcome: "ee_policies",
+              pid: daemonPid,
+              started_at_unix_ms: daemonStartedAt,
+              projection: eePolicySnapshot,
+            }) + "\n");
+          } else if (eePoliciesMode === "stale_started") {
+            socket.end(JSON.stringify({
+              outcome: "ee_policies",
+              pid: daemonPid,
+              started_at_unix_ms: daemonStartedAt + 999,
+              projection: eePolicySnapshot,
+            }) + "\n");
+          } else {
+            socket.end(JSON.stringify({ outcome: "refused", error: "runtime is stopping" }) + "\n");
+          }
+        }
+      });
+    });
+    await new Promise((resolve, reject) => controlServer.listen(controlSocket, resolve).once("error", reject));
+    servers.push(controlServer);
+
+    const env = createEnvironment({ home, userHome: root, installationRoot: distRoot, env: { PATH: "/usr/bin:/bin" } });
+    try {
+      // 1. Happy path: daemon ee_policies fast path, zero binary spawns.
+      const okStatus = await env.status();
+      assert.equal(okStatus.ready, true, JSON.stringify(okStatus));
+      assert.equal(okStatus.runtimeReady, true);
+      assert.equal(okStatus.clientReady, true);
+      assert.equal(okStatus.reason, null);
+      assert.equal(eePoliciesHits, 1);
+      await assert.rejects(fs.access(binaryInvocationsFile));
+
+      // Exact equivalence with full projection store.
+      const fullStore = createProjectionStore({
+        resolveRepoRoot: () => root,
+        octopusHome: () => home,
+        sourceRegistry: () => path.join(home, "registry"),
+        localPackageRegistry: () => path.join(distRoot, "registry"),
+        projectEePolicies: async () => eePolicySnapshot,
+      });
+      const fullScope = await fullStore.read(projectionReadRequest("projection.operator.os.scope"));
+      const fastScope = await readStatusOperatorOsScope({
+        octopusHome: home,
+        readEePolicyProjection: async () => eePolicySnapshot,
+      });
+      fullStore.close();
+      assert.equal(fastScope.status, fullScope.status);
+      assert.equal(fastScope.home_interface_id, fullScope.home_interface_id);
+      assert.deepEqual(fastScope.errors, fullScope.errors);
+      await fs.rm(binaryInvocationsFile, { force: true });
+
+      // 2. Fail-closed fallback on daemon refusal and started_at_unix_ms mismatch.
+      eePoliciesMode = "refused";
+      const refusedFallback = await env.status();
+      assert.equal(refusedFallback.ready, true, JSON.stringify(refusedFallback));
+      const refusedLog = (await fs.readFile(binaryInvocationsFile, "utf8")).trim().split("\n");
+      assert.equal(refusedLog.length, 1);
+      assert.deepEqual(JSON.parse(refusedLog[0]), ["project-ee-policies"]);
+
+      eePoliciesMode = "stale_started";
+      const staleFallback = await env.status();
+      assert.equal(staleFallback.ready, true, JSON.stringify(staleFallback));
+      const staleLog = (await fs.readFile(binaryInvocationsFile, "utf8")).trim().split("\n");
+      assert.equal(staleLog.length, 2);
+
+      // 3. Second host.probe() detects daemon restart via startedAtUnixMs change even with same pid.
+      eePoliciesMode = "ok";
+      statusHits = 0;
+      mutateStartAfterFirstStatus = true;
+      const restarted = await env.status();
+      assert.equal(restarted.ready, false);
+      assert.equal(restarted.runtimeReady, false);
+      assert.match(restarted.reason, /Runtime changed while the Home endpoint was being checked/);
+      mutateStartAfterFirstStatus = false;
+      await writeInstance(daemonStartedAt);
+
+      // 4. Invalid scope (retired application_consent_authority) preserved identically.
+      await writeJson(path.join(home, "registry/interface", homeInterfaceId, "interface.json"), {
+        id: homeInterfaceId,
+        interface_type: "world",
+        role: "client",
+        interface_driver_config: { private_config: { application_consent_authority: "legacy" } },
+      });
+      const invalidStatus = await env.status();
+      assert.equal(invalidStatus.ready, false);
+      assert.match(invalidStatus.reason, /application_consent_authority selection is retired/);
+
+      // 5. Non-canonical worker dir name fails closed (returns null from fast reader) and falls back to full projection.
+      await writeJson(path.join(home, "registry/interface", homeInterfaceId, "interface.json"), {
+        id: homeInterfaceId,
+        interface_type: "world",
+        role: "client",
+      });
+      await fs.rename(
+        path.join(home, "registry/interface", workerId),
+        path.join(home, "registry/interface", "non_canonical_worker_dir"),
+      );
+      const nullFast = await readStatusOperatorOsScope({
+        octopusHome: home,
+        readEePolicyProjection: async () => eePolicySnapshot,
+      });
+      assert.equal(nullFast, null);
+      const fallbackStatus = await env.status();
+      assert.equal(fallbackStatus.ready, true, JSON.stringify(fallbackStatus));
+    } finally {
+      env.close();
+    }
+  } finally {
+    for (const server of servers) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

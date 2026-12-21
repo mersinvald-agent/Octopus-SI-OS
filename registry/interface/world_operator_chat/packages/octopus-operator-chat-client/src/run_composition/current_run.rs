@@ -722,7 +722,7 @@ fn plan_current_run_amendment_with_source(roots: &CompositionRoots, current: &Ru
             requirement.params.get("tools").and_then(Value::as_array).ok_or("future tool contract has no exact tools")?
                 .iter().map(|id|id.as_str().map(str::to_string).ok_or("future tool id is malformed")).collect::<Result<Vec<_>,_>>()
         }).collect::<Result<Vec<_>,_>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
-    let mut validation = octopus_app_server::validate_registry_candidate_with_inspector(&validation_roots(roots), &writes, |index, view| {
+    let mut validation = octopus_app_server::validate_registry_candidate_with_stage_inspector(&validation_roots(roots), &writes, |index, view| {
         if index == writes.len() {
             for checkpoint in &prospective.active_checkpoints {
                 view.run_grant(&prospective, checkpoint)?;

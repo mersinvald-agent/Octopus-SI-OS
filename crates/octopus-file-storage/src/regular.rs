@@ -78,7 +78,10 @@ fn split_relative_components(relative: &Path) -> io::Result<(std::path::PathBuf,
 }
 
 #[cfg(unix)]
-fn open_under_fd_fallback(mut dir: File, parts: &[&std::ffi::OsStr]) -> io::Result<File> {
+fn open_under_fd_fallback(
+    root: std::os::fd::BorrowedFd<'_>,
+    parts: &[&std::ffi::OsStr],
+) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::os::fd::AsFd;
 
@@ -86,7 +89,22 @@ fn open_under_fd_fallback(mut dir: File, parts: &[&std::ffi::OsStr]) -> io::Resu
     let Some((last, parents)) = parts.split_last() else {
         return Err(io::Error::other("empty descriptor path"));
     };
-    for &parent in parents {
+    let Some((&first_parent, rest_parents)) = parents.split_first() else {
+        return Ok(openat(
+            root,
+            *last,
+            flags | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into());
+    };
+    let mut dir = File::from(openat(
+        root,
+        first_parent,
+        flags | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?);
+    for &parent in rest_parents {
         dir = File::from(openat(
             dir.as_fd(),
             parent,
@@ -104,20 +122,17 @@ fn open_under_fd_fallback(mut dir: File, parts: &[&std::ffi::OsStr]) -> io::Resu
 }
 
 #[cfg(unix)]
-fn open_under_unix(root: &Path, relative: &Path) -> io::Result<File> {
+fn open_under_fd_unix(root: std::os::fd::BorrowedFd<'_>, relative: &Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     use rustix::fs::{Mode, OFlags, ResolveFlags};
-    #[cfg(target_os = "linux")]
-    use std::os::fd::AsFd;
 
     let (clean_rel, parts) = split_relative_components(relative)?;
-    let root_fd = open_root_dir(root)?;
 
     #[cfg(target_os = "linux")]
     {
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         match rustix::fs::openat2(
-            root_fd.as_fd(),
+            root,
             &clean_rel,
             flags,
             Mode::empty(),
@@ -131,7 +146,7 @@ fn open_under_unix(root: &Path, relative: &Path) -> io::Result<File> {
     #[cfg(not(target_os = "linux"))]
     let _ = clean_rel;
 
-    open_under_fd_fallback(root_fd, &parts)
+    open_under_fd_fallback(root, &parts)
 }
 
 #[cfg(windows)]
@@ -163,19 +178,67 @@ fn open_under_windows(root: &Path, relative: &Path) -> io::Result<File> {
     crate::windows::open_child(&dir, *last, false)
 }
 
+/// Verified directory handle rooted at an actual directory (allowing symlink
+/// aliases *above* the root, rejecting symlinks *at* the root).
+///
+/// Reusing a `RootDir` across multiple relative reads beneath the same root
+/// preserves the exact `openat2(BENEATH | NO_SYMLINKS)` / component-wise
+/// `openat(NOFOLLOW)` and `FileStamp` checks of [`read_under`] without
+/// reopening the root directory for every file.
+pub struct RootDir {
+    #[cfg(unix)]
+    dir: File,
+    #[cfg(windows)]
+    root: std::path::PathBuf,
+}
+
+impl RootDir {
+    /// Open and verify `root` as an actual directory (never a symlink).
+    pub fn open(root: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                dir: open_root_dir(root)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::windows::open_directory(root)?;
+            Ok(Self {
+                root: root.to_path_buf(),
+            })
+        }
+    }
+
+    /// Open a regular file at `relative` beneath this verified root directory.
+    pub fn open_regular(&self, relative: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::AsFd;
+            open_under_fd_unix(self.dir.as_fd(), relative)?
+        };
+        #[cfg(windows)]
+        let file = open_under_windows(&self.root, relative)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("expected regular input"));
+        }
+        Ok(file)
+    }
+
+    /// Read a regular file at `relative` beneath this verified root directory,
+    /// rejecting symlinks beneath the root and verifying that its `FileStamp`
+    /// did not change during the read.
+    pub fn read(&self, relative: &Path) -> io::Result<Vec<u8>> {
+        read_open(self.open_regular(relative)?)
+    }
+}
+
 /// Open a regular file at `relative` beneath `root`, verifying that `root`
 /// itself is an actual directory (allowing symlink aliases *above* `root`) and
 /// that neither any intermediate directory beneath `root` nor the target file
 /// itself is a symbolic link, reparse point, or special file.
 pub fn open_regular_under(root: &Path, relative: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let file = open_under_unix(root, relative)?;
-    #[cfg(windows)]
-    let file = open_under_windows(root, relative)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("expected regular input"));
-    }
-    Ok(file)
+    RootDir::open(root)?.open_regular(relative)
 }
 
 fn read_open(mut file: File) -> io::Result<Vec<u8>> {
@@ -222,9 +285,10 @@ mod tests {
     use std::path::PathBuf;
 
     fn read_via_fallback(root: &Path, relative: &Path) -> io::Result<Vec<u8>> {
+        use std::os::fd::AsFd;
         let (_clean_rel, parts) = split_relative_components(relative)?;
         let root_fd = open_root_dir(root)?;
-        let file = open_under_fd_fallback(root_fd, &parts)?;
+        let file = open_under_fd_fallback(root_fd.as_fd(), &parts)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("expected regular input"));
         }
@@ -314,5 +378,16 @@ mod tests {
         // Directory target MUST fail.
         assert!(read_under(&aliased_root, Path::new("interface/world_probe")).is_err());
         assert!(read_via_fallback(&aliased_root, Path::new("interface/world_probe")).is_err());
+
+        // Reusable RootDir must preserve the exact same contract across multiple reads.
+        let root_dir = RootDir::open(&aliased_root).unwrap();
+        assert_eq!(root_dir.read(rel).unwrap(), br#"{"ok":true}"#);
+        assert!(root_dir.read(linked_pkg_rel).is_err());
+        assert!(root_dir.read(linked_file_rel).is_err());
+        assert_ne!(root_dir.read(dangling_rel).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(root_dir.read(absent_rel).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(root_dir.read(Path::new("../outside.json")).is_err());
+        assert!(root_dir.read(Path::new("interface/world_probe")).is_err());
+        assert!(RootDir::open(&linked_root).is_err());
     }
 }

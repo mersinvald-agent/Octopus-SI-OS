@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 const SOCKET_FILE: &str = "control.sock";
 const MAX_FRAME_BYTES: u64 = 4096;
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,7 @@ pub enum RuntimeControlRequest {
     Status,
     Stop,
     Restart,
+    EePolicies,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,18 @@ pub struct RuntimeControlStatus {
     pub stopping: Option<RuntimeControlRequest>,
     pub interface_failures: Vec<RuntimeInterfaceFailure>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeControlEePolicies {
+    pub pid: u32,
+    pub started_at_unix_ms: u64,
+    pub projection: octopus_app_server::EePolicyProjectionSnapshot,
+}
+
+pub type EePolicyProjector = Arc<
+    dyn Fn() -> Result<octopus_app_server::EePolicyProjectionSnapshot, String> + Send + Sync,
+>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +72,7 @@ struct RequestFrame {
 #[serde(deny_unknown_fields, tag = "outcome", rename_all = "snake_case")]
 enum ResponseFrame {
     Status(RuntimeControlStatus),
+    EePolicies(RuntimeControlEePolicies),
     Refused { error: String },
 }
 
@@ -75,6 +89,7 @@ pub struct RuntimeControl {
     listener: std::os::unix::net::UnixListener,
     stopping: Arc<std::sync::Mutex<Option<RuntimeControlRequest>>>,
     interface_failures: Arc<OnceLock<InterfaceFailures>>,
+    ee_policy_projector: Arc<OnceLock<EePolicyProjector>>,
 }
 
 impl RuntimeControl {
@@ -106,6 +121,7 @@ impl RuntimeControl {
             listener,
             stopping: Arc::new(std::sync::Mutex::new(None)),
             interface_failures: Arc::new(OnceLock::new()),
+            ee_policy_projector: Arc::new(OnceLock::new()),
         })
     }
 
@@ -115,6 +131,10 @@ impl RuntimeControl {
 
     pub fn interface_failures(&self) -> Arc<OnceLock<InterfaceFailures>> {
         self.interface_failures.clone()
+    }
+
+    pub fn ee_policy_projector(&self) -> Arc<OnceLock<EePolicyProjector>> {
+        self.ee_policy_projector.clone()
     }
 
     pub fn serve_on_own_thread(
@@ -192,10 +212,19 @@ impl RuntimeControl {
             let restart = restart.clone();
             let stopping = self.stopping.clone();
             let interface_failures = self.interface_failures.clone();
+            let ee_policy_projector = self.ee_policy_projector.clone();
             tokio::spawn(async move {
                 if let Err(error) = tokio::time::timeout(
                     CONNECTION_TIMEOUT,
-                    answer(stream, &home, &cancel, &restart, &stopping, &interface_failures),
+                    answer(
+                        stream,
+                        &home,
+                        &cancel,
+                        &restart,
+                        &stopping,
+                        &interface_failures,
+                        &ee_policy_projector,
+                    ),
                 )
                 .await
                 .map_err(|_| "control connection timed out".to_string())
@@ -231,6 +260,7 @@ async fn answer(
     restart: &AtomicBool,
     stopping: &std::sync::Mutex<Option<RuntimeControlRequest>>,
     interface_failures: &OnceLock<InterfaceFailures>,
+    ee_policy_projector: &OnceLock<EePolicyProjector>,
 ) -> Result<(), String> {
     #[cfg(unix)]
     let refusal = {
@@ -254,13 +284,20 @@ async fn answer(
             Err(error) => ResponseFrame::Refused {
                 error: format!("control request is not a strict request frame: {error}"),
             },
+            Ok(frame) if frame.request == RuntimeControlRequest::EePolicies => {
+                match read_ee_policies(octopus_home, stopping, ee_policy_projector.get()).await {
+                    Ok(policies) => ResponseFrame::EePolicies(policies),
+                    Err(error) => ResponseFrame::Refused { error },
+                }
+            }
             Ok(frame) => {
                 let (accepted, current) = {
                     let mut state = stopping
                         .lock()
                         .map_err(|_| "control state is poisoned".to_string())?;
                     let accepted = match (frame.request, *state) {
-                        (RuntimeControlRequest::Status, _) | (_, Some(_)) => None,
+                        (RuntimeControlRequest::Status | RuntimeControlRequest::EePolicies, _)
+                        | (_, Some(_)) => None,
                         (request, None) => {
                             *state = Some(request);
                             Some(request)
@@ -317,8 +354,45 @@ fn read_status(
     })
 }
 
+async fn read_ee_policies(
+    octopus_home: &Path,
+    stopping: &std::sync::Mutex<Option<RuntimeControlRequest>>,
+    projector: Option<&EePolicyProjector>,
+) -> Result<RuntimeControlEePolicies, String> {
+    let is_stopping = stopping
+        .lock()
+        .map_err(|_| "control state is poisoned".to_string())?
+        .is_some();
+    if is_stopping {
+        return Err("runtime is stopping; EE policy projection unavailable".to_string());
+    }
+    let record =
+        crate::runtime_instance::read_current(octopus_home).map_err(|error| error.to_string())?;
+    if record.phase != "ready" {
+        return Err(format!(
+            "runtime is in phase '{}'; EE policy projection requires ready phase",
+            record.phase
+        ));
+    }
+    let started_at_unix_ms = u64::try_from(record.started_at_unix_ms)
+        .map_err(|_| "runtime start time exceeds the control frame range".to_string())?;
+    let Some(projector) = projector.cloned() else {
+        return Err("EE policy projector is not installed yet".to_string());
+    };
+    let projection = tokio::task::spawn_blocking(move || projector())
+        .await
+        .map_err(|error| format!("EE policy projection task failed: {error}"))??;
+    Ok(RuntimeControlEePolicies {
+        pid: record.pid,
+        started_at_unix_ms,
+        projection,
+    })
+}
+
 pub enum Answer {
     Status(RuntimeControlStatus),
+    #[allow(dead_code)]
+    EePolicies(RuntimeControlEePolicies),
     Unreachable(std::io::Error),
 }
 
@@ -389,6 +463,7 @@ fn parse_response(line: &str) -> Result<Answer, String> {
         .map_err(|error| format!("runtime control response is malformed: {error}"))?
     {
         ResponseFrame::Status(status) => Ok(Answer::Status(status)),
+        ResponseFrame::EePolicies(policies) => Ok(Answer::EePolicies(policies)),
         ResponseFrame::Refused { error } => Err(format!("runtime refused the control request: {error}")),
     }
 }
@@ -405,6 +480,9 @@ pub fn await_departure(octopus_home: &Path, deadline: Instant) -> Result<(), Str
                     "octopus pid {} is still answering in phase '{}'",
                     status.pid, status.phase
                 ));
+            }
+            Ok(Answer::EePolicies(_)) => {
+                return Err("unexpected EE policy response for status check".to_string());
             }
             Err(error) => return Err(error),
         }
@@ -440,6 +518,9 @@ pub fn await_successor(
             }
             Ok(Answer::Unreachable(error)) => {
                 return Err(format!("no Octopus runtime answered after the restart: {error}"));
+            }
+            Ok(Answer::EePolicies(_)) => {
+                return Err("unexpected EE policy response for status check".to_string());
             }
             Err(error) => return Err(error),
         }
@@ -508,5 +589,65 @@ mod tests {
         drop(instance);
         assert!(matches!(ask(RuntimeControlRequest::Status).unwrap(), Answer::Unreachable(_)));
         await_departure(&home, Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn control_socket_ee_policies_fails_closed_until_ready_and_preserves_status_contract() {
+        let temporary = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temporary.path()).unwrap();
+        let mut instance = crate::runtime_instance::RuntimeInstance::acquire(&home).unwrap();
+        let control = RuntimeControl::bind(&home).unwrap();
+        let projector_slot = control.ee_policy_projector();
+        let cancel = CancellationToken::new();
+        let restart = Arc::new(AtomicBool::new(false));
+        let server = control
+            .serve_on_own_thread(home.clone(), cancel.clone(), restart.clone())
+            .unwrap();
+
+        // Refused while runtime is still in "starting" phase.
+        let err = super::request(&home, RuntimeControlRequest::EePolicies)
+            .err()
+            .expect("ee_policies must refuse before ready");
+        assert!(err.contains("requires ready phase"), "{err}");
+
+        // Refused even in "ready" phase if projector is not installed.
+        instance.set_phase("ready").unwrap();
+        let err = super::request(&home, RuntimeControlRequest::EePolicies)
+            .err()
+            .expect("ee_policies must refuse without projector");
+        assert!(err.contains("not installed"), "{err}");
+
+        // Install projector and verify exact pid + started_at_unix_ms + projection.
+        let expected = octopus_app_server::EePolicyProjectionSnapshot {
+            environments: vec![],
+            issues: vec!["probe-issue".to_string()],
+        };
+        let expected_clone = expected.clone();
+        let _ = projector_slot.set(Arc::new(move || Ok(expected_clone.clone())));
+
+        let Answer::Status(status) = super::request(&home, RuntimeControlRequest::Status).unwrap()
+        else {
+            panic!("status contract must stay intact");
+        };
+        let Answer::EePolicies(policies) =
+            super::request(&home, RuntimeControlRequest::EePolicies).unwrap()
+        else {
+            panic!("ee_policies must succeed when ready and installed");
+        };
+        assert_eq!(policies.pid, status.pid);
+        assert_eq!(policies.started_at_unix_ms, status.started_at_unix_ms);
+        assert_eq!(policies.projection, expected);
+
+        // Refused once runtime starts stopping.
+        let Answer::Status(_) = super::request(&home, RuntimeControlRequest::Stop).unwrap() else {
+            panic!("stop accepted");
+        };
+        let err = super::request(&home, RuntimeControlRequest::EePolicies)
+            .err()
+            .expect("ee_policies must refuse while stopping");
+        assert!(err.contains("stopping"), "{err}");
+
+        drop(server);
+        drop(instance);
     }
 }

@@ -51,75 +51,78 @@ pub fn scan_worker_interface_policies(
     interface_root: &Path,
     interfaces: &[(octopus_descriptors::DescriptorName, InterfaceDescriptor)],
 ) -> WorkerInterfacePolicyScan {
+    let root_dir = octopus_file_storage::regular::RootDir::open(interface_root);
     let mut policies = BTreeMap::new();
     let mut refusals = BTreeMap::new();
     for (_name, descriptor) in interfaces {
         let relative = Path::new(descriptor.id.as_str()).join("policy.json");
         let sidecar = interface_root.join(&relative);
-        let is_worker = interface_is_worker_pin(descriptor);
-        let bytes = match octopus_file_storage::regular::read_under(interface_root, &relative) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if is_worker {
+        let read_result = match &root_dir {
+            Ok(dir) => dir.read(&relative),
+            Err(_) => octopus_file_storage::regular::read_under(interface_root, &relative),
+        };
+        match evaluate_worker_interface_policy(descriptor, &sidecar, read_result) {
+            Ok(Some(policy)) => {
+                if policies.insert(policy.id.clone(), policy).is_some() {
                     refusals.insert(
                         descriptor.id.clone(),
-                        format!(
-                            "worker interface has no policy.json sidecar at {}; a worker pin without a ceiling forms no grant",
-                            sidecar.display()
-                        ),
+                        "duplicate worker interface policy".to_string(),
                     );
                 }
-                continue;
             }
-            Err(e) => {
-                refusals.insert(
-                    descriptor.id.clone(),
-                    format!(
-                        "worker interface policy sidecar {} is unreadable: {e}",
-                        sidecar.display()
-                    ),
-                );
-                continue;
+            Ok(None) => {}
+            Err(reason) => {
+                refusals.insert(descriptor.id.clone(), reason);
             }
-        };
-        if !is_worker {
-            refusals.insert(
-                descriptor.id.clone(),
-                "interface carries a policy.json worker sidecar but is not a system worker interface (interface_type=system, role=worker)".to_string(),
-            );
-            continue;
-        }
-        let policy: WorkerInterfacePolicy = match serde_json::from_slice(&bytes) {
-            Ok(policy) => policy,
-            Err(error) => {
-                refusals.insert(
-                    descriptor.id.clone(),
-                    format!("{}: {error}", sidecar.display()),
-                );
-                continue;
-            }
-        };
-        if policy.id != descriptor.id {
-            refusals.insert(
-                descriptor.id.clone(),
-                format!(
-                    "{}: identity mismatch — the folder pins interface '{}' but the policy declares '{}'",
-                    sidecar.display(),
-                    descriptor.id.as_str(),
-                    policy.id.as_str()
-                ),
-            );
-            continue;
-        }
-        if policies.insert(policy.id.clone(), policy).is_some() {
-            refusals.insert(
-                descriptor.id.clone(),
-                "duplicate worker interface policy".to_string(),
-            );
         }
     }
     WorkerInterfacePolicyScan { policies, refusals }
 }
+
+/// Evaluate one interface's optional `policy.json` sidecar bytes under the exact
+/// same fail-closed contract as [`scan_worker_interface_policies`].
+pub fn evaluate_worker_interface_policy(
+    descriptor: &InterfaceDescriptor,
+    sidecar: &Path,
+    read_result: std::io::Result<Vec<u8>>,
+) -> Result<Option<WorkerInterfacePolicy>, String> {
+    let is_worker = interface_is_worker_pin(descriptor);
+    let bytes = match read_result {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if is_worker {
+                return Err(format!(
+                    "worker interface has no policy.json sidecar at {}; a worker pin without a ceiling forms no grant",
+                    sidecar.display()
+                ));
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(format!(
+                "worker interface policy sidecar {} is unreadable: {e}",
+                sidecar.display()
+            ));
+        }
+    };
+    if !is_worker {
+        return Err(
+            "interface carries a policy.json worker sidecar but is not a system worker interface (interface_type=system, role=worker)".to_string(),
+        );
+    }
+    let policy: WorkerInterfacePolicy = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{}: {error}", sidecar.display()))?;
+    if policy.id != descriptor.id {
+        return Err(format!(
+            "{}: identity mismatch — the folder pins interface '{}' but the policy declares '{}'",
+            sidecar.display(),
+            descriptor.id.as_str(),
+            policy.id.as_str()
+        ));
+    }
+    Ok(Some(policy))
+}
+
 
 /// Surface every ceiling reference to an interface absent from the loaded
 /// registry as typed dangling boot evidence.
