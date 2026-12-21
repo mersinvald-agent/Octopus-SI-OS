@@ -428,6 +428,14 @@ struct SessionContextSnapshot {
 #[serde(transparent)]
 pub struct SessionPayload(Arc<serde_json::Value>);
 
+impl SessionPayload {
+    /// A non-owning identity for comparing immutable session prefixes.
+    /// Mutating a payload detaches it from all outstanding identities.
+    pub fn downgrade(&self) -> std::sync::Weak<serde_json::Value> {
+        Arc::downgrade(&self.0)
+    }
+}
+
 impl From<serde_json::Value> for SessionPayload {
     fn from(value: serde_json::Value) -> Self { Self(Arc::new(value)) }
 }

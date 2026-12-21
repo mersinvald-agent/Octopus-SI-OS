@@ -133,6 +133,7 @@ pub(crate) fn recover_codex_continuity_resolved(
                 bound.artifact.id
             ))
         })?;
+        let mut newest = None;
         for artifact in &session_artifacts[..historical_len] {
             if input_sources.contains(&artifact.source_artifact) { continue; }
             if is_foreign_provider_payload(&artifact.payload, provider_interface)? {
@@ -157,7 +158,10 @@ pub(crate) fn recover_codex_continuity_resolved(
                         "Codex historical continuity has no source movement sequence".to_string(),
                     )
                 })?;
-                candidates.observe_history(false, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
+                let entry = historical_state(raw, provider_interface, run)?;
+                if candidates.observe_history(false, source_movement_seq, entry)? {
+                    newest = Some((source_movement_seq, raw));
+                }
             }
             session_evidence.push(SessionContinuityEvidence {
                 label: &artifact.label,
@@ -166,21 +170,28 @@ pub(crate) fn recover_codex_continuity_resolved(
                 source_key,
             });
         }
+        if let Some((seq, raw)) = newest {
+            candidates.latest = Some(ContinuityCandidate {
+                current: false,
+                source_movement_seq: Some(seq),
+                state: parse_codex_continuity(raw, provider_interface, run)?,
+            });
+        }
     }
     candidates.finish(&session_evidence)
 }
 
-// Only the pure parse and pending hashes are reusable. Never cache a verdict
+// Only the validated generation and pending hashes are reusable. Never cache a verdict
 // about the session, the ledger, a binding or a generation.
 #[derive(Default)]
 struct HistoryCache {
     current: Option<CurrentFold>,
     entries: std::collections::HashMap<[u8; 32], Arc<HistoryEntry>>,
-    bytes: usize,
+    pending_hashes: usize,
 }
 
 struct HistoryEntry {
-    state: CodexContinuityState,
+    generation: u64,
     hashes: Vec<String>,
 }
 
@@ -197,27 +208,31 @@ fn historical_state(
     provider: &InterfaceId,
     run: &str,
 ) -> Result<Arc<HistoryEntry>, InterfaceDriverError> {
-    let bytes = serde_json::to_vec(raw)
-        .map_err(|e| InterfaceDriverError::Protocol(e.to_string()))?;
-    let key = *blake3::hash(&bytes).as_bytes();
+    use std::io::Write;
+    let mut hash = blake3::Hasher::new();
+    {
+        let mut out = std::io::BufWriter::new(&mut hash);
+        serde_json::to_writer(&mut out, &(provider, run, raw))
+            .map_err(|e| InterfaceDriverError::Protocol(e.to_string()))?;
+        out.flush().map_err(|e| InterfaceDriverError::Protocol(e.to_string()))?;
+    }
+    let key = *blake3::Hasher::finalize(&hash).as_bytes();
     if let Ok(Some(entry)) = HISTORY.try_with(|cache| cache.borrow().entries.get(&key).cloned()) {
-        if entry.state.provider_interface == *provider && entry.state.run == run {
-            return Ok(entry);
-        }
+        return Ok(entry);
     }
     let state = parse_codex_continuity(raw, provider, run)?;
-    let hashes = state.outstanding().map(|p| context_refresh::effect_hash(p))
+    let hashes = state.outstanding().map(context_refresh::effect_hash)
         .collect::<Result<Vec<_>, _>>()?;
-    let entry = Arc::new(HistoryEntry { state, hashes });
-    const LIMIT: usize = 32 * 1024 * 1024;
-    if bytes.len() <= LIMIT {
+    let entry = Arc::new(HistoryEntry { generation: state.context_generation, hashes });
+    const MAX_HASHES: usize = 32768;
+    if entry.hashes.len() <= MAX_HASHES {
         let _ = HISTORY.try_with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.entries.len() >= 8192 || cache.bytes + bytes.len() > LIMIT {
+            if cache.entries.len() >= 8192 || cache.pending_hashes + entry.hashes.len() > MAX_HASHES {
                 cache.entries.clear();
-                cache.bytes = 0;
+                cache.pending_hashes = 0;
             }
-            cache.bytes += bytes.len();
+            cache.pending_hashes += entry.hashes.len();
             cache.entries.insert(key, entry.clone());
         });
     }
@@ -240,25 +255,17 @@ impl ContinuityCandidates {
         } else {
             Vec::new()
         };
-        if self.record(candidate.current, candidate.source_movement_seq, &candidate.state, &hashes)? {
+        if self.record(candidate.current, candidate.source_movement_seq, candidate.state.context_generation, &hashes)? {
             self.latest = Some(candidate);
         }
         Ok(())
     }
 
-    fn observe_history(&mut self, current: bool, seq: u64, entry: Arc<HistoryEntry>) -> Result<(), InterfaceDriverError> {
-        if self.record(current, Some(seq), &entry.state, &entry.hashes)? {
-            self.latest = Some(ContinuityCandidate {
-                current,
-                source_movement_seq: Some(seq),
-                state: entry.state.clone(),
-            });
-        }
-        Ok(())
+    fn observe_history(&mut self, current: bool, seq: u64, entry: Arc<HistoryEntry>) -> Result<bool, InterfaceDriverError> {
+        self.record(current, Some(seq), entry.generation, &entry.hashes)
     }
 
-    fn record(&mut self, current: bool, seq: Option<u64>, state: &CodexContinuityState, hashes: &[String]) -> Result<bool, InterfaceDriverError> {
-        let generation = state.context_generation;
+    fn record(&mut self, current: bool, seq: Option<u64>, generation: u64, hashes: &[String]) -> Result<bool, InterfaceDriverError> {
         if !self.generations.insert(generation) {
             return Err(InterfaceDriverError::FailedClosed("Codex continuity has an ambiguous context generation".into()));
         }
@@ -270,7 +277,7 @@ impl ContinuityCandidates {
                 self.pending_sources.entry(hash.clone()).and_modify(|first| *first = (*first).min(seq)).or_insert(seq);
             }
         }
-        Ok(self.latest.as_ref().is_none_or(|latest| generation > latest.state.context_generation))
+        Ok(self.generations.last() == Some(&generation))
     }
 
     fn finish(self, evidence: &[SessionContinuityEvidence<'_>]) -> Result<Option<CodexContinuityState>, InterfaceDriverError> {
@@ -288,14 +295,29 @@ impl ContinuityCandidates {
     }
 }
 
-// Keep one verified current-session fold per life. SessionPayload is
-// copy-on-write: retaining a clone makes pointer equality an exact proof,
-// not an allocation address that could later be recycled.
+struct PrefixEntry {
+    source_movement_seq: Option<u64>,
+    source_artifact: ArtifactRef,
+    label: String,
+    payload: std::sync::Weak<serde_json::Value>,
+}
+
+impl From<&SessionContextArtifact> for PrefixEntry {
+    fn from(entry: &SessionContextArtifact) -> Self {
+        Self {
+            source_movement_seq: entry.source_movement_seq,
+            source_artifact: entry.source_artifact.clone(),
+            label: entry.label.clone(),
+            payload: entry.payload.downgrade(),
+        }
+    }
+}
+
 struct CurrentFold {
     provider: InterfaceId,
     run: String,
     labels: BTreeSet<String>,
-    prefix: Vec<SessionContextArtifact>,
+    prefix: Vec<PrefixEntry>,
     included: Vec<(usize, String)>,
     sources: BTreeSet<String>,
     candidates: ContinuityCandidates,
@@ -308,7 +330,7 @@ impl CurrentFold {
                 && old.source_artifact == new.source_artifact
                 && !excluded.contains(&old.source_artifact)
                 && old.label == new.label
-                && std::ptr::eq(&*old.payload, &*new.payload)
+                && old.payload.ptr_eq(&new.payload.downgrade())
         })
     }
 }
@@ -354,6 +376,7 @@ pub(crate) fn recover_codex_continuity_from_current_session(
     let mut reusable = session_artifacts.len() <= 32768;
     // An excluded terminal input is not part of this fold. Cache only
     // the preceding verified history; the next turn must process it.
+    let mut newest = None;
     let mut through = session_artifacts.len();
     for (index, artifact) in session_artifacts.iter().enumerate().skip(fold.prefix.len()) {
         if input_sources.contains(&artifact.source_artifact) {
@@ -386,9 +409,19 @@ pub(crate) fn recover_codex_continuity_from_current_session(
                     source_key
                 ))
             })?;
-            fold.candidates.observe_history(true, source_movement_seq, historical_state(raw, provider_interface, run)?)?;
+            let entry = historical_state(raw, provider_interface, run)?;
+            if fold.candidates.observe_history(true, source_movement_seq, entry)? {
+                newest = Some((source_movement_seq, raw));
+            }
         }
         fold.included.push((index, source_key));
+    }
+    if let Some((seq, raw)) = newest {
+        fold.candidates.latest = Some(ContinuityCandidate {
+            current: true,
+            source_movement_seq: Some(seq),
+            state: parse_codex_continuity(raw, provider_interface, run)?,
+        });
     }
     // Settlement depends on the current full evidence, not just generations.
     let evidence = fold.included.iter().map(|(index, key)| {
@@ -401,7 +434,7 @@ pub(crate) fn recover_codex_continuity_from_current_session(
     let result = fold.candidates.clone().finish(&evidence)?;
     if reusable {
         let _ = HISTORY.try_with(|cache| {
-            fold.prefix.extend_from_slice(&session_artifacts[fold.prefix.len()..through]);
+            fold.prefix.extend(session_artifacts[fold.prefix.len()..through].iter().map(PrefixEntry::from));
             cache.borrow_mut().current = Some(fold);
         });
     }
@@ -1174,6 +1207,9 @@ async fn history_cache_does_not_authorize_other_coordinates_or_changed_payload()
         assert!(recorded_generation_at_least(&session, &provider, "test", 2).unwrap());
         assert!(!recorded_generation_at_least(&session, &provider, "test", 3).unwrap());
         assert!(recorded_generation_at_least(&session, &provider, "other", 2).is_err());
+        session.swap(0, 1);
+        assert_eq!(recover(&session).unwrap().unwrap().context_generation, 2);
+        session.swap(0, 1);
         let mut broken = session.clone();
         broken[1].payload[CODEX_CONTINUITY_FIELD]["thread_id"] = "".into();
         assert!(recorded_generation_at_least(&broken, &provider, "test", 1).is_err());
@@ -1184,7 +1220,10 @@ async fn history_cache_does_not_authorize_other_coordinates_or_changed_payload()
         assert!(recover(&session).is_err());
         session[0].source_movement_seq = Some(1);
         assert!(recover(&session).is_ok());
+        drop(broken);
+        let old_payload = session[0].payload.downgrade();
         session[0].payload[CODEX_CONTINUITY_FIELD]["context_generation"] = 2.into();
+        assert!(old_payload.upgrade().is_none());
         assert!(recover(&session).is_err());
         state["thread_id"] = "".into();
         assert!(historical_state(&state, &provider, "test").is_err());

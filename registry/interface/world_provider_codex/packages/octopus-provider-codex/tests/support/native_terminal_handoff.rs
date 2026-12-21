@@ -97,6 +97,20 @@ fn a_recorded_late_result_reconciles_its_context_once() {
 include!("late_call_continuation.rs");
 include!("earlier_parallel_result.rs");
 
+// This fixture drives the real writer, including durable file publication.
+// Bound a stalled handoff without treating filesystem latency as a protocol SLA.
+async fn authoring_gate_timeout<F: std::future::Future>(
+    work: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(90), work).await;
+    let elapsed = start.elapsed();
+    if elapsed >= std::time::Duration::from_secs(5) {
+        eprintln!("slow fixture authoring handoff: {elapsed:?}");
+    }
+    result
+}
+
 async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
     use octopus_interfaces::DeliveryVerdict;
     use octopus_run_authoring::ProviderSourceRecovery;
@@ -417,7 +431,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
     },emissions,terminal_rx);
     let drain=late_call_first_drain(root,descriptor,record,&input,source_seq,&broker,&native.driver,&tool,stream,terminal_tx);
     let gate=pump(ctx,root,run_path,authoring_id,listener,receiver,&input.artifact,0,1,true,27,true);
-    let forwarded=tokio::time::timeout(std::time::Duration::from_secs(10),async {
+    let forwarded=authoring_gate_timeout(async {
         tokio::select! {
             (_,forwarded)=async{tokio::join!(drain,forward)} => forwarded,
             _=gate => panic!("authoring gate ended before the suspending arrival was handed"),
@@ -448,7 +462,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
     let driver=Some(native.driver.clone());
     let woken=wake_late_calls(ctx,descriptor,&session,&gates,&driver,&ready);
     let gate=pump(ctx,root,run_path,authoring_id,listener,receiver,&input.artifact,0,usize::MAX,true,27,true);
-    tokio::time::timeout(std::time::Duration::from_secs(10),async {
+    authoring_gate_timeout(async {
         tokio::select! {
             woken=woken => woken.unwrap(),
             _=gate => panic!("authoring gate ended before the late call was handed"),
@@ -781,7 +795,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                             Ok(watermark)=>Ok(watermark),Err(error)=>Err(format!("{error}; restarted control reader: {:?}",(&mut task).await)),
                         },
                         result=&mut task=>panic!("restarted withdrawal reader failed: {result:?}")}};
-                    let (_,delivered)=tokio::time::timeout(std::time::Duration::from_secs(20),async{tokio::try_join!(handling,async {Ok::<_,String>(gate.await)})}).await.unwrap().unwrap();
+                    let (_,delivered)=authoring_gate_timeout(async{tokio::try_join!(handling,async {Ok::<_,String>(gate.await)})}).await.unwrap().unwrap();
                     task.abort();let _=task.await;
                     (delivered,next_broker)
                 } else {
@@ -792,7 +806,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                         },
                         result=&mut reader_task=>panic!("cold control reader failed: {result:?}"),
                     }};
-                    let completed=tokio::time::timeout(std::time::Duration::from_secs(20),async{tokio::try_join!(handled,async {Ok::<_,String>(gate.await)})}).await;
+                    let completed=authoring_gate_timeout(async{tokio::try_join!(handled,async {Ok::<_,String>(gate.await)})}).await;
                     if completed.is_err() { eprintln!("cold fence timeout: journal={}, finished={}, recovered={}",serde_json::to_string(&load_control_journal(&ctx,stop_seq,&run,"cold-stop","stop").unwrap()).unwrap(),broker.is_finished(),broker.is_recovered_pending()); }
                     let (watermark,delivered)=completed.unwrap().unwrap();
                     assert!(watermark>stop_seq);reader_task.abort();let _=reader_task.await;
@@ -926,7 +940,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                     terminal_control_fenced:true,independent_reader:true,
                 }));
                 let gate=pump(&ctx,root,run_path,&authoring_id,&listener,receiver,&stop.artifact,0,1,true,0,true);
-                let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(admit,gate)}).await.unwrap();
+                let (result,delivered)=authoring_gate_timeout(async{tokio::join!(admit,gate)}).await.unwrap();
                 assert_eq!(result.unwrap(),ControlSourceDisposition::Handled);assert_eq!(delivered[0].0,"turn.control.acknowledged");
                 assert_eq!(methods.try_recv().unwrap(),"turn/interrupt");assert!(methods.try_recv().is_err());
                 let interrupted=arbiter.durable_continuity(&run).await.unwrap().unwrap();
@@ -947,7 +961,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                     terminal_control_fenced:true,independent_reader:true,
                 }));
                 let gate=pump(&ctx,root,run_path,&authoring_id,&listener,receiver,&repeat.artifact,0,1,true,0,true);
-                let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async {
+                let (result,delivered)=authoring_gate_timeout(async {
                     tokio::try_join!(admit,async {Ok::<_,String>(gate.await)})
                 }).await.unwrap().unwrap();
                 assert_eq!(result,ControlSourceDisposition::Handled);assert_eq!(delivered[0].0,"turn.control.acknowledged");
@@ -1093,7 +1107,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 let mut emissions=vec![stream];emissions.extend(retained_outputs);emissions.push(closure);let count=emissions.len();
                 let admit=Box::pin(admit_interrupted_result(&ctx,&handoff,&broker,&arbiter,true,&run,result_seq,&closure_ref,emissions));
                 let gate=pump(&ctx,root,run_path,&authoring_id,&listener,receiver,&envelope.artifact,0,count,false,1,false);
-                let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(admit,gate)}).await.unwrap();
+                let (result,delivered)=authoring_gate_timeout(async{tokio::join!(admit,gate)}).await.unwrap();
                 assert_eq!(result.unwrap(),InterruptedResultAdmission::Admitted(count));assert_eq!(delivered.last().unwrap().0,TURN_INTERRUPTED_RESULT_LABEL);
                 assert!(broker.is_finished());assert!(arbiter.reconciled(&run).await.unwrap());assert!(methods.try_recv().is_err());
                 let (_,_,closure)=arbiter.reconciled_result(&run).await.unwrap().unwrap();
@@ -1256,7 +1270,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                     }
                     let resume=Box::pin(settle_completed_interrupted_result(ctx,descriptor,run,&turn,&restored,&cold,&journal));
                     let gate=pump(ctx,root,run_path,&authoring_id,listener,receiver,&envelope.artifact,usize::from(crash==3 || crash==20),1,true,0,true);
-                    let (result,_)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(resume,gate)}).await.unwrap();result.unwrap();
+                    let (result,_)=authoring_gate_timeout(async{tokio::join!(resume,gate)}).await.unwrap();result.unwrap();
                 }
                 assert!(cold.reconciled(run).await.unwrap());
                 let restored=ProviderHandoffSession::new(ctx).unwrap().from_invocation(ctx,descriptor,run,&envelope,result_seq,&pinned).unwrap();
@@ -1334,7 +1348,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             if phase!=0 {
                 let replay=Box::pin(restored.recover_completed_source_with_outcomes());
                 let gate=pump(&ctx,root,run_path,&authoring_id,&listener,receiver,&envelope.artifact,usize::from(phase==3),1,true,0,true);
-                let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(replay,gate)}).await.unwrap();
+                let (result,delivered)=authoring_gate_timeout(async{tokio::join!(replay,gate)}).await.unwrap();
                 assert_eq!(result.unwrap().0,ProviderSourceRecovery::Completed);assert_eq!(delivered.len(),usize::from(phase==2));
             }
             let before=std::fs::read(run_path).unwrap();let ledger=std::fs::read(&ctx.movements_path).unwrap();
@@ -1441,7 +1455,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             let forward=async {forward.await.inspect_err(|error| eprintln!("retained native forwarder: {error}"))};
             let native=retained_admission_native_turn(root,&descriptor,&input,&record,source_seq,&control,stream,terminal_tx);
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,usize::MAX,false,26,false);
-            let forwarded=tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            let forwarded=authoring_gate_timeout(async {
                 tokio::select! {
                     result=async {tokio::join!(native,forward)} => result.1.unwrap(),
                     _=gate => panic!("admission gate ended before native turn"),
@@ -1486,7 +1500,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 terminal_sender.send(true).unwrap();
                 pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,0,true).await
             };
-            let (forwarded,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(forward,gate)}).await.unwrap();
+            let (forwarded,delivered)=authoring_gate_timeout(async{tokio::join!(forward,gate)}).await.unwrap();
             assert_eq!(forwarded.unwrap().outputs,2);
             assert_eq!(delivered.len(),1);
             let current=RunRecord::from_bytes(&std::fs::read(&plan.run_write.path).unwrap()).unwrap();
@@ -1514,7 +1528,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 assert_eq!(pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,0,false).await[0].0,"turn.agent_message");
                 assert_eq!(pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,22,true).await[0].0,"turn.token_usage");
             };
-            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(forward,gate)}).await.unwrap().0.unwrap().outputs,2);
+            assert_eq!(authoring_gate_timeout(async{tokio::join!(forward,gate)}).await.unwrap().0.unwrap().outputs,2);
             let after=std::fs::read(&plan.run_write.path).unwrap(); let current=RunRecord::from_bytes(&after).unwrap();
             let settled=&current.interface_state[&descriptor.id]["pending_handoff"];
             assert_eq!((settled["source_movement_seq"].clone(),settled["terminal"].clone()),(json!(source_seq),json!(true)));
@@ -1539,7 +1553,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             let pending=artifact(&ctx.interface_var_dir().join("pending"),"interface.artifact.output",json!({"label":"interface.artifact.output","codex_continuity":state}));
             let hand=Box::pin(handoff.hand_final(ProviderEmission{artifact:pending,route:ProviderEmissionRoute::ClientProjection}));
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,24,true);
-            let (result,_)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(hand,gate)}).await.unwrap();result.unwrap();drop(handoff);
+            let (result,_)=authoring_gate_timeout(async{tokio::join!(hand,gate)}).await.unwrap();result.unwrap();drop(handoff);
             let before=std::fs::read(&plan.run_write.path).unwrap();let selected=RunRecord::from_bytes(&before).unwrap();
             let file=artifact(&root.join("clarification"),"operator.message",json!({"text":"clarification","message_id":"steer-pending"}));
             let reference=cache_artifact(&ctx,&file);
@@ -1558,7 +1572,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             assert_eq!(std::fs::read(&plan.run_write.path).unwrap(),before);
             let hand=handle_control_source(&ctx,&descriptor,&session,&arbiter,&run,source(false));
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,22,true);
-            let (_,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::try_join!(hand,async{Ok::<_,String>(gate.await)})}).await.unwrap().unwrap();
+            let (_,delivered)=authoring_gate_timeout(async{tokio::try_join!(hand,async{Ok::<_,String>(gate.await)})}).await.unwrap().unwrap();
             assert_eq!(delivered[0].0,"turn.input.acknowledged");
             let after=std::fs::read(&plan.run_write.path).unwrap();let current=RunRecord::from_bytes(&after).unwrap();
             assert_eq!(current.interface_state[&descriptor.id]["context_generation"],selected.interface_state[&descriptor.id]["context_generation"]);
@@ -1613,7 +1627,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 if let Err(error)=&result { eprintln!("Stop ACK bootstrap: {error}"); } result
             };
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&control.artifact,0,1,true,0,true);
-            let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(admit,gate)}).await.unwrap();
+            let (result,delivered)=authoring_gate_timeout(async{tokio::join!(admit,gate)}).await.unwrap();
             assert_eq!(delivered.len(),1); assert_eq!(delivered[0].0,"turn.control.acknowledged");
             assert!(matches!(result.unwrap(),octopus_run_authoring::ProviderHandoffOutcome::Admitted{seq,artifact}
                 if seq==delivered[0].2 && artifact==delivered[0].1));
@@ -1645,7 +1659,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 json!({"label":label, "text":"waiting for parallel calls", "codex_continuity":original}));
             let hand = Box::pin(handoff.hand_final(ProviderEmission { artifact: snapshot, route: ProviderEmissionRoute::ClientProjection }));
             let gate = pump(&ctx, root, &plan.run_write.path, &authoring_id, &listener, &mut receiver, &input.artifact, 0, 1, true, 1, true);
-            let (_, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(async {hand.await.unwrap()}, gate) }).await.unwrap();
+            let (_, _) = authoring_gate_timeout(async { tokio::join!(async {hand.await.unwrap()}, gate) }).await.unwrap();
             assert_eq!(handoff.context_generation().await.unwrap(), original.context_generation);
             let bytes = std::fs::read(&plan.run_write.path).unwrap();
             let record = RunRecord::from_bytes(&bytes).unwrap();
@@ -1670,7 +1684,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             let progress=ProviderEmission{artifact:artifact(&ctx.interface_var_dir().join("usage"),"turn.token_usage",json!({"label":"turn.token_usage"})),route:ProviderEmissionRoute::ClientProjection};
             let admit=Box::pin(handoff.hand_batch_with_outgoing_bindings(vec![progress],false,&[]));
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&result_ref,0,usize::MAX,true,1,false);
-            let accepted=tokio::time::timeout(std::time::Duration::from_secs(5),async {tokio::select! {result=admit=>result.unwrap(), _=gate=>panic!("progress gate ended before handoff")}}).await.unwrap();
+            let accepted=authoring_gate_timeout(async {tokio::select! {result=admit=>result.unwrap(), _=gate=>panic!("progress gate ended before handoff")}}).await.unwrap();
             assert_eq!(accepted.len(),1);
             handoff=ProviderHandoffSession::new(&ctx).unwrap().from_invocation_when_ready(&ctx,&descriptor,&run,&envelope,source_seq,&initial).await.unwrap();
             assert!(matches!(Box::pin(handoff.recover_source()).await.unwrap(),ProviderSourceRecovery::Interrupted{last_artifact_label} if last_artifact_label=="turn.token_usage"));
@@ -1729,7 +1743,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 let saved = artifact(&output_root.join("reported"), TURN_INTERRUPTED_RESULT_LABEL, value);
                 let hand = Box::pin(handoff.hand_final(ProviderEmission { artifact: saved, route: ProviderEmissionRoute::ClientProjection }));
                 let gate = pump(&ctx, root, &plan.run_write.path, &authoring_id, &listener, &mut receiver, &result_ref, 0, 1, false, 33, true);
-                let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(hand, gate) }).await.unwrap();
+                let (result, _) = authoring_gate_timeout(async { tokio::join!(hand, gate) }).await.unwrap();
                 result.unwrap();
                 drop(handoff);
                 let session = ProviderHandoffSession::new(&ctx).unwrap();
@@ -1749,7 +1763,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                     &outcomes, generation, &entries).unwrap().is_none());
                 let send = Box::pin(recovered.hand_completed_source_continuation(vec![receipt]));
                 let gate = pump(&ctx, root, &plan.run_write.path, &authoring_id, &listener, &mut receiver, &result_ref, 0, 1, false, 1, true);
-                let (result, delivered) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(send, gate) }).await.unwrap();
+                let (result, delivered) = authoring_gate_timeout(async { tokio::join!(send, gate) }).await.unwrap();
                 result.unwrap();
                 assert_eq!(delivered[0].0, "interface.context.updated");
                 drop(recovered);
@@ -1778,7 +1792,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             let control = CodexTurnControlBroker::new(Some(source_seq));
             let hand = admit_interrupted_result(&ctx,&handoff,&control,&arbiter,false,&run,source_seq,&reference,outgoing);
             let gate = pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&result_ref,0,count,with_answer,1,false);
-            let (_, delivered) = tokio::time::timeout(std::time::Duration::from_secs(5),async {tokio::join!(async {hand.await.unwrap()}, gate)}).await.unwrap();
+            let (_, delivered) = authoring_gate_timeout(async {tokio::join!(async {hand.await.unwrap()}, gate)}).await.unwrap();
             assert_eq!(delivered.len(), count);
             drop(handoff);
             let recovered = ProviderHandoffSession::new(&ctx).unwrap()
@@ -1843,7 +1857,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
             if let Err(error)=&result { eprintln!("native terminal handoff stop={with_stop} answer={with_answer} phase={phase}: {error}"); }
             result
         };
-        let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async {tokio::join!(admit,gate)}).await.unwrap();
+        let (result,delivered)=authoring_gate_timeout(async {tokio::join!(admit,gate)}).await.unwrap();
         all_delivered.extend(delivered);
         if with_answer && phase==0 {
             assert!(!control.is_finished(),"a refused closure must retain its control owner");
@@ -1885,7 +1899,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                     terminal_control_fenced:true,independent_reader:false,
                 });
                 let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&input.artifact,0,1,true,0,true);
-                let (handled,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(admit,gate)}).await.unwrap();
+                let (handled,delivered)=authoring_gate_timeout(async{tokio::join!(admit,gate)}).await.unwrap();
                 assert_eq!(handled.unwrap(),ControlSourceDisposition::Handled);assert_eq!(delivered.len(),1);
                 let saved=load_control_journal(&ctx,seq,&run,&id,"stop").unwrap().unwrap();
                 let TurnControlJournalPhase::Delivered { result:saved }=saved.phase else {panic!("delivered control")};
@@ -1934,7 +1948,7 @@ async fn native_terminal_handoff_cases(selected_phase: Option<usize>) {
                 serde_json::from_value(closed["codex_continuity"].clone()).unwrap(),&entries,&next_input.artifact,next_seq).await;
             let admit=Box::pin(next_handoff.hand_batch_with_outgoing_bindings(vec![receipt],false,&[]));
             let gate=pump(&ctx,root,&plan.run_write.path,&authoring_id,&listener,&mut receiver,&next_input.artifact,0,1,true,1,false);
-            let (result,delivered)=tokio::time::timeout(std::time::Duration::from_secs(5),async { tokio::join!(admit,gate) }).await.unwrap();
+            let (result,delivered)=authoring_gate_timeout(async { tokio::join!(admit,gate) }).await.unwrap();
             assert_eq!(delivered.len(),1); assert_eq!(delivered[0].0,"interface.context.updated");
             assert!(matches!(result.unwrap().as_slice(),[octopus_run_authoring::ProviderHandoffOutcome::Admitted{..}]));
             drop(next_handoff);

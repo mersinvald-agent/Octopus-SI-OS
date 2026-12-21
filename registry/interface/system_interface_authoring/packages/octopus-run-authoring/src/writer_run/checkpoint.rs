@@ -251,83 +251,48 @@ fn verify_dependencies(
     // only. Check the fully hydrated movement against the authenticated read;
     // missing/stale hints fall back to the original checked reader.
     let mut checked = BTreeSet::new();
-    let mut unique_deps = Vec::with_capacity(d.reads.len());
+    let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
     for dep in &d.reads {
-        if checked.insert(ledger_rows::replay::proof::digest(dep)?) {
-            unique_deps.push(dep);
+        if !checked.insert(ledger_rows::replay::proof::digest(dep)?) {
+            continue;
         }
-    }
-    let verify_dep_slice = |slice: &[&Dependency],
-                            local_reader: &mut FileCheckedRunReader<'_>,
-                            index: Option<&LedgerSqliteReader>|
-     -> Result<(), String> {
-        for &dep in slice {
-            if let Dependency::Row(seq, expected) = dep {
-                let matched = (|| {
-                    let row = index?.movement_row_range(*seq).ok()??;
-                    if row.seq != *seq || row.start_offset >= row.end_offset || row.end_offset > end
-                    {
-                        return None;
-                    }
-                    local_reader
-                        .reader
-                        .seek(std::io::SeekFrom::Start(row.start_offset))
-                        .ok()?;
-                    let BoundedLedgerRow::Complete(bytes) = read_bounded_ledger_row(
-                        &mut local_reader.reader,
-                        l.max_control_frame_bytes,
-                    )
-                    .ok()?
-                    else {
-                        return None;
-                    };
-                    if local_reader.reader.stream_position().ok()? != row.end_offset {
-                        return None;
-                    }
-                    let m = local_reader
-                        .rows
-                        .decoder
-                        .decode(&bytes, *seq as usize)
-                        .ok()?;
-                    (m.seq.0 == *seq
-                        && ledger_rows::replay::proof::digest(&Some(m)).ok()? == *expected)
-                        .then_some(())
-                })();
-                if matched.is_some() {
-                    continue;
+        if let Dependency::Row(seq, expected) = dep {
+            let matched = (|| {
+                let row = index.as_ref()?.movement_row_range(*seq).ok()??;
+                if row.seq != *seq || row.start_offset >= row.end_offset || row.end_offset > end
+                {
+                    return None;
                 }
+                reader
+                    .reader
+                    .seek(std::io::SeekFrom::Start(row.start_offset))
+                    .ok()?;
+                let BoundedLedgerRow::Complete(bytes) = read_bounded_ledger_row(
+                    &mut reader.reader,
+                    l.max_control_frame_bytes,
+                )
+                .ok()?
+                else {
+                    return None;
+                };
+                if reader.reader.stream_position().ok()? != row.end_offset {
+                    return None;
+                }
+                let m = reader
+                    .rows
+                    .decoder
+                    .decode(&bytes, *seq as usize)
+                    .ok()?;
+                (m.seq.0 == *seq
+                    && ledger_rows::replay::proof::digest(&Some(m)).ok()? == *expected)
+                    .then_some(())
+            })();
+            if matched.is_some() {
+                continue;
             }
-            local_reader.snapshot_bytes = 0;
-            dep.check(local_reader)?;
         }
-        Ok(())
-    };
-    let workers = checkpoint_verify_workers(unique_deps.len());
-    if workers <= 1 {
-        let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
-        verify_dep_slice(&unique_deps, &mut reader, index.as_ref())?;
-    } else {
-        let chunk_size = unique_deps.len().div_ceil(workers);
-        let evidence_ref = &evidence;
-        std::thread::scope(|scope| -> Result<(), String> {
-            let handles: Vec<_> = unique_deps
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || -> Result<(), String> {
-                        let mut local_reader =
-                            FileCheckedRunReader::open(evidence_ref, None)?.with_provider_context(ctx);
-                        let index = LedgerSqliteReader::open(&ctx.ledger_index_path).ok();
-                        verify_dep_slice(chunk, &mut local_reader, index.as_ref())
-                    })
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| "writer checkpoint dependency verifier thread panicked".to_string())??;
-            }
-            Ok(())
-        })?;
+        reader.snapshot_bytes = 0;
+        dep.check(&mut reader)?;
     }
     drop(phase);
     let _timer = crate::HandoffTimer::start("checkpoint_dynamic_settlements");

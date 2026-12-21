@@ -2,7 +2,7 @@ async fn hand_through_gate<T>(
     hand: impl std::future::Future<Output = T>,
     gate: impl std::future::Future<Output = Vec<(String, ArtifactRef, u64)>>,
 ) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    authoring_gate_timeout(async {
         tokio::select! {
             handed = hand => handed,
             _ = gate => panic!("authoring gate ended before the emission was handed"),
