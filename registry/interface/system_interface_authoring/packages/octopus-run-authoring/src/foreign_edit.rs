@@ -46,9 +46,18 @@ pub(super) fn proven_writes(
 ) -> Result<Vec<ProvenWrite>, String> {
     let mut calls: BTreeMap<(InterfaceId, String), AdmittedCall> = BTreeMap::new();
     let mut writes = Vec::new();
-    for &seq in candidates {
-        let movement = reader.admitted_movement(seq)?
-            .ok_or("a run-record write candidate left the durable ledger")?;
+    // Bound the number of hydrated grants retained during a long replay.
+    const BATCH: usize = 8;
+    let mut rows = Vec::new().into_iter();
+    for (index, &seq) in candidates.iter().enumerate() {
+        if rows.len() == 0 {
+            let batch = &candidates[index..candidates.len().min(index + BATCH)];
+            rows = reader.admitted_candidates(batch)?.into_iter();
+            if rows.len() != batch.len() {
+                return Err("incomplete run-record write candidate batch".into());
+            }
+        }
+        let movement = rows.next().ok_or("missing run-record write candidate")?;
         if movement.seq.0 != seq {
             return Err("a run-record write candidate changed its ledger position".into());
         }

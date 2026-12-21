@@ -308,9 +308,12 @@ async function inspectLocalPackageDrift(options) {
       } catch (error) {
         if (error.code !== "ENOENT" && !String(error.message).includes("ENOENT")) row.issues.push(issue("unreadable_owner", key));
       }
+      const shipped = baseline.source_files && new Set(baseline.source_files.map(file => file.path));
       for (const relative of [...new Set([...saved.keys(), ...current.keys()])].sort(compareSnapshotPaths)) {
         const before = saved.get(relative), now = current.get(relative);
-        if (!before && now && isMemberDataPath(member, relative)) continue;
+        // Carried installation data can appear in materialized_files without
+        // becoming package-owned. Keep comparing files shipped at install.
+        if (isMemberDataPath(member, relative) && (shipped ? !shipped.has(relative) : !before && now)) continue;
         if (sameOwnedFile(before, now)) continue;
         row.files.push({ registry_kind: baseline.registry_kind, owner: baseline.owner, path: relative,
           reason: !before ? "added" : !now ? "missing" : before.mode !== now.mode ? "mode_changed" : "modified" });

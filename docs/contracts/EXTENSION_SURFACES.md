@@ -244,6 +244,9 @@ provider-supplied retry timing. Codex retries transient failures within the desc
 CLI descriptor declares zero: its request deadline ends the turn, without
 replaying the CLI through native stream retries. The CLI and bridge share the
 declared `transport.request_timeout_ms`; expiry returns the deadline in the error.
+The same budget bounds stream silence for local and remote upstreams. A stalled
+stream is reported as a transient server failure, not an incomplete answer;
+the native retry limit still applies.
 The bridge serves no hosted web search:
 runs search through Octopus's own `web.search` and `web.extract`.
 

@@ -8,7 +8,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const nativeFiles = require("../electron/nativeFiles.cjs");
 const { spawnSync, execFileSync } = require("node:child_process");
-const { registerLocalPackageMutationGuard, installLocalPackages, repairLocalPackages, removeLocalPackages, readLocalPackageCatalog, recoverLocalPackageTransactions } = require("../electron/localPackages.cjs");
+const { registerLocalPackageMutationGuard, installLocalPackages, repairLocalPackages, removeLocalPackages, readLocalPackageCatalog, inspectLocalPackageDrift, recoverLocalPackageTransactions } = require("../electron/localPackages.cjs");
 const { assertDeclaredGeneratedOutput, isGeneratedSourcePath, readGeneratedSourcePaths } = require("./generated-source-boundary.cjs");
 const { validatePublicPayload } = require("./publication-lib.cjs");
 
@@ -234,6 +234,14 @@ async function dataDirectoryFixture(root) {
     assert.equal((await fs.stat(ownerFile(roots, true, relative))).mode & 0o777, 0o600);
   }
   assert.deepEqual(JSON.parse(await fs.readFile(ownerFile(roots, true, "entries/shipped.json"))), { id: "shipped", text: "two" });
+  // A repair carries installation data into its materialized receipt. Subsequent
+  // publication of a withdrawal must not make that data package-owned.
+  const memoryPath = "entries/memory-001.json";
+  const withdrawn = Buffer.from('{"id":"memory-001","note":"remembered","state":"withdrawn"}\n');
+  await fs.writeFile(ownerFile(roots, true, memoryPath), withdrawn);
+  const mutableReport = await inspectLocalPackageDrift(roots);
+  assert.deepEqual(mutableReport.packages.find(row => row.id === "fixture").files, []);
+  assert.deepEqual(await fs.readFile(ownerFile(roots, true, memoryPath)), withdrawn);
   current = await record(roots);
   assert.equal(current.update_available, false);
   assert.deepEqual(current.local_changes, []);
@@ -241,13 +249,17 @@ async function dataDirectoryFixture(root) {
   await json(ownerFile(roots, false, "entries/shipped.json"), { id: "shipped", text: "three" });
   current = await record(roots);
   assert.deepEqual(current.local_changes.map(change => [change.path, change.change]), [["entries/shipped.json", "modified"]]);
+  const shippedReport = await inspectLocalPackageDrift(roots);
+  assert.equal(shippedReport.ok, false);
+  assert.deepEqual(shippedReport.packages.find(row => row.id === "fixture").files.map(row => [row.path, row.reason]),
+    [["entries/shipped.json", "modified"]]);
   await assert.rejects(repair(roots, "fixture_data_repair_002"), /local changes|unowned JSON changes/);
   assert.equal(JSON.parse(await fs.readFile(ownerFile(roots, true, "entries/shipped.json"))).text, "hand edited");
   await fs.rm(ownerFile(roots, true, "entries/shipped.json"));
   current = await record(roots);
   assert.deepEqual(current.local_changes.map(change => [change.path, change.change]), [["entries/shipped.json", "removed"]]);
   await assert.rejects(repair(roots, "fixture_data_repair_003"), /local changes/);
-  assert.deepEqual(await fs.readFile(ownerFile(roots, true, "entries/memory-001.json")), Buffer.from(runtime["entries/memory-001.json"]));
+  assert.deepEqual(await fs.readFile(ownerFile(roots, true, memoryPath)), withdrawn);
 }
 
 async function run() {

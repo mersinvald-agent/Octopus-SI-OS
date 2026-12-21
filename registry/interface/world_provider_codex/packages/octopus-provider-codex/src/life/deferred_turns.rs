@@ -514,6 +514,75 @@ pub(crate) fn independent_provider_input(ctx: &InterfaceLiftContext, turn: &Queu
     octopus_run_authoring::independent_provider_input(&record, &ctx.interface, &runtime.checkpoint)
 }
 
+// Admission and journal removal are separate durable effects. On restart
+// check the committed queue in one pass, before trying any input again.
+// A later attempt need not produce the same diagnostic text.
+pub(crate) fn recover_failed_deferred_turns(
+    ctx: &InterfaceLiftContext,
+    turns: &mut BTreeMap<u64, DeferredProviderTurn>,
+    committed_before: u64,
+) -> Result<(), String> {
+    let Some((&first, _)) = turns.range(..committed_before).next() else { return Ok(()); };
+    let (mut file, length, limit) = open_arbitration_snapshot(ctx)?;
+    let decoder = DurableMovementDecoder::for_log(&ctx.movements_path);
+    let (offset, expected) = authoritative_source_scan_start(ctx, &mut file, length, limit, &decoder, first);
+    let mut retired = std::collections::BTreeSet::new();
+    // load_deferred_provider_turns already validated each source and its
+    // grant. Decode only this provider's arrivals in the intervening tail.
+    scan_scoped_snapshot(ctx, &mut file, length, limit, &decoder, offset, expected, None, Some(first), |movement| {
+        let seq = movement.seq.0;
+        if seq <= first { return Ok(None::<()>); }
+        if movement.kind != MovementKind::InterfaceArrival || movement.from != Endpoint::Interface(ctx.interface.clone()) {
+            return Ok(None);
+        }
+        let Some(reference) = movement.artifact.as_ref() else { return Ok(None); };
+        if !artifact_ref_has_label(reference, crate::handler::TURN_ERROR_LABEL) {
+            return Ok(None);
+        }
+        let (_, bytes) = read_pinned_provider_artifact(ctx, reference, "deferred source error")?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        if value["label"] == crate::handler::TURN_ERROR_LABEL && value["will_retry"] == false
+            && let Some(source) = value["additional_details"]["source_movement_seq"].as_u64()
+            && source < seq && source < committed_before
+            && let Some(deferred) = turns.get(&source)
+            && movement_is_artifact_admission(ctx, &deferred.run, reference, &movement)
+        {
+            retired.insert(source);
+        }
+        Ok(None)
+    })?;
+    ensure_arbitration_snapshot_length(ctx, &file, length)?;
+    for seq in retired {
+        remove_deferred_provider_turn(ctx, seq)?;
+        tracing::warn!(interface = ctx.interface.as_str(), run = turns[&seq].run.as_str(), seq,
+            "retired stale deferred provider turn after admitted terminal error");
+        turns.remove(&seq);
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_or_close_deferred(
+    ctx: &InterfaceLiftContext,
+    descriptor: &InterfaceDescriptor,
+    deferred: &DeferredProviderTurn,
+    controls: &ActiveTurnControls,
+) -> Result<Option<DeferredTurnReadiness>, String> {
+    match prepare_deferred_provider_turn(ctx, descriptor, &deferred.run, deferred, controls).await {
+        Ok(state) => Ok(Some(state)),
+        Err(error) if ctx.cancel.is_cancelled() => Err(error),
+        Err(error) => {
+            let seq = deferred.turn.seq;
+            let message = format!("provider could not resume queued movement {seq}: {error}");
+            report_provider_source_failure(ctx, &deferred.run, seq, &message).await
+                .map_err(|failure| format!("{message}; recording the failure also failed: {failure}"))?;
+            remove_deferred_provider_turn(ctx, seq)?;
+            tracing::warn!(interface = ctx.interface.as_str(), run = deferred.run.as_str(), seq, %error,
+                "retired refused deferred provider turn after recording failure");
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) async fn prepare_deferred_provider_turn(
     ctx: &InterfaceLiftContext,
     descriptor: &InterfaceDescriptor,

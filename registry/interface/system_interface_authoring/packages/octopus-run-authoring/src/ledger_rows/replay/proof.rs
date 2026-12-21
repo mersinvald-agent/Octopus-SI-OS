@@ -242,6 +242,13 @@ impl CheckedRunEvidenceReader for Trace<'_> {
         self.note(Read::Snapshot(*h, ContentHash::of_bytes(&v)));
         Ok(v)
     }
+    fn admitted_candidates(&mut self, sequences: &[u64]) -> Result<Vec<Movement>, String> {
+        let rows = self.inner.admitted_candidates(sequences)?;
+        for row in &rows {
+            self.note(Read::Row(row.seq.0, digest(&Some(row))?));
+        }
+        Ok(rows)
+    }
     fn admitted_movement(&mut self, s: u64) -> Result<Option<Movement>, String> {
         let v = self.inner.admitted_movement(s)?;
         self.note(Read::Row(s, digest(&v)?));

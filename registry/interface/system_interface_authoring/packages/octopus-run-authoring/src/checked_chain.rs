@@ -30,6 +30,11 @@ pub trait CheckedRunEvidenceReader {
         self.artifact(reference).map(|(_, payload)| payload)
     }
     fn admitted_movement(&mut self, seq: u64) -> Result<Option<Movement>, String> { self.movement(seq) }
+    /// Full movements in request order, without advancing the chain fold.
+    fn admitted_candidates(&mut self, sequences: &[u64]) -> Result<Vec<Movement>, String> {
+        sequences.iter().map(|&seq| self.admitted_movement(seq)?
+            .ok_or_else(|| "a run-record write candidate left the durable ledger".into())).collect()
+    }
     fn visit_admitted_prefix(&mut self, before_seq: u64, visitor: &mut dyn FnMut(&Movement) -> Result<(), String>) -> Result<(), String> {
         for sequence in 0..before_seq {
             let row = self.admitted_movement(sequence)?.ok_or("checked evidence prefix is incomplete")?;
@@ -304,6 +309,19 @@ impl CheckedRunEvidenceReader for FileCheckedRunReader<'_> {
     }
     fn admitted_movement(&mut self, seq: u64) -> Result<Option<Movement>, String> {
         generated_artifacts::read_movement(self.evidence,seq).map(Some)
+    }
+    fn admitted_candidates(&mut self, sequences: &[u64]) -> Result<Vec<Movement>, String> {
+        let Some(&first) = sequences.first() else { return Ok(Vec::new()); };
+        // The fold already selected these outbounds in ledger order. Reuse
+        // one cursor per batch, never a cached grant or a payload verdict.
+        let mut scan = Self::open(self.evidence, first.checked_sub(1))?;
+        let mut rows = Vec::with_capacity(sequences.len());
+        for &seq in sequences {
+            if seq < scan.next_seq { return Err("unordered write candidates".into()); }
+            if seq > scan.next_seq { scan.project_through(seq - 1)?; }
+            rows.push(scan.movement(seq)?.ok_or("a run-record write candidate left the durable ledger")?);
+        }
+        Ok(rows)
     }
     fn visit_admitted_prefix(&mut self, before_seq: u64, visitor: &mut dyn FnMut(&Movement) -> Result<(), String>) -> Result<(), String> {
         let mut prefix = FileCheckedRunReader::open(self.evidence, None)?;

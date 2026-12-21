@@ -102,6 +102,7 @@ async fn run_provider_life(
             let committed_awaited_results = Box::pin(restore_completed_provider_sources(&ctx, &descriptor, &handoff_session,
                 &runtime_auth, &mut driver, &active_controls, &interrupted_effects, committed_before)).await?;
             drop(timer);
+            recover_failed_deferred_turns(&ctx, &mut deferred_turns, committed_before)?;
             Ok(committed_awaited_results)
         },
     ).await?;
@@ -171,7 +172,7 @@ async fn run_provider_life(
 
     let mut delayed = BTreeMap::<u64, crate::recovery_delay::RecoveryDelay>::new();
     let mut last_work = tokio::time::Instant::now();
-    loop {
+    'reader: loop {
         if ctx.cancel.is_cancelled() {
             finish_active_controls(&active_controls).await;
             control_task.abort();
@@ -206,24 +207,21 @@ async fn run_provider_life(
                 retry_at = tokio::time::Instant::now();
                 break;
             }
-            match prepare_deferred_provider_turn(&ctx, &descriptor, &deferred.run, deferred, &active_controls).await {
-                Ok(DeferredTurnReadiness::AwaitingSessionSettlement) => {
+            match prepare_or_close_deferred(&ctx, &descriptor, deferred, &active_controls).await? {
+                Some(DeferredTurnReadiness::AwaitingSessionSettlement) => {
                     let delay = delayed.entry(seq).or_default();
                     delay.defer(tokio::time::Instant::now());
                     retry_at = retry_at.min(delay.deadline().expect("just deferred"));
                     checked_waiter = true;
                 }
-                Ok(DeferredTurnReadiness::Ready(turn)) => {
+                Some(DeferredTurnReadiness::Ready(turn)) => {
                     ready_deferred = Some((seq, turn));
                     break;
                 }
-                Err(error) => {
-                    if !ctx.cancel.is_cancelled() {
-                        let message = format!("provider could not resume queued movement {seq}: {error}");
-                        report_provider_source_failure(&ctx, &deferred.run, seq, &message).await
-                            .map_err(|failure| format!("{message}; recording the failure also failed: {failure}"))?;
-                    }
-                    return Err(error);
+                None => {
+                    deferred_turns.remove(&seq);
+                    delayed.remove(&seq);
+                    continue 'reader;
                 }
             }
         }

@@ -1105,3 +1105,38 @@ test("a Vertex provider binds exactly one declared credential and a provider sta
   expect(JSON.parse(denied.text).error.message).toStartWith("Provider HTTP 403: ");
   expect(denied.text).toContain("Billing is disabled for this project.");
 });
+
+test("SSE silence uses the declared transport budget even for remote CLI providers", async () => {
+  const { streamStallSeconds } = await import("../src/stream-timeout.ts");
+  const settings = config("https://api.anthropic.com", { adapter: "claude-cli" });
+  settings.limits.request_timeout_ms = 600000;
+  expect(streamStallSeconds(settings.limits)).toBe(600);
+  settings.limits.request_timeout_ms = 300001;
+  expect(streamStallSeconds(settings.limits)).toBe(301);
+});
+
+test("a stalled HTTP response fails as a retryable upstream stream, not an incomplete answer", async () => {
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch() {
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(": connected\n\n")); },
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  servers.push(upstream);
+  const settings = config(`http://127.0.0.1:${upstream.port}/v1`);
+  settings.limits.request_timeout_ms = 1000;
+  const bridge = await spawnBridge(settings);
+  const response = await fetch(`${bridge.origin}/v1/responses`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "test-model", stream: true, input: "hello" }),
+  });
+  const events = (await response.text()).split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+  const terminal = events.filter(e => ["response.failed", "response.incomplete", "response.completed"].includes(e.type));
+  expect(terminal).toHaveLength(1);
+  expect(terminal[0].type).toBe("response.failed");
+  expect(terminal[0].response.retryable).toBe(true);
+  expect(terminal[0].response.error.code).toBe("server_error");
+  expect(terminal[0].response.error.message).toContain("upstream_stall_timeout");
+}, 10000);

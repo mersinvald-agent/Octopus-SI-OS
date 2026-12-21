@@ -30,7 +30,6 @@
     "src/responses/truncated-stop-reason.ts#isTruncatedStopReason",
     "src/server/responses/collaboration.ts#buildToolBridgeMaps",
     "src/lib/destination-policy.ts#assertProviderDestinationAllowed,providerDestinationResolvedError",
-    "src/lib/local-upstream.ts#isLocalUpstream",
     "src/lib/client-retry-after.ts#formatClientRetryAfter",
     "src/lib/redact.ts#redactSecretString",
     "src/lib/gcp-adc.ts#parseGcpCredentialJson",
@@ -57,6 +56,7 @@
     "upstream/patches/caller-context.patch",
     "upstream/patches/opencode-go-argon-wire.patch",
     "upstream/patches/google-safety-settings.patch",
-    "upstream/patches/google-completion.patch"
+    "upstream/patches/google-completion.patch",
+    "upstream/patches/stream-stall.patch"
   ]
 }

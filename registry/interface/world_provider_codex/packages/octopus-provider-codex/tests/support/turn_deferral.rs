@@ -135,3 +135,88 @@ async fn deferred_message_uses_the_same_snapshot_chain_after_restart() {
         assert_eq!(ready.envelope.metadata().unwrap().artifact_binding_refs, vec![current.source_artifact.clone()]);
     }
 }
+
+fn journal_test_message(ctx: &InterfaceLiftContext, seq: u64) {
+    let file = artifact(&ctx.var_dir.join("input"), "operator.message", json!({"prompt":format!("input {seq}")}));
+    let turn = QueuedTurn { seq, envelope: InterfaceInvocationEnvelope {
+        artifact: cache_artifact(ctx, &file), artifact_file: file,
+        artifact_binding_payloads: vec![], metadata: Some(runtime_metadata()),
+    }};
+    let row = movement(seq, MovementKind::InterfaceOutbound,
+        Endpoint::Interface(InterfaceId::new("world_operator")),
+        Endpoint::Interface(ctx.interface.clone()), turn.envelope.artifact.clone());
+    if seq == 0 { write_movements(&ctx.movements_path, &[row]); }
+    else { append_movement(&ctx.movements_path, &row); }
+    persist_deferred_provider_turn(ctx, &RunId::new("run-a"), &turn).unwrap();
+}
+
+#[tokio::test]
+async fn deferred_refusal_retires_only_after_admission_and_allows_next_input() {
+    let root = tempfile::tempdir().unwrap();
+    let descriptor = descriptor();
+    let mut ctx = context(root.path(), &descriptor);
+    let mut record: serde_json::Value = serde_json::from_slice(&pinned_test_run_record()).unwrap();
+    record["checkpoints"][0]["interface_binding"] = json!({
+        "interface":descriptor.id, "config":{"artifact_policy":{"mode":"allow","names":["turn.error"],"namespaces":[]}}
+    });
+    record["checkpoints"][0]["outbound_interface_bindings"] = json!([]);
+    ctx.root_slots.insert("run_records_root".into(), root.path().into());
+    std::fs::write(root.path().join("run-a.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    journal_test_message(&ctx, 0);
+    let mut turns = load_deferred_provider_turns(&ctx, &descriptor).unwrap();
+    turns.get_mut(&0).unwrap().release = Some(DeferredProviderTurnRelease::SettledEnvelope { observed_ledger_next_seq: 0 });
+    let controls = ActiveTurnControls::default();
+    assert!(prepare_or_close_deferred(&ctx, &descriptor, &turns[&0], &controls).await.is_err());
+    assert!(deferred_provider_turn_path(&ctx, 0).exists());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    ctx.arrivals = tx;
+    let verify = async {
+        let arrival = rx.recv().await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&arrival.artifact.read_payload_bytes().unwrap()).unwrap();
+        assert_eq!(payload["label"], "turn.error");
+        assert_eq!(payload["additional_details"]["source_movement_seq"], 0);
+        assert_eq!(payload["will_retry"], false);
+        assert!(deferred_provider_turn_path(&ctx, 0).exists());
+        append_movement(&ctx.movements_path, &movement(1, MovementKind::InterfaceArrival,
+            Endpoint::Interface(descriptor.id.clone()), Endpoint::Interface(InterfaceId::new("system_worker_test")),
+            cache_artifact(&ctx, &arrival.artifact)));
+        arrival.verdict_tx.unwrap().send(octopus_ledger::DeliveryVerdict::Admitted {seq: 1}).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(prepare_or_close_deferred(&ctx, &descriptor, &turns[&0], &controls), verify)
+    }).await.unwrap();
+    assert!(result.unwrap().is_none());
+    assert!(!deferred_provider_turn_path(&ctx, 0).exists());
+
+    journal_test_message(&ctx, 2);
+    let completed = artifact(&root.path().join("completed"), "interface.artifact.output", json!({
+        "label":"interface.artifact.output", "codex_continuity":continuity(1, None),
+        "session_context":{"schema_version":3,"provider_interface":descriptor.id,"artifacts":[]},
+    }));
+    append_movement(&ctx.movements_path, &movement(3, MovementKind::InterfaceArrival,
+        Endpoint::Interface(descriptor.id.clone()), Endpoint::Interface(InterfaceId::new("system_worker_test")),
+        cache_artifact(&ctx, &completed)));
+    let remaining = load_deferred_provider_turns(&ctx, &descriptor).unwrap();
+    assert_eq!(remaining.keys().copied().collect::<Vec<_>>(), vec![2]);
+    assert!(matches!(prepare_or_close_deferred(&ctx, &descriptor, &remaining[&2], &controls).await.unwrap(),
+        Some(DeferredTurnReadiness::Ready(turn)) if turn.seq == 2));
+}
+
+#[test]
+fn deferred_restart_retires_exact_terminal_failure_without_resubmission() {
+    let root = tempfile::tempdir().unwrap();
+    let descriptor = descriptor();
+    let ctx = context(root.path(), &descriptor);
+    journal_test_message(&ctx, 0);
+    journal_test_message(&ctx, 1);
+    let error = materialize_failed_source_error(&ctx, 0, "original failure before restart").unwrap();
+    append_movement(&ctx.movements_path, &movement(2, MovementKind::InterfaceArrival,
+        Endpoint::Interface(descriptor.id.clone()), Endpoint::Interface(InterfaceId::new("system_worker_test")),
+        cache_artifact(&ctx, &error)));
+    let mut turns = load_deferred_provider_turns(&ctx, &descriptor).unwrap();
+    recover_failed_deferred_turns(&ctx, &mut turns, 3).unwrap();
+    assert_eq!(turns.keys().copied().collect::<Vec<_>>(), vec![1]);
+    assert!(!deferred_provider_turn_path(&ctx, 0).exists());
+    assert_eq!(load_deferred_provider_turns(&ctx, &descriptor).unwrap().len(), 1);
+}

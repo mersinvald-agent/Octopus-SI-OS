@@ -1,0 +1,27 @@
+--- a/src/bridge/sse.ts
++++ b/src/bridge/sse.ts
+@@ -1676,14 +1676,19 @@
+             // barrier is not awaited on the stall-timeout kill path. The in-memory store is
+             // already updated; only a crash between here and the queued write loses it,
+             // which is the pre-#1926 status quo for an already-abnormal termination.
+-            rememberProxyIncomplete(proxyIncompleteContext, "upstream_stall_timeout");
+-            emit("response.incomplete", {
++            // A stalled transport is not a model stop. Let the native client
++            // apply its stream retry budget, including an explicit zero.
++            const error = {
++              type: "server_error", code: "server_error",
++              message: "upstream_stall_timeout: no upstream activity for " + stallSec + " seconds",
++            };
++            emit("response.failed", {
+               response: {
+-                ...responseSnapshot("incomplete", finishedItems),
+-                incomplete_details: { reason: "upstream_stall_timeout" },
++                ...responseSnapshot("failed", finishedItems),
++                error, last_error: error, retryable: true,
+               },
+             });
+-            reportTerminal("incomplete");
++            reportTerminal("failed");
+             cancelUpstreamOnce();
+             terminated = true;
+             emitDone();

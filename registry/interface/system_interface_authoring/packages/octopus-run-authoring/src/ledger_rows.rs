@@ -111,9 +111,21 @@ mod tests {
             if *full { assert_eq!(meta.grant.tools, vec![format!("permission-{i}")]); }
             else { assert!(meta.grant.tools.is_empty()); }
         }
+        let end = reader.next_sequence();
+        let sequences = [0, 2, 3, 5];
+        let batch = reader.admitted_candidates(&sequences).unwrap();
+        for (row, seq) in batch.iter().zip(sequences) {
+            assert_eq!(row, &reader.admitted_movement(seq).unwrap().unwrap());
+            let metadata = row.invocation_metadata.as_ref().unwrap().invocation().unwrap();
+            assert_eq!(metadata.grant.tools, vec![format!("permission-{seq}")]);
+        }
+        assert_eq!(reader.next_sequence(), end);
+        assert!(reader.admitted_candidates(&[2, 1]).is_err());
+        assert!(reader.admitted_candidates(&[2, end]).is_err());
         assert!(!first_metadata.is_empty());
         for file in first_metadata { std::fs::write(file, b"wrong content").unwrap(); }
         let mut reader = FileCheckedRunReader::open(&evidence, None).unwrap();
+        assert!(reader.admitted_candidates(&[0, 2]).is_err());
         assert!(reader.movement_for_chain(0, std::slice::from_ref(&writer), None).is_err());
     }
 

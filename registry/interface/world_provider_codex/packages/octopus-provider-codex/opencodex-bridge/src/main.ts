@@ -25,7 +25,7 @@ import {
 import {
   assertProviderDestinationAllowed,
 } from "../node_modules/@bitkyc08/opencodex/src/lib/destination-policy.ts";
-import { isLocalUpstream } from "../node_modules/@bitkyc08/opencodex/src/lib/local-upstream.ts";
+import { streamStallSeconds } from "./stream-timeout.ts";
 import { redactSecretString } from "../node_modules/@bitkyc08/opencodex/src/lib/redact.ts";
 import { parseGcpCredentialJson } from "../node_modules/@bitkyc08/opencodex/src/lib/gcp-adc.ts";
 import { googleVertexLocationConfigError } from "../node_modules/@bitkyc08/opencodex/src/providers/google-vertex-location.ts";
@@ -593,7 +593,7 @@ function deliver(
   maps: ReturnType<typeof buildToolBridgeMaps>,
   budget: TranslatorBudget,
   abort: AbortController,
-  stallTimeoutSec: number | undefined,
+  stallTimeoutSec: number,
   cleanup: () => void,
 ): Promise<Response> | Response {
   const options = {
@@ -750,9 +750,7 @@ async function responsesRequest(request: Request, config: BridgeConfig): Promise
     return formatErrorResponse(isTranslatorBudgetExceededError(error) ? 413 : error instanceof AntigravityAccountError ? 401 : 400,
       error instanceof AntigravityAccountError ? "authentication_error" : "invalid_request_error", message);
   }
-  const stallTimeoutSec = isLocalUpstream(config.provider.base_url)
-    ? Math.ceil(config.limits.request_timeout_ms / 1000)
-    : undefined;
+  const stallTimeoutSec = streamStallSeconds(config.limits);
   if (parsed._webSearch && toolChoiceToolPredicate(parsed.options.toolChoice)(buildWebSearchTool())) {
     cleanup();
     budget.dispose();
