@@ -54,11 +54,10 @@ pub fn scan_worker_interface_policies(
     let mut policies = BTreeMap::new();
     let mut refusals = BTreeMap::new();
     for (_name, descriptor) in interfaces {
-        let sidecar = interface_root
-            .join(descriptor.id.as_str())
-            .join("policy.json");
+        let relative = Path::new(descriptor.id.as_str()).join("policy.json");
+        let sidecar = interface_root.join(&relative);
         let is_worker = interface_is_worker_pin(descriptor);
-        let bytes = match std::fs::read(&sidecar) {
+        let bytes = match octopus_file_storage::regular::read_under(interface_root, &relative) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if is_worker {

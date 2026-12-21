@@ -204,7 +204,7 @@ pub fn form_interface_runtime_disposition(
     interface_root: &Path,
     worker_policy_loaded: bool,
 ) -> Result<InterfaceRuntimeDisposition, String> {
-    let life_declared = interface_life_declared(instance, interface_root);
+    let life_declared = interface_life_declared(instance, interface_root)?;
     let external_reader = instance.has_interface_driver();
     if life_declared && !external_reader {
         return Err(format!(
@@ -239,11 +239,14 @@ pub fn form_interface_runtime_disposition(
     }
 }
 
-fn interface_life_declared(instance: &InterfaceDescriptor, interface_root: &Path) -> bool {
-    interface_root
-        .join(instance.id.as_str())
-        .join("life.json")
-        .is_file()
+fn interface_life_declared(instance: &InterfaceDescriptor, interface_root: &Path) -> Result<bool, String> {
+    let relative = Path::new(instance.id.as_str()).join("life.json");
+    let path = interface_root.join(&relative);
+    match octopus_file_storage::regular::open_regular_under(interface_root, &relative) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect '{}': {e}", path.display())),
+    }
 }
 
 impl InterfaceType {

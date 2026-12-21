@@ -36,18 +36,21 @@ pub fn load_interface_activation_file_for_interface(
     registry_root: &Path,
     interface: &InterfaceId,
 ) -> Result<LoadedInterfaceActivationFile, String> {
-    load_interface_activation_file_in_dir(
-        &registry_root.join("interface").join(interface.as_str()),
-        interface,
-    )
+    let relative = Path::new("interface")
+        .join(interface.as_str())
+        .join("activation.json");
+    load_interface_activation_file_under(registry_root, &relative, interface.as_str())
 }
 
 pub fn load_interface_activation_file_in_dir(
     interface_dir: &Path,
     interface: &InterfaceId,
 ) -> Result<LoadedInterfaceActivationFile, String> {
-    let path = interface_dir.join("activation.json");
-    load_interface_activation_file_at(&path, interface.as_str())
+    load_interface_activation_file_under(
+        interface_dir,
+        Path::new("activation.json"),
+        interface.as_str(),
+    )
 }
 
 pub fn load_interface_activation_files(
@@ -71,11 +74,17 @@ pub fn load_interface_activation_files(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path().join("activation.json");
-        if !path.exists() {
-            continue;
+        let relative = Path::new(&dir_name).join("activation.json");
+        let path = interface_root.join(&relative);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
         }
-        files.push(load_interface_activation_file_at(&path, &dir_name)?);
+        files.push(load_interface_activation_file_under(
+            interface_root,
+            &relative,
+            &dir_name,
+        )?);
     }
     Ok(files)
 }
@@ -123,11 +132,13 @@ pub fn load_validated_interface_activation_files(
     Ok(files)
 }
 
-fn load_interface_activation_file_at(
-    path: &Path,
+fn load_interface_activation_file_under(
+    root: &Path,
+    relative: &Path,
     expected_interface: &str,
 ) -> Result<LoadedInterfaceActivationFile, String> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let path = root.join(relative);
+    let bytes = octopus_file_storage::regular::read_under(root, relative).map_err(|e| {
         format!(
             "{}: required interface activation is missing or unreadable: {e}",
             path.display()
@@ -139,9 +150,9 @@ fn load_interface_activation_file_at(
             path.display()
         )
     })?;
-    validate_interface_activation_file(&descriptor, path, expected_interface)?;
+    validate_interface_activation_file(&descriptor, &path, expected_interface)?;
     Ok(LoadedInterfaceActivationFile {
-        path: path.to_path_buf(),
+        path,
         descriptor,
     })
 }

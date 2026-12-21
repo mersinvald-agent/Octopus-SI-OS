@@ -22,6 +22,7 @@ thiserror.workspace = true
 # Portable interface descriptor/manifest/invocation-envelope data. `octopus-interfaces` stays
 # data-only and has no heavy `octopus-core` coupling.
 octopus-interfaces = { path = "../octopus-interfaces" }
+octopus-file-storage = { path = "../octopus-file-storage" }
 # The spine id newtypes the activation loader + driver surface speak in (`InterfaceId`,
 # `ArtifactId`).
 octopus-descriptors = { path = "../octopus-descriptors" }

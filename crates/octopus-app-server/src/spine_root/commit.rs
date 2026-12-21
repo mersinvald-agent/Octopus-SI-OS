@@ -42,7 +42,7 @@ impl Inputs {
         for entry in std::fs::read_dir(path).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             if entry.file_name() == COORDINATION_DIRECTORY { continue; }
-            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            let kind = checked_type(&entry).map_err(|error| error.to_string())?;
             if kind.is_file() && (recursive || entry.path().extension().is_some_and(|extension| extension == "json")) {
                 self.files.insert(entry.path());
                 if !recursive {
@@ -50,8 +50,6 @@ impl Inputs {
                 }
             } else if recursive && kind.is_dir() {
                 self.files_in(&entry.path(), true)?;
-            } else if recursive && kind.is_symlink() {
-                return Err(format!("verifier dependency '{}' is a symbolic link", entry.path().display()));
             }
         }
         Ok(())
@@ -156,7 +154,18 @@ pub(super) fn acquire(owner: &RegistryRunGrantResolver, record: &octopus_run_rec
             let Some(expected) = snapshot.source_file_hashes.get(path) else {
                 return Err("admission registry snapshot no longer matches its source files".into());
             };
-            let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+            let bytes = if before.ee_files.contains(path) {
+                let relative = path
+                    .strip_prefix(&owner.ee_instances_root)
+                    .map_err(|error| error.to_string())?;
+                octopus_file_storage::regular::read_under(&owner.ee_instances_root, relative)
+            } else {
+                let relative = path
+                    .strip_prefix(&owner.registry_root)
+                    .map_err(|error| error.to_string())?;
+                octopus_file_storage::regular::read_under(&owner.registry_root, relative)
+            }
+            .map_err(|error| error.to_string())?;
             if ContentHash::of_bytes(&bytes) != *expected {
                 return Err("admission registry snapshot no longer matches its source files".into());
             }

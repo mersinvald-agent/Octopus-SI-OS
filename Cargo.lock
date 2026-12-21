@@ -5375,6 +5375,7 @@ name = "octopus-interface-projection"
 version = "0.1.2"
 dependencies = [
  "octopus-descriptors",
+ "octopus-file-storage",
  "octopus-interfaces",
  "octopus-ledger",
  "octopus-policy",

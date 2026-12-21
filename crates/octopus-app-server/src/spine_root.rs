@@ -255,6 +255,74 @@ const REGISTRY_DESCRIPTOR_KINDS: [&str; 7] = [
     "ee_template",
 ];
 
+pub(super) fn checked_type(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::FileType> {
+    let kind = entry.file_type()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if entry.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other(format!("reparse point '{}'", entry.path().display())));
+        }
+    }
+    if !kind.is_dir() && !kind.is_file() {
+        return Err(std::io::Error::other(format!("expected regular file or directory at '{}'", entry.path().display())));
+    }
+    Ok(kind)
+}
+
+pub(super) fn check_directory(path: &Path) -> std::io::Result<()> {
+    let clean: PathBuf = path.components().collect();
+    match std::fs::symlink_metadata(&clean) {
+        Ok(meta) if meta.is_dir() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(std::io::Error::other(format!("reparse point '{}'", path.display())));
+                }
+            }
+            Ok(())
+        }
+        Ok(_) => Err(std::io::Error::other(format!("expected directory at '{}'", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e)
+    }
+}
+
+pub(super) fn walk_registry(registry_root: &Path, mut fold_file: impl FnMut(PathBuf) -> std::io::Result<()>) -> std::io::Result<()> {
+    check_directory(registry_root)?;
+    for kind in REGISTRY_DESCRIPTOR_KINDS {
+        let kind_root = registry_root.join(kind);
+        check_directory(&kind_root)?;
+        let packages = match std::fs::read_dir(&kind_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for package in packages {
+            let package = package?;
+            if package.file_name() == octopus_file_storage::publication::COORDINATION_DIRECTORY {
+                continue;
+            }
+            if !checked_type(&package)?.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(package.path())? {
+                let file = file?;
+                if checked_type(&file)?.is_file() {
+                    fold_file(file.path())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn check_fingerprint(registry: &Path, ee: &Path) -> std::io::Result<()> {
+    registry_descriptor_fingerprint(registry, ee, &mut RegistryFileCache::default()).map(|_| ())
+}
+
 fn registry_descriptor_fingerprint(
     registry_root: &Path,
     ee_instances_dir: &Path,
@@ -263,14 +331,17 @@ fn registry_descriptor_fingerprint(
     use std::hash::{Hash, Hasher};
     let mut file_count: u64 = 0;
     let mut digest: u128 = 0;
-    let mut fold_file = |path: PathBuf| -> std::io::Result<()> {
+    let mut fold_file = |root: &Path, path: PathBuf| -> std::io::Result<()> {
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             return Ok(());
         }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         let observed_before_read = std::time::SystemTime::now();
-        let metadata = std::fs::metadata(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)?;
         if !metadata.is_file() {
-            return Ok(());
+            return Err(std::io::Error::other("descriptor is not a regular file"));
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut hasher);
@@ -290,7 +361,9 @@ fn registry_descriptor_fingerprint(
             cached.content_hash
         } else {
             #[cfg(unix)]
-            let content_hash = ContentHash::of_bytes(&std::fs::read(&path)?);
+            let content_hash = ContentHash::of_bytes(
+                &octopus_file_storage::regular::read_under(root, relative)?,
+            );
             #[cfg(windows)]
             let content_hash = {
                 use std::io::Read;
@@ -318,35 +391,14 @@ fn registry_descriptor_fingerprint(
         file_count += 1;
         Ok(())
     };
-    for kind in REGISTRY_DESCRIPTOR_KINDS {
-        let kind_root = registry_root.join(kind);
-        let packages = match std::fs::read_dir(&kind_root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for package in packages {
-            let package = package?;
-            if package.file_name() == octopus_file_storage::publication::COORDINATION_DIRECTORY {
-                continue;
-            }
-            if !package.file_type()?.is_dir() {
-                continue;
-            }
-            for file in std::fs::read_dir(package.path())? {
-                let file = file?;
-                if file.file_type()?.is_file() {
-                    fold_file(file.path())?;
-                }
-            }
-        }
-    }
+    walk_registry(registry_root, |path| fold_file(registry_root, path))?;
+    check_directory(ee_instances_dir)?;
     match std::fs::read_dir(ee_instances_dir) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    fold_file(entry.path())?;
+                if checked_type(&entry)?.is_file() {
+                    fold_file(ee_instances_dir, entry.path())?;
                 }
             }
         }
@@ -364,6 +416,7 @@ struct PersistedEeInstances {
 }
 
 fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeInstances, String> {
+    check_directory(ee_instances_dir).map_err(|e| e.to_string())?;
     let entries = match std::fs::read_dir(ee_instances_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -384,7 +437,7 @@ fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeIns
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let file_type = match entry.file_type() {
+        let file_type = match checked_type(&entry) {
             Ok(file_type) => file_type,
             Err(error) => {
                 loaded.issues.push(format!(
@@ -411,7 +464,11 @@ fn load_persisted_ee_instances(ee_instances_dir: &Path) -> Result<PersistedEeIns
             continue;
         }
         let expected = EeId::new(stem);
-        let bytes = match std::fs::read(&path) {
+        let file_name = entry.file_name();
+        let bytes = match octopus_file_storage::regular::read_under(
+            ee_instances_dir,
+            Path::new(&file_name),
+        ) {
             Ok(bytes) => bytes,
             Err(error) => {
                 loaded.issues.push(format!(
@@ -1225,14 +1282,15 @@ impl LoadedRegistrySnapshot {
 
     fn load(registry_root: &Path, ee_instances_dir: &Path) -> Result<Self, String> {
         let mut files = RegistryFileCache::default();
-        let _ = registry_descriptor_fingerprint(registry_root, ee_instances_dir, &mut files);
+        let before = registry_descriptor_fingerprint(registry_root, ee_instances_dir, &mut files).map_err(|e| e.to_string())?;
         let ee_instances = load_persisted_ee_instances(ee_instances_dir)?;
         let packages = RegistryPackages::load(registry_root)
             .map_err(|error| format!("artifact-arrival registry read failed: {error}"))?;
         let mut snapshot = Self::from_packages(packages, ee_instances)?;
-        if registry_descriptor_fingerprint(registry_root, ee_instances_dir, &mut files).is_ok() {
-            snapshot.source_file_hashes = Arc::new(files.content_hashes());
+        if registry_descriptor_fingerprint(registry_root, ee_instances_dir, &mut files).map_err(|e| e.to_string())? != before {
+            return Err("registry changed during snapshot load".into());
         }
+        snapshot.source_file_hashes = Arc::new(files.content_hashes());
         Ok(snapshot)
     }
 
@@ -1894,11 +1952,12 @@ fn load_referenced_descriptor<T: Descriptor>(
     {
         return Err(format!("invalid {} registry identity: {name:?}", T::KIND));
     }
-    let file = registry_root
-        .join(T::KIND)
+    let relative = Path::new(T::KIND)
         .join(name)
         .join(format!("{}.json", T::KIND));
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let file = registry_root.join(&relative);
+    let bytes = octopus_file_storage::regular::read_under(registry_root, &relative)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     let descriptor: T = parse_strict(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
     if let Some(declared) = descriptor.declared_name() {
         if declared != name {
@@ -2065,8 +2124,11 @@ impl PreparedVerification for PreparedRegistryVerification {
 pub async fn build_embedded_spine(
     mut config: SpineRootConfig,
 ) -> Result<EmbeddedRuntime, Box<dyn std::error::Error>> {
+    check_directory(&config.registry_root)?;
     config.registry_root = std::fs::canonicalize(&config.registry_root)?;
     let root = &config.registry_root;
+    let mut registry_files = RegistryFileCache::default();
+    let before = registry_descriptor_fingerprint(root, &config.ee_instances_root, &mut registry_files)?;
     let packages = RegistryPackages::load(root)
         .map_err(|error| format!("loading registry packages failed: {error}"))?;
     for diagnostic in crate::registry_reference_graph::ceiling_reference_diagnostics(
@@ -2076,9 +2138,10 @@ pub async fn build_embedded_spine(
         eprintln!("{diagnostic}");
     }
     let mut persisted_ee_instances = load_persisted_ee_instances(&config.ee_instances_root)?;
-    let mut registry_files = RegistryFileCache::default();
-    let boot_fingerprint =
-        registry_descriptor_fingerprint(&config.registry_root, &config.ee_instances_root, &mut registry_files).ok();
+    let boot_fingerprint = Some(registry_descriptor_fingerprint(root, &config.ee_instances_root, &mut registry_files)?);
+    if boot_fingerprint != Some(before) {
+        return Err("registry changed during embedded boot".into());
+    }
     let (ee_tree, bootstrap_ee, mut topology_issues) = registry_ee_state(
         &packages.ee_templates,
         &packages.graph,

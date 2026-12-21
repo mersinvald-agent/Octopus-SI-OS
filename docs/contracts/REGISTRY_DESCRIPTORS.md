@@ -116,3 +116,20 @@ hardcoded into the runtime as the one allowed to change the registry.
 
 A new kind means a descriptor shape, a fail-closed loader, and declared
 behavior - never an engine branch that knows the kind by name.
+
+### Filesystem boundary for registry formation
+
+In an installed registry the registry root, kind directories and package
+directories must be actual directories. Descriptor JSON and sidecars (including
+worker policy, activation and life) must be regular files. A link, reparse point
+or special file at an inspected entry is not an absent or optional descriptor.
+Ancestor directory aliases *above* the declared root (for example `/tmp` ->
+`/private/tmp` or a symlinked home prefix) are permitted; the fail-closed
+no-symlink boundary begins at each declared root (`registry_root`,
+`ee_instances_root`, `run_records_root`) and applies to the root itself and
+every relative component beneath it.
+Use an ordinary file replacement through the publication protocol instead.
+The same restriction applies to EE and run inputs to candidate validation.
+Candidate validation copies the readable inputs before inspecting prefixes;
+only opaque non-input assets can be referenced by private staging links on
+Unix. These links do not authorize linked descriptors in the source registry.

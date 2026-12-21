@@ -333,29 +333,29 @@ struct PackageInputs {
 impl PackageInputs {
     fn load(registry_root: &Path) -> Result<Self, String> {
         let interface_load = load_kind::<InterfaceDescriptor>(
-            &registry_root.join("interface"),
+            registry_root,
             RegistryNodeKind::Interface,
             false,
         )?;
         let tool_load = load_kind::<ToolDescriptor>(
-            &registry_root.join("tool"),
+            registry_root,
             RegistryNodeKind::Tool,
             false,
         )?;
         let wek_load = load_kind::<WorkerEnvKindSpec>(
-            &registry_root.join("worker_environment_kind"),
+            registry_root,
             RegistryNodeKind::WorkerEnvironmentKind,
             false,
         )?;
         let ee_load = load_kind::<EeTemplateDescriptor>(
-            &registry_root.join("ee_template"),
+            registry_root,
             RegistryNodeKind::EeTemplate,
             false,
         )?;
         let mark_load =
-            load_kind::<MarkDescriptor>(&registry_root.join("mark"), RegistryNodeKind::Mark, true)?;
+            load_kind::<MarkDescriptor>(registry_root, RegistryNodeKind::Mark, true)?;
         let verifier_load = load_kind::<VerifierDescriptor>(
-            &registry_root.join("verifier"),
+            registry_root,
             RegistryNodeKind::Verifier,
             true,
         )?;
@@ -369,14 +369,13 @@ impl PackageInputs {
         let kind = components.next().and_then(|v| v.to_str()).ok_or("missing registry kind")?;
         let Some(folder) = components.next().and_then(|v| v.to_str()) else { return Ok(()); };
         if folder == octopus_file_storage::publication::COORDINATION_DIRECTORY { return Ok(()); }
-        let dir = registry.join(kind).join(folder);
         match kind {
-            "interface" => self.interface_load.refresh(&dir, RegistryNodeKind::Interface, folder),
-            "tool" => self.tool_load.refresh(&dir, RegistryNodeKind::Tool, folder),
-            "worker_environment_kind" => self.wek_load.refresh(&dir, RegistryNodeKind::WorkerEnvironmentKind, folder),
-            "ee_template" => self.ee_load.refresh(&dir, RegistryNodeKind::EeTemplate, folder),
-            "mark" => self.mark_load.refresh(&dir, RegistryNodeKind::Mark, folder),
-            "verifier" => self.verifier_load.refresh(&dir, RegistryNodeKind::Verifier, folder),
+            "interface" => self.interface_load.refresh(registry, RegistryNodeKind::Interface, folder),
+            "tool" => self.tool_load.refresh(registry, RegistryNodeKind::Tool, folder),
+            "worker_environment_kind" => self.wek_load.refresh(registry, RegistryNodeKind::WorkerEnvironmentKind, folder),
+            "ee_template" => self.ee_load.refresh(registry, RegistryNodeKind::EeTemplate, folder),
+            "mark" => self.mark_load.refresh(registry, RegistryNodeKind::Mark, folder),
+            "verifier" => self.verifier_load.refresh(registry, RegistryNodeKind::Verifier, folder),
             "artifact" => {}
             _ => return Err(format!("unknown candidate registry kind '{kind}'")),
         }
@@ -386,6 +385,7 @@ impl PackageInputs {
 
 impl RegistryPackages {
     pub(crate) fn load(registry_root: &Path) -> Result<Self, String> {
+        crate::spine_root::walk_registry(registry_root, |_| Ok(())).map_err(|e| e.to_string())?;
         Self::form(registry_root, PackageInputs::load(registry_root)?)
     }
 
@@ -627,6 +627,24 @@ pub struct RegistryCandidateValidation {
 }
 
 impl RegistryValidationRoots {
+    fn root_and_relative<'a>(&'a self, path: &Path) -> Result<(&'a Path, PathBuf), String> {
+        normal_absolute_path(path)?;
+        for root in [
+            &self.registry_root,
+            &self.ee_instances_root,
+            &self.run_records_root,
+        ] {
+            normal_absolute_path(root)?;
+            if let Ok(relative) = path.strip_prefix(root) {
+                return Ok((root.as_path(), relative.to_path_buf()));
+            }
+        }
+        Err(format!(
+            "candidate path '{}' is outside the declared registry, EE and run roots",
+            path.display()
+        ))
+    }
+
     fn relative_target(&self, path: &Path) -> Result<PathBuf, String> {
         normal_absolute_path(path)?;
         for (name, root) in [
@@ -715,11 +733,21 @@ impl RegistryCandidateStage<'_> {
 pub fn validate_registry_candidate_with_inspector(
     roots: &RegistryValidationRoots,
     writes: &[RegistryCandidateWrite],
+    inspect: impl FnMut(usize, &RegistryCandidateStage<'_>) -> Result<(), String>,
+) -> Result<RegistryCandidateValidation, String> {
+    validate_prefixes(roots, writes, true, inspect)
+}
+
+fn validate_prefixes(
+    roots: &RegistryValidationRoots,
+    writes: &[RegistryCandidateWrite],
+    incremental: bool,
     mut inspect: impl FnMut(usize, &RegistryCandidateStage<'_>) -> Result<(), String>,
 ) -> Result<RegistryCandidateValidation, String> {
     let mut targets = BTreeSet::new();
     for write in writes {
         roots.relative_target(&write.path)?;
+        let (source_root, source_relative) = roots.root_and_relative(&write.path)?;
         if !targets.insert(write.path.clone()) {
             return Err(format!(
                 "candidate repeats target '{}'",
@@ -728,7 +756,10 @@ pub fn validate_registry_candidate_with_inspector(
         }
         let before = match std::fs::symlink_metadata(&write.path) {
             Ok(metadata) if metadata.is_file() => {
-                Some(std::fs::read(&write.path).map_err(|error| error.to_string())?)
+                Some(
+                    octopus_file_storage::regular::read_under(source_root, &source_relative)
+                        .map_err(|error| error.to_string())?,
+                )
             }
             Ok(_) => {
                 return Err(format!(
@@ -774,7 +805,7 @@ pub fn validate_registry_candidate_with_inspector(
         if relative.starts_with("runs") {
             view.refresh_run_record(&path)?;
         }
-        let (stage, snapshot) = view.inspect(index + 1, Some(&relative))?;
+        let (stage, snapshot) = view.inspect(index + 1, incremental.then_some(relative.as_path()))?;
         stages.push(stage);
         inspect(index + 1, &RegistryCandidateStage { roots: &prospective, snapshot: &snapshot })?;
     }
@@ -911,8 +942,11 @@ impl CandidateView {
             inputs: None,
         };
         normal_absolute_path(&roots.registry_root)?;
+        crate::spine_root::check_directory(&roots.registry_root).map_err(|e| e.to_string())?;
         normal_absolute_path(&roots.ee_instances_root)?;
+        crate::spine_root::check_directory(&roots.ee_instances_root).map_err(|e| e.to_string())?;
         normal_absolute_path(&roots.run_records_root)?;
+        crate::spine_root::check_directory(&roots.run_records_root).map_err(|e| e.to_string())?;
         std::fs::create_dir(view.root.join("registry")).map_err(|error| error.to_string())?;
         for kind in [
             "interface",
@@ -924,14 +958,27 @@ impl CandidateView {
             "verifier",
         ] {
             view.copy_directory(
+                &roots.registry_root,
                 &roots.registry_root.join(kind),
                 &view.root.join("registry").join(kind),
                 if kind == "verifier" { usize::MAX } else { 1 },
                 kind == "verifier",
             )?;
         }
-        view.copy_directory(&roots.ee_instances_root, &view.root.join("ee"), 0, false)?;
-        view.copy_directory(&roots.run_records_root, &view.root.join("runs"), 0, false)?;
+        view.copy_directory(
+            &roots.ee_instances_root,
+            &roots.ee_instances_root,
+            &view.root.join("ee"),
+            0,
+            false,
+        )?;
+        view.copy_directory(
+            &roots.run_records_root,
+            &roots.run_records_root,
+            &view.root.join("runs"),
+            0,
+            false,
+        )?;
         for entry in std::fs::read_dir(view.root.join("runs")).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;
             if entry
@@ -948,12 +995,14 @@ impl CandidateView {
 
     fn copy_directory(
         &self,
+        source_root: &Path,
         source: &Path,
         target: &Path,
         depth: usize,
         copy_all_files: bool,
     ) -> Result<(), String> {
         std::fs::create_dir(target).map_err(|error| error.to_string())?;
+        crate::spine_root::check_directory(source).map_err(|e| e.to_string())?;
         let entries = match std::fs::read_dir(source) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -963,21 +1012,20 @@ impl CandidateView {
             let entry = entry.map_err(|error| error.to_string())?;
             let path = entry.path();
             let target = target.join(entry.file_name());
-            let kind = entry.file_type().map_err(|error| error.to_string())?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?.file_attributes() & 0x400 != 0 {
-                    return Err(format!("candidate input '{}' is a reparse point", path.display()));
-                }
-            }
+            let kind = crate::spine_root::checked_type(&entry).map_err(|e| e.to_string())?;
             if kind.is_dir() && (depth > 0 || cfg!(windows)) {
-                self.copy_directory(&path, &target, depth.saturating_sub(1), copy_all_files)?;
+                self.copy_directory(
+                    source_root,
+                    &path,
+                    &target,
+                    depth.saturating_sub(1),
+                    copy_all_files,
+                )?;
             } else if kind.is_file()
                 && (cfg!(windows) || copy_all_files
                     || path.extension().and_then(|value| value.to_str()) == Some("json"))
             {
-                self.copy_observed_file(&path, &target)?;
+                self.copy_observed_file(source_root, &path, &target)?;
             } else {
                 #[cfg(unix)]
                 retained_link(&path, &target)?;
@@ -988,18 +1036,25 @@ impl CandidateView {
         Ok(())
     }
 
-    fn copy_observed_file(&self, source: &Path, target: &Path) -> Result<(), String> {
+    fn copy_observed_file(
+        &self,
+        source_root: &Path,
+        source: &Path,
+        target: &Path,
+    ) -> Result<(), String> {
         use std::io::Read;
         let observed = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
         if !observed.is_file() {
             return Err(format!("candidate input '{}' is not a regular file", source.display()));
         }
-        #[cfg(unix)]
-        let mut input = std::fs::File::open(source).map_err(|error| error.to_string())?;
-        #[cfg(windows)]
-        let mut input = octopus_file_storage::windows::open_regular(source).map_err(|error| error.to_string())?;
+        let relative = source
+            .strip_prefix(source_root)
+            .map_err(|error| error.to_string())?;
+        let mut input = octopus_file_storage::regular::open_regular_under(source_root, relative)
+            .map_err(|error| error.to_string())?;
         let opened = input.metadata().map_err(|error| error.to_string())?;
-        if !opened.is_file() || opened.len() != observed.len()
+        if octopus_file_storage::metadata::FileStamp::of(&opened) != octopus_file_storage::metadata::FileStamp::of(&observed)
+            || !opened.is_file() || opened.len() != observed.len()
             || opened.modified().map_err(|error| error.to_string())?
                 != observed.modified().map_err(|error| error.to_string())?
         {
@@ -1010,7 +1065,8 @@ impl CandidateView {
         let copied = std::io::copy(&mut (&mut input).take(limit), &mut output)
             .map_err(|error| error.to_string())?;
         let current = std::fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-        if copied != observed.len() || !current.is_file() || current.len() != observed.len()
+        if octopus_file_storage::metadata::FileStamp::of(&current) != octopus_file_storage::metadata::FileStamp::of(&observed)
+            || copied != observed.len() || !current.is_file() || current.len() != observed.len()
             || current.modified().map_err(|error| error.to_string())?
                 != observed.modified().map_err(|error| error.to_string())?
         {
@@ -1024,6 +1080,13 @@ impl CandidateView {
         let relative = parent
             .strip_prefix(&self.root)
             .map_err(|error| error.to_string())?;
+        let source_root = if relative.starts_with("registry") {
+            &self.roots.registry_root
+        } else if relative.starts_with("ee") {
+            &self.roots.ee_instances_root
+        } else {
+            &self.roots.run_records_root
+        };
         let mut current = self.root.clone();
         for part in relative.components() {
             current.push(part);
@@ -1031,7 +1094,7 @@ impl CandidateView {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     let source = std::fs::read_link(&current).map_err(|error| error.to_string())?;
                     std::fs::remove_file(&current).map_err(|error| error.to_string())?;
-                    self.copy_directory(&source, &current, 0, false)?;
+                    self.copy_directory(source_root, &source, &current, 0, false)?;
                 }
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => return Err("candidate parent is not a directory".into()),
@@ -1214,11 +1277,12 @@ fn retained_link(source: &Path, target: &Path) -> Result<(), String> {
 }
 
 fn load_kind<T: Descriptor>(
-    root: &Path,
+    registry_root: &Path,
     kind: RegistryNodeKind,
     optional_root: bool,
 ) -> Result<KindLoad<T>, String> {
-    let entries = match std::fs::read_dir(root) {
+    let root = registry_root.join(T::KIND);
+    let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if optional_root && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(KindLoad {
@@ -1264,7 +1328,7 @@ fn load_kind<T: Descriptor>(
         let Some(folder) = dir.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        match read_descriptor::<T>(&dir, folder) {
+        match read_descriptor::<T>(registry_root, folder) {
             Ok(descriptor) => loaded.push((DescriptorName::new(format!("{}/{folder}", T::KIND)), descriptor)),
             Err(reason) => { unavailable.insert(RegistryNode::new(kind, folder), reason); }
         }
@@ -1275,9 +1339,12 @@ fn load_kind<T: Descriptor>(
     })
 }
 
-fn read_descriptor<T: Descriptor>(dir: &Path, folder: &str) -> Result<T, String> {
-    let path = dir.join(format!("{}.json", T::KIND));
-    let bytes = std::fs::read(&path)
+fn read_descriptor<T: Descriptor>(registry_root: &Path, folder: &str) -> Result<T, String> {
+    let relative = Path::new(T::KIND)
+        .join(folder)
+        .join(format!("{}.json", T::KIND));
+    let path = registry_root.join(&relative);
+    let bytes = octopus_file_storage::regular::read_under(registry_root, &relative)
         .map_err(|error| format!("descriptor '{}' cannot be read: {error}", path.display()))?;
     let descriptor = octopus_descriptors::parse_strict::<T>(&bytes)
         .map_err(|error| format!("descriptor '{}' is invalid: {error}", path.display()))?;
@@ -1290,7 +1357,7 @@ fn read_descriptor<T: Descriptor>(dir: &Path, folder: &str) -> Result<T, String>
 }
 
 impl<T: Descriptor> KindLoad<T> {
-    fn refresh(&mut self, dir: &Path, kind: RegistryNodeKind, folder: &str) {
+    fn refresh(&mut self, registry_root: &Path, kind: RegistryNodeKind, folder: &str) {
         let node = RegistryNode::new(kind, folder);
         let name = DescriptorName::new(format!("{}/{folder}", T::KIND));
         self.unavailable.remove(&node);
@@ -1298,8 +1365,9 @@ impl<T: Descriptor> KindLoad<T> {
             Ok(i) => { self.loaded.remove(i); i }
             Err(i) => i,
         };
+        let dir = registry_root.join(T::KIND).join(folder);
         if matches!(dir.try_exists(), Ok(false)) { return; }
-        match read_descriptor::<T>(dir, folder) {
+        match read_descriptor::<T>(registry_root, folder) {
             Ok(value) => self.loaded.insert(index, (name, value)),
             Err(reason) => { self.unavailable.insert(node, reason); }
         }
@@ -1339,8 +1407,9 @@ fn load_artifacts(registry_root: &Path, graph: &mut RegistryReferenceGraph) -> R
             continue;
         };
         let node = RegistryNode::artifact(&id);
-        let path = entry.path().join("artifact.json");
-        let bytes = match std::fs::read(&path) {
+        let relative = Path::new("artifact").join(&id).join("artifact.json");
+        let path = registry_root.join(&relative);
+        let bytes = match octopus_file_storage::regular::read_under(registry_root, &relative) {
             Ok(bytes) => bytes,
             Err(error) => {
                 graph.refuse(
@@ -1645,11 +1714,12 @@ fn load_activation_references(
         }
         let interface_dir = registry_root.join("interface").join(interface.id.as_str());
         let path = interface_dir.join("activation.json");
-        if !path.exists() {
-            continue;
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
         }
-        let loaded = match octopus_interface_projection::load_interface_activation_file_in_dir(
-            &interface_dir,
+        let loaded = match octopus_interface_projection::load_interface_activation_file_for_interface(
+            registry_root,
             &interface.id,
         ) {
             Ok(loaded) => loaded,
@@ -1753,6 +1823,444 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("scratch path has a parent"))
             .expect("scratch dir writes");
         std::fs::write(path, body).expect("scratch file writes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p52_concurrent_equivalence() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let roots = RegistryValidationRoots {
+            registry_root: temp.path().join("registry"),
+            ee_instances_root: temp.path().join("ee"),
+            run_records_root: temp.path().join("runs"),
+        };
+        for kind in [
+            "interface",
+            "tool",
+            "worker_environment_kind",
+            "ee_template",
+        ] {
+            std::fs::create_dir_all(roots.registry_root.join(kind)).unwrap();
+        }
+        write(
+            &roots
+                .registry_root
+                .join("interface/world_present/interface.json"),
+            r#"{"id":"world_present","interface_type":"world","role":"probe","direction":"bidirectional","source_names":["p"],"interface_driver_ref":"probe"}"#,
+        );
+        worker_pin(
+            &roots.registry_root,
+            "system_worker_present",
+            r#"{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":[],"hard_blocked_tools":[]}"#,
+        );
+        write(
+            &roots
+                .registry_root
+                .join("ee_template/existence/ee_template.json"),
+            r#"{"id":"existence","goal_class":"existence","bootstrap_root":true,"allowed_child_ee_templates":["existence"]}"#,
+        );
+        write(
+            &roots.ee_instances_root.join("ee_existence.json"),
+            r#"{"ee_id":"ee_existence","template_name":"existence","parent_ee_id":null,"goal":"existence"}"#,
+        );
+        let run = |id: &str, worker: &str| {
+            json!({"id":id,"worker":worker,"ee":"ee_existence","trace":"trace","status":"idle",
+                "interface_state":{"world_present":{"private":"unrelated-private-payload"}},
+                "checkpoints":[{"id":"wait","run":id,"trace":"trace","epoch":0,"interface_binding":octopus_runtime::AuthoredInterfaceBinding::all("world_present".into())}],"active_checkpoints":["wait"]})
+        };
+        let original = serde_json::to_string(&run("existing", "system_worker_present")).unwrap();
+        write(&roots.run_records_root.join("existing.json"), &original);
+        let new_interface = RegistryCandidateWrite {path:roots.registry_root.join("interface/system_worker_new/interface.json"),
+                content:r#"{"id":"system_worker_new","interface_type":"system","role":"worker","direction":"bidirectional","source_names":["new"]}"#.into(),expected_before_hash:None};
+        let new_policy = RegistryCandidateWrite {path:roots.registry_root.join("interface/system_worker_new/policy.json"),
+                content:r#"{"id":"system_worker_new","ceiling":{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":[],"hard_blocked_tools":[]},"role_artifacts":[]}"#.into(),expected_before_hash:None};
+        let new_run = RegistryCandidateWrite {
+            path: roots.run_records_root.join("new.json"),
+            content: serde_json::to_string(&run("new", "system_worker_new")).unwrap(),
+            expected_before_hash: None,
+        };
+
+        let path = roots
+            .registry_root
+            .join("interface/world_present/interface.json");
+        let valid = std::fs::read(&path).unwrap();
+        let record = octopus_run_record::RunRecord::from_bytes(original.as_bytes()).unwrap();
+        let id = octopus_descriptors::CheckpointId::new("wait");
+        let mut writes = [new_interface, new_policy, new_run];
+        let policy = writes[1].content.clone();
+        let fingerprint =
+            || crate::spine_root::check_fingerprint(&roots.registry_root, &roots.ee_instances_root);
+        let data = temp.path().join("replacement");
+        for mode in [
+            "ordinary",
+            "rename",
+            "replace_link",
+            "broken_policy",
+            "linked",
+        ] {
+            writes[1].content = if mode == "broken_policy" {
+                "{".into()
+            } else {
+                policy.clone()
+            };
+            let mut results = Vec::new();
+            for incremental in [true, false] {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&data, &valid).unwrap();
+                std::fs::write(&path, &valid).unwrap();
+                fingerprint().unwrap();
+                RegistryPackages::load(&roots.registry_root).unwrap();
+                if mode == "linked" {
+                    std::fs::remove_file(&path).unwrap();
+                    std::os::unix::fs::symlink(&data, &path).unwrap();
+                }
+                let mut grants = Vec::new();
+                let result = validate_prefixes(&roots, &writes, incremental, |i, stage| {
+                    grants.push(serde_json::to_value(stage.run_grant(&record, &id)).unwrap());
+                    if i == 0 {
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| match mode {
+                                "rename" => {
+                                    write(&data, "{");
+                                    std::fs::rename(&data, &path).unwrap();
+                                }
+                                "replace_link" => {
+                                    std::fs::remove_file(&path).unwrap();
+                                    std::os::unix::fs::symlink(&data, &path).unwrap();
+                                    write(&data, "{");
+                                }
+                                _ => write(&path, "{"),
+                            });
+                        });
+                    }
+                    assert_eq!(
+                        std::fs::read(
+                            stage
+                                .roots
+                                .registry_root
+                                .join("interface/world_present/interface.json")
+                        )
+                        .unwrap(),
+                        valid
+                    );
+                    Ok(())
+                });
+                if matches!(mode, "linked" | "replace_link") {
+                    assert!(fingerprint().is_err());
+                    assert!(RegistryPackages::load(&roots.registry_root).is_err());
+                }
+                if mode == "linked" {
+                    assert!(result.is_err());
+                    assert!(grants.is_empty());
+                    write(&data, "{");
+                    assert!(CandidateView::new(&roots).is_err());
+                } else {
+                    let report = result.as_ref().unwrap();
+                    assert_eq!(report.safe_to_apply, mode != "broken_policy");
+                    assert_eq!(report.regressions.is_empty(), report.safe_to_apply);
+                    assert_eq!(report.stages.len(), 4);
+                    assert_eq!(grants.len(), 4);
+                    assert!(
+                        grants
+                            .iter()
+                            .all(|grant| grant.to_string().contains("world_present"))
+                    );
+                }
+                results.push((serde_json::to_value(&result).unwrap(), grants));
+            }
+            assert_eq!(results[0], results[1], "{mode}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        for dir in [
+            path.parent().unwrap(),
+            path.parent().unwrap().parent().unwrap(),
+            roots.registry_root.as_path(),
+        ] {
+            let saved = temp.path().join("moved");
+            std::fs::rename(dir, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, dir).unwrap();
+            assert!(RegistryPackages::load(&roots.registry_root).is_err());
+            assert!(fingerprint().is_err());
+            assert!(CandidateView::new(&roots).is_err());
+            std::fs::remove_file(dir).unwrap();
+            std::fs::rename(&saved, dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p52a_symlink_above_root_allowed_and_under_root_rejected() {
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_base = temp.path().join("real");
+        let alias_base = temp.path().join("alias");
+        std::fs::create_dir_all(&real_base).unwrap();
+        symlink(&real_base, &alias_base).unwrap();
+
+        let real_roots = RegistryValidationRoots {
+            registry_root: real_base.join("registry"),
+            ee_instances_root: real_base.join("ee"),
+            run_records_root: real_base.join("runs"),
+        };
+        let aliased_roots = RegistryValidationRoots {
+            registry_root: alias_base.join("registry"),
+            ee_instances_root: alias_base.join("ee"),
+            run_records_root: alias_base.join("runs"),
+        };
+
+        for kind in [
+            "interface",
+            "tool",
+            "worker_environment_kind",
+            "ee_template",
+            "artifact",
+            "mark",
+            "verifier",
+        ] {
+            std::fs::create_dir_all(real_roots.registry_root.join(kind)).unwrap();
+        }
+        write(
+            &real_roots
+                .registry_root
+                .join("interface/world_present/interface.json"),
+            r#"{"id":"world_present","interface_type":"world","role":"probe","direction":"bidirectional","source_names":["p"],"interface_driver_ref":"probe"}"#,
+        );
+        write(
+            &real_roots
+                .registry_root
+                .join("interface/world_present/activation.json"),
+            r#"{"schema_version":1,"interface":"world_present","activations":[{"activation_driver_ref":"probe","enabled":true,"config":{}}]}"#,
+        );
+        write(
+            &real_roots
+                .registry_root
+                .join("interface/world_present/life.json"),
+            r#"{"driver":"probe"}"#,
+        );
+        worker_pin(
+            &real_roots.registry_root,
+            "system_worker_present",
+            r#"{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":[],"hard_blocked_tools":[]}"#,
+        );
+        write(
+            &real_roots
+                .registry_root
+                .join("artifact/artifact-role/artifact.json"),
+            r#"{"id":"artifact-role","label":"context.reference","text":"ok"}"#,
+        );
+        write(
+            &real_roots
+                .registry_root
+                .join("ee_template/existence/ee_template.json"),
+            r#"{"id":"existence","goal_class":"existence","bootstrap_root":true,"allowed_child_ee_templates":["existence"]}"#,
+        );
+        write(
+            &real_roots.ee_instances_root.join("ee_existence.json"),
+            r#"{"ee_id":"ee_existence","template_name":"existence","parent_ee_id":null,"goal":"existence"}"#,
+        );
+        let run_body = |id: &str, worker: &str| {
+            serde_json::to_string(&json!({
+                "id": id,
+                "worker": worker,
+                "ee": "ee_existence",
+                "trace": "trace",
+                "status": "idle",
+                "interface_state": {},
+                "checkpoints": [{
+                    "id": "wait",
+                    "run": id,
+                    "trace": "trace",
+                    "epoch": 0,
+                    "interface_binding": octopus_runtime::AuthoredInterfaceBinding::all("world_present".into())
+                }],
+                "active_checkpoints": ["wait"]
+            }))
+            .unwrap()
+        };
+        let existing_run = run_body("existing", "system_worker_present");
+        write(
+            &real_roots.run_records_root.join("existing.json"),
+            &existing_run,
+        );
+
+        // 1. Symlink directory ABOVE roots MUST succeed across load, fingerprint,
+        // CandidateView, validate_registry_candidate (create + update), and grant inspection.
+        RegistryPackages::load(&aliased_roots.registry_root).unwrap();
+        crate::spine_root::check_fingerprint(
+            &aliased_roots.registry_root,
+            &aliased_roots.ee_instances_root,
+        )
+        .unwrap();
+        CandidateView::new(&aliased_roots).unwrap();
+
+        let existing_iface_path = aliased_roots
+            .registry_root
+            .join("interface/world_present/interface.json");
+        let existing_iface_bytes = std::fs::read(&existing_iface_path).unwrap();
+        let existing_iface_hash =
+            octopus_ledger::ContentHash::of_bytes(&existing_iface_bytes).to_hex();
+        let writes = [
+            RegistryCandidateWrite {
+                path: existing_iface_path,
+                content: r#"{"id":"world_present","interface_type":"world","role":"probe","direction":"bidirectional","source_names":["p","q"],"interface_driver_ref":"probe"}"#.into(),
+                expected_before_hash: Some(existing_iface_hash),
+            },
+            RegistryCandidateWrite {
+                path: aliased_roots
+                    .registry_root
+                    .join("interface/system_worker_new/interface.json"),
+                content: r#"{"id":"system_worker_new","interface_type":"system","role":"worker","direction":"bidirectional","source_names":["new"]}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: aliased_roots
+                    .registry_root
+                    .join("interface/system_worker_new/policy.json"),
+                content: r#"{"id":"system_worker_new","ceiling":{"interfaces":["world_present"],"tools":[],"wek":[],"mark_outcomes":[],"hard_blocked_tools":[]},"role_artifacts":[]}"#.into(),
+                expected_before_hash: None,
+            },
+            RegistryCandidateWrite {
+                path: aliased_roots.run_records_root.join("new.json"),
+                content: run_body("new", "system_worker_new"),
+                expected_before_hash: None,
+            },
+        ];
+        let report = validate_registry_candidate(&aliased_roots, &writes).unwrap();
+        assert!(report.safe_to_apply, "regressions: {:?}", report.regressions);
+        assert!(report.regressions.is_empty());
+
+        let record = octopus_run_record::RunRecord::from_bytes(existing_run.as_bytes()).unwrap();
+        let cp = octopus_descriptors::CheckpointId::new("wait");
+        crate::spine_root::inspect_registry_run_grant(
+            &aliased_roots.registry_root,
+            &aliased_roots.ee_instances_root,
+            &record,
+            &cp,
+        )
+        .unwrap();
+
+        // 2. Symlink AT any root (registry, ee, runs) MUST fail closed.
+        let moved = temp.path().join("moved_root");
+        for (idx, root_dir) in [
+            real_roots.registry_root.as_path(),
+            real_roots.ee_instances_root.as_path(),
+            real_roots.run_records_root.as_path(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::rename(root_dir, &moved).unwrap();
+            symlink(&moved, root_dir).unwrap();
+            assert!(CandidateView::new(&aliased_roots).is_err(), "root idx {idx}");
+            assert!(
+                validate_registry_candidate(&aliased_roots, &writes).is_err(),
+                "validate root idx {idx}"
+            );
+            if idx == 0 {
+                assert!(RegistryPackages::load(&aliased_roots.registry_root).is_err());
+                assert!(
+                    crate::spine_root::check_fingerprint(
+                        &aliased_roots.registry_root,
+                        &aliased_roots.ee_instances_root,
+                    )
+                    .is_err()
+                );
+            } else if idx == 1 {
+                assert!(
+                    crate::spine_root::check_fingerprint(
+                        &aliased_roots.registry_root,
+                        &aliased_roots.ee_instances_root,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    crate::spine_root::inspect_registry_run_grant(
+                        &aliased_roots.registry_root,
+                        &aliased_roots.ee_instances_root,
+                        &record,
+                        &cp,
+                    )
+                    .is_err()
+                );
+            }
+            std::fs::remove_file(root_dir).unwrap();
+            std::fs::rename(&moved, root_dir).unwrap();
+        }
+
+        // 3. Symlink on kind dir, package dir, descriptor files, sidecars, EE file, and run file MUST fail closed.
+        let moved_entry = temp.path().join("moved_entry");
+        for target in [
+            real_roots.registry_root.join("interface"),
+            real_roots.registry_root.join("interface/world_present"),
+            real_roots
+                .registry_root
+                .join("interface/world_present/interface.json"),
+            real_roots
+                .registry_root
+                .join("interface/world_present/activation.json"),
+            real_roots
+                .registry_root
+                .join("interface/world_present/life.json"),
+            real_roots
+                .registry_root
+                .join("interface/system_worker_present/policy.json"),
+            real_roots
+                .registry_root
+                .join("artifact/artifact-role/artifact.json"),
+        ] {
+            std::fs::rename(&target, &moved_entry).unwrap();
+            symlink(&moved_entry, &target).unwrap();
+            assert!(
+                RegistryPackages::load(&aliased_roots.registry_root).is_err(),
+                "load must reject symlink at {}",
+                target.display()
+            );
+            assert!(
+                crate::spine_root::check_fingerprint(
+                    &aliased_roots.registry_root,
+                    &aliased_roots.ee_instances_root,
+                )
+                .is_err(),
+                "fingerprint must reject symlink at {}",
+                target.display()
+            );
+            assert!(
+                CandidateView::new(&aliased_roots).is_err(),
+                "CandidateView must reject symlink at {}",
+                target.display()
+            );
+            std::fs::remove_file(&target).unwrap();
+            std::fs::rename(&moved_entry, &target).unwrap();
+        }
+
+        // EE file symlink
+        let ee_file = real_roots.ee_instances_root.join("ee_existence.json");
+        std::fs::rename(&ee_file, &moved_entry).unwrap();
+        symlink(&moved_entry, &ee_file).unwrap();
+        assert!(
+            crate::spine_root::check_fingerprint(
+                &aliased_roots.registry_root,
+                &aliased_roots.ee_instances_root,
+            )
+            .is_err()
+        );
+        assert!(CandidateView::new(&aliased_roots).is_err());
+        assert!(validate_registry_candidate(&aliased_roots, &writes).is_err());
+        std::fs::remove_file(&ee_file).unwrap();
+        std::fs::rename(&moved_entry, &ee_file).unwrap();
+
+        // Run file symlink
+        let run_file = real_roots.run_records_root.join("existing.json");
+        std::fs::rename(&run_file, &moved_entry).unwrap();
+        symlink(&moved_entry, &run_file).unwrap();
+        assert!(CandidateView::new(&aliased_roots).is_err());
+        assert!(validate_registry_candidate(&aliased_roots, &writes).is_err());
+        std::fs::remove_file(&run_file).unwrap();
+        std::fs::rename(&moved_entry, &run_file).unwrap();
     }
 
     fn candidate_equivalence(count: usize, changes: usize) {

@@ -422,3 +422,97 @@ async fn registry_observation_covers_only_earlier_waiters_and_never_reuses_failu
     assert!(share_registry_observation(&latest, earlier, fail()).await.is_err());
     share_registry_observation(&latest, Instant::now(), ready(Ok(()))).await.unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn commit_acquire_allows_symlink_above_root_and_rejects_symlinks_under_root() {
+    use octopus_runtime::AdmissionSourceGuard;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_base = temp.path().join("real");
+    let alias_base = temp.path().join("alias");
+    std::fs::create_dir_all(&real_base).unwrap();
+    symlink(&real_base, &alias_base).unwrap();
+
+    let real_registry = real_base.join("registry");
+    let real_instances = real_base.join("instances");
+    for kind in REGISTRY_DESCRIPTOR_KINDS {
+        std::fs::create_dir_all(real_registry.join(kind)).unwrap();
+    }
+    write(
+        &real_registry.join("interface/worker/interface.json"),
+        json!({"id":"worker","interface_type":"system","role":"worker","direction":"bidirectional","source_names":["test"]}),
+    );
+    write(
+        &real_registry.join("interface/worker/policy.json"),
+        json!({"id":"worker","ceiling":{"interfaces":["worker"]}}),
+    );
+    write(
+        &real_registry.join("ee_template/root/ee_template.json"),
+        json!({"id":"root","goal_class":"root","bootstrap_root":true,"allowed_interfaces":["worker"],"allowed_child_ee_templates":["root"]}),
+    );
+    write(
+        &real_instances.join("ee_root.json"),
+        json!({"ee_id":"ee_root","template_name":"root","parent_ee_id":null,"goal":"root"}),
+    );
+
+    let aliased_registry = alias_base.join("registry");
+    let aliased_instances = alias_base.join("instances");
+    let owner = RegistryRunGrantResolver {
+        live_registry: Arc::new(RwLock::new(
+            LoadedRegistrySnapshot::load(&aliased_registry, &aliased_instances).unwrap(),
+        )),
+        blobs: Arc::new(Mutex::new(InMemoryBlobs::new())),
+        registry_root: aliased_registry.clone(),
+        ee_instances_root: aliased_instances.clone(),
+    };
+    let record = octopus_run_record::RunRecord::from_bytes(
+        &serde_json::to_vec(&json!({
+            "id":"run","ee":"ee_root","worker":"worker","trace":"guard","status":"running","interface_state":{},
+            "active_checkpoints":["input"],"checkpoints":[{
+                "id":"input","run":"run","trace":"guard","epoch":0,
+                "interface_binding":octopus_policy::AuthoredInterfaceBinding::all(InterfaceId::new("worker")),
+                "artifact_bindings":[],"outbound_interface_bindings":[]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Symlink above roots MUST allow commit::acquire and guard.validate().
+    let guard = commit::acquire(&owner, &record, &[]).unwrap();
+    guard.validate().unwrap();
+    drop(guard);
+
+    // Replacing a descriptor or EE file beneath the root with a symlink MUST fail commit::acquire.
+    let moved = temp.path().join("moved_file");
+    for target in [
+        real_registry.join("interface/worker/policy.json"),
+        real_instances.join("ee_root.json"),
+    ] {
+        std::fs::rename(&target, &moved).unwrap();
+        symlink(&moved, &target).unwrap();
+        assert!(
+            commit::acquire(&owner, &record, &[]).is_err(),
+            "commit::acquire must reject symlink at {}",
+            target.display()
+        );
+        std::fs::remove_file(&target).unwrap();
+        std::fs::rename(&moved, &target).unwrap();
+    }
+
+    // Symlink on the root itself MUST fail commit::acquire.
+    let moved_root = temp.path().join("moved_root");
+    for root_dir in [&real_registry, &real_instances] {
+        std::fs::rename(root_dir, &moved_root).unwrap();
+        symlink(&moved_root, root_dir).unwrap();
+        assert!(
+            commit::acquire(&owner, &record, &[]).is_err(),
+            "commit::acquire must reject symlink root {}",
+            root_dir.display()
+        );
+        std::fs::remove_file(root_dir).unwrap();
+        std::fs::rename(&moved_root, root_dir).unwrap();
+    }
+}

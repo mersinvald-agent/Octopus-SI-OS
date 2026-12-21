@@ -9,6 +9,7 @@ mod compression;
 
 pub mod publication;
 pub mod metadata;
+pub mod regular;
 #[cfg(windows)]
 pub mod windows;
 
