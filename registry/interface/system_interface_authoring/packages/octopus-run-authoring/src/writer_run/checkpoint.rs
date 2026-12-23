@@ -4,7 +4,8 @@ use crate::ledger_rows::replay::proof::{Read as Dependency, Trace};
 // The verifier revision is part of the external pin policy. A digest in the
 // checkpoint directory (or computed from the candidate) is NOT a trust root.
 const VERSION: u32 = 4;
-const MAX: usize = 64 << 20;
+const MAX_IMAGE_BYTES: usize = 256 << 20;
+const MAX_ENVELOPE_BYTES: usize = 256 << 20;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -363,13 +364,20 @@ fn verify_dependencies(
     Ok(())
 }
 
-fn decode(bytes: &[u8], trusted: &str) -> Result<Envelope, String> {
-    let (body, _) = authenticated(bytes, trusted)?;
-    let e: Envelope = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+fn decode_with_projection<'a>(
+    bytes: &'a [u8],
+    trusted: &str,
+) -> Result<(Envelope, Option<&'a [u8]>), String> {
+    let (body, projection) = authenticated(bytes, trusted)?;
+    let e: Envelope = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     if !matches!(e.version, 3 | VERSION) || e.state.pending.is_some() || e.state.unresolved.is_some() {
         return Err("unsupported or unsettled writer checkpoint".into());
     }
-    Ok(e)
+    Ok((e, projection))
+}
+
+fn decode(bytes: &[u8], trusted: &str) -> Result<Envelope, String> {
+    decode_with_projection(bytes, trusted).map(|(e, _)| e)
 }
 
 fn check_prefix(ctx: &InterfaceLiftContext, end: u64, expected: &str) -> Result<blake3::Hasher, String> {
@@ -439,12 +447,12 @@ impl ProviderHandoffSession {
         #[cfg(unix)]
         let mut projection = None;
         if let Some((bytes, digest)) = prior {
-            let e = decode(bytes, digest)?;
+            let (e, prior_image) = decode_with_projection(bytes, digest)?;
             let (_, end, _) = e.state.cursor.ok_or("writer checkpoint lacks cursor")?;
             let hasher = check_prefix(ctx, end, &e.prefix)?;
             if compatible(ctx, c, &e)? {
                 #[cfg(unix)]
-                if let Some(image) = authenticated(bytes, digest)?.1 {
+                if let Some(image) = prior_image {
                     projection = Some((image, e.prefix.clone(), end));
                 }
                 let (state, cap) = resume(ctx, c, e, end, hasher)?;
@@ -485,11 +493,14 @@ impl ProviderHandoffSession {
             state,
         };
         let bytes = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-        if bytes.len() > MAX {
-            return Err("writer checkpoint over budget".into());
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(format!(
+                "writer checkpoint over budget (writer_raw_bytes={}, budget_bytes={MAX_ENVELOPE_BYTES})",
+                bytes.len()
+            ));
         }
         #[cfg(unix)]
-        let (bytes,digest)=package(ctx,bytes,projection)?;
+        let (bytes, digest) = package(ctx, bytes, end, &envelope.prefix, projection)?;
         #[cfg(not(unix))]
         let digest=pin(&bytes);
         let mut destination = self
@@ -683,7 +694,8 @@ impl ProviderHandoffSession {
                     .map(|pin| {
                         let path = carrier(ctx, pin)?;
                         let data = octopus_interfaces::read_artifact_carrier_file_bounded(
-                            path, MAX as u64,
+                            path,
+                            MAX_IMAGE_BYTES as u64,
                         )
                         .map_err(|e| e.to_string())?;
                         Ok::<_, String>((data, pin))
@@ -707,8 +719,11 @@ impl ProviderHandoffSession {
                         .and_then(|_| f.sync_all())
                         .map_err(|e| e.to_string())?,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if octopus_interfaces::read_artifact_carrier_file_bounded(&path, MAX as u64)
-                            .map_err(|e| e.to_string())?
+                        if octopus_interfaces::read_artifact_carrier_file_bounded(
+                            &path,
+                            MAX_IMAGE_BYTES as u64,
+                        )
+                        .map_err(|e| e.to_string())?
                             != bytes
                         {
                             return Err("conflicting writer proof carrier".into());
@@ -730,9 +745,11 @@ pub(super) fn restore_anchored(
     digest: &str,
 ) -> Result<(WriterHistory, Capture), String> {
     let _timer = crate::HandoffTimer::start("bootstrap_writer_history");
-    let bytes =
-        octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx, digest)?, MAX as u64)
-            .map_err(|e| e.to_string())?;
+    let bytes = octopus_interfaces::read_artifact_carrier_file_bounded(
+        carrier(ctx, digest)?,
+        MAX_IMAGE_BYTES as u64,
+    )
+    .map_err(|e| e.to_string())?;
     let e = decode(&bytes, digest)?;
     if !compatible(ctx, c, &e)? {
         return Err("writer checkpoint incompatible with current declaration".into());
@@ -786,37 +803,127 @@ fn extended_trace_preserves_every_distinct_dependency_or_rechecks() {
 
 // One independently pinned byte string. The writer proof and projection
 // cannot be mixed, even across two valid generations for the same interface.
-const FORMAT: &[u8;8] = b"OCTP4901";
-pub(crate) fn split(bytes:&[u8])->Result<(&[u8],Option<&[u8]>),String>{
-    if bytes.first()==Some(&b'{') { return Ok((bytes,None)); }
-    if bytes.len()<16 || !bytes.starts_with(FORMAT){return Err("unknown writer proof format".into())}
-    let n=usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap())).map_err(|_|"oversized writer proof")?;
-    if n==0 || n>=bytes.len()-16 {return Err("truncated writer image".into())}
-    let (a,b)=bytes[16..].split_at(n);
-    Ok((a,Some(b)))
+const FORMAT_LEGACY: &[u8; 8] = b"OCTP4901";
+const FORMAT_COMPACT: &[u8; 8] = b"OCTP4902";
+
+fn compress_envelope(writer: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut encoder = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(writer.len() / 3),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(writer).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
 }
-fn authenticated<'a>(bytes:&'a [u8],trusted:&str)->Result<(&'a [u8],Option<&'a [u8]>),String>{
-    if bytes.len()>MAX || pin(bytes)!=trusted {return Err("invalid pinned writer image".into())}
+
+fn decompress_envelope(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut dec = flate2::read::DeflateDecoder::new(bytes);
+    let mut out = Vec::new();
+    (&mut dec)
+        .take(MAX_ENVELOPE_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() > MAX_ENVELOPE_BYTES {
+        return Err(format!(
+            "writer envelope bounds exceeded (decoded_bytes>{MAX_ENVELOPE_BYTES}, compressed_bytes={}, budget_bytes={MAX_ENVELOPE_BYTES})",
+            bytes.len()
+        ));
+    }
+    if dec.total_in() != bytes.len() as u64 {
+        return Err("trailing writer envelope bytes".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn split(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, [u8]>, Option<&[u8]>), String> {
+    if bytes.first() == Some(&b'{') {
+        return Ok((std::borrow::Cow::Borrowed(bytes), None));
+    }
+    if bytes.len() < 16 {
+        return Err("unknown writer proof format".into());
+    }
+    let compressed = if bytes.starts_with(FORMAT_COMPACT) {
+        true
+    } else if bytes.starts_with(FORMAT_LEGACY) {
+        false
+    } else {
+        return Err("unknown writer proof format".into());
+    };
+    let n = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+        .map_err(|_| "oversized writer proof")?;
+    if n == 0 || n >= bytes.len() - 16 {
+        return Err("truncated writer image".into());
+    }
+    let (a, b) = bytes[16..].split_at(n);
+    if compressed {
+        let writer = decompress_envelope(a)?;
+        Ok((std::borrow::Cow::Owned(writer), Some(b)))
+    } else {
+        Ok((std::borrow::Cow::Borrowed(a), Some(b)))
+    }
+}
+
+fn authenticated<'a>(
+    bytes: &'a [u8],
+    trusted: &str,
+) -> Result<(std::borrow::Cow<'a, [u8]>, Option<&'a [u8]>), String> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "pinned writer image over budget (total_bytes={}, budget_bytes={MAX_IMAGE_BYTES})",
+            bytes.len()
+        ));
+    }
+    if pin(bytes) != trusted {
+        return Err("invalid pinned writer image".into());
+    }
     split(bytes)
 }
 
 #[cfg(unix)]
-fn package(ctx:&InterfaceLiftContext,writer:Vec<u8>,prior:Option<(&[u8],String,u64)>)->Result<(Vec<u8>,String),String>{
-    let envelope:Envelope=serde_json::from_slice(&writer).map_err(|e|e.to_string())?;
-    let (_,end,_)=envelope.state.cursor.ok_or("no checkpoint position")?;
-    let mut bytes=FORMAT.to_vec();
-    bytes.extend_from_slice(&(writer.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&writer);
-    let max_row=ctx.required_host_io_limits()?.max_control_frame_bytes.max(1024);
-    let bytes=crate::checkpoint_image::issue(ctx,end,&envelope.prefix,max_row,bytes,prior)?;
-    if bytes.len()>MAX{return Err("writer image over budget".into())}
-    let digest=pin(&bytes);
-    Ok((bytes,digest))
+fn package(
+    ctx: &InterfaceLiftContext,
+    writer: Vec<u8>,
+    end: u64,
+    prefix: &str,
+    prior: Option<(&[u8], String, u64)>,
+) -> Result<(Vec<u8>, String), String> {
+    let writer_raw_bytes = writer.len();
+    let compressed_writer = compress_envelope(&writer)?;
+    let writer_bytes = compressed_writer.len();
+    let mut bytes = Vec::with_capacity(16 + writer_bytes);
+    bytes.extend_from_slice(FORMAT_COMPACT);
+    bytes.extend_from_slice(&(writer_bytes as u64).to_le_bytes());
+    bytes.extend_from_slice(&compressed_writer);
+    let header_and_writer_bytes = bytes.len();
+    let max_row = ctx
+        .required_host_io_limits()?
+        .max_control_frame_bytes
+        .max(1024);
+    let bytes = crate::checkpoint_image::issue(ctx, end, prefix, max_row, bytes, prior)?;
+    let image_bytes = bytes.len().saturating_sub(header_and_writer_bytes);
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "writer image over budget (total_bytes={}, writer_bytes={writer_bytes}, writer_raw_bytes={writer_raw_bytes}, image_bytes={image_bytes}, budget_bytes={MAX_IMAGE_BYTES})",
+            bytes.len()
+        ));
+    }
+    let digest = pin(&bytes);
+    Ok((bytes, digest))
 }
 #[cfg(unix)]
-pub(crate) fn load_projection(ctx:&InterfaceLiftContext, trusted:&str,head:&octopus_ledger::frontier::Cut,index:&mut crate::ProviderLedgerEvidenceIndex)->Result<bool,String>{
-    let data=octopus_interfaces::read_artifact_carrier_file_bounded(carrier(ctx,trusted)?,MAX as u64).map_err(|e|e.to_string())?;
-    let e = decode(&data, trusted)?;
+pub(crate) fn load_projection(
+    ctx: &InterfaceLiftContext,
+    trusted: &str,
+    head: &octopus_ledger::frontier::Cut,
+    index: &mut crate::ProviderLedgerEvidenceIndex,
+) -> Result<bool, String> {
+    let data = octopus_interfaces::read_artifact_carrier_file_bounded(
+        carrier(ctx, trusted)?,
+        MAX_IMAGE_BYTES as u64,
+    )
+    .map_err(|e| e.to_string())?;
+    let (e, projection) = decode_with_projection(&data, trusted)?;
     if e.version != VERSION {
         return Err("writer image version mismatch".into());
     }
@@ -829,32 +936,65 @@ pub(crate) fn load_projection(ctx:&InterfaceLiftContext, trusted:&str,head:&octo
     if !compatible(ctx, &config, &e)? {
         return Err("writer image incompatible with current declaration".into());
     }
-    let bytes = split(&data)?.1.ok_or("writer image missing projection")?;
-    let expected=e.prefix;
-    let dir=ctx.movements_path.parent().ok_or("ledger parent absent")?.join("metadata");
-    let limit=ctx.required_host_io_limits()?.max_payload_bytes;
+    let bytes = projection.ok_or("writer image missing projection")?;
+    let expected = e.prefix;
+    let dir = ctx
+        .movements_path
+        .parent()
+        .ok_or("ledger parent absent")?
+        .join("metadata");
+    let limit = ctx.required_host_io_limits()?.max_payload_bytes;
     let hashes: Vec<&ContentHash> = e.dependencies.metadata.iter().collect();
     verify_blobs_parallel(&dir, &hashes, limit)?;
-    crate::checkpoint_image::restore(index,head,&expected,bytes)?;
+    crate::checkpoint_image::restore(index, head, &expected, bytes)?;
     Ok(true)
 }
 
 #[test]
-fn image_requires_exact_independent_pin_and_complete_frame(){
-    let mut bytes=FORMAT.to_vec();
-    bytes.extend_from_slice(&2u64.to_le_bytes());
-    bytes.extend_from_slice(b"{}data");
-    let prior=pin(&bytes);
-    assert_eq!(authenticated(&bytes,&prior).unwrap().1.unwrap(),b"data");
-    for i in 0..bytes.len(){
-        assert!(authenticated(&bytes[..i],&prior).is_err());
-        let mut bad=bytes.clone();bad[i]^=1;
-        assert!(authenticated(&bad,&prior).is_err());
+fn image_requires_exact_independent_pin_and_complete_frame() {
+    let mut legacy = FORMAT_LEGACY.to_vec();
+    legacy.extend_from_slice(&2u64.to_le_bytes());
+    legacy.extend_from_slice(b"{}data");
+    let prior = pin(&legacy);
+    let (body, proj) = authenticated(&legacy, &prior).unwrap();
+    assert_eq!(body.as_ref(), b"{}");
+    assert_eq!(proj.unwrap(), b"data");
+    for i in 0..legacy.len() {
+        assert!(authenticated(&legacy[..i], &prior).is_err());
+        let mut bad = legacy.clone();
+        bad[i] ^= 1;
+        assert!(authenticated(&bad, &prior).is_err());
     }
-    bytes.push(0);
-    assert!(authenticated(&bytes,&prior).is_err());
-    assert!(authenticated(&bytes[..bytes.len()-1],&pin(&bytes)).is_err());
-    bytes[8..16].fill(255);
-    assert!(split(&bytes).is_err());
-    assert!(authenticated(b"{}",&pin(b"{}")).unwrap().1.is_none());
+    legacy.push(0);
+    assert!(authenticated(&legacy, &prior).is_err());
+    assert!(authenticated(&legacy[..legacy.len() - 1], &pin(&legacy)).is_err());
+    legacy[8..16].fill(255);
+    assert!(split(&legacy).is_err());
+    assert!(authenticated(b"{}", &pin(b"{}")).unwrap().1.is_none());
+
+    let compressed = compress_envelope(br#"{"version":4,"ok":true}"#).unwrap();
+    let mut compact = FORMAT_COMPACT.to_vec();
+    compact.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    compact.extend_from_slice(&compressed);
+    compact.extend_from_slice(b"proj");
+    let compact_pin = pin(&compact);
+    let (body, proj) = authenticated(&compact, &compact_pin).unwrap();
+    assert_eq!(body.as_ref(), br#"{"version":4,"ok":true}"#);
+    assert_eq!(proj.unwrap(), b"proj");
+    for i in 0..compact.len() {
+        assert!(authenticated(&compact[..i], &compact_pin).is_err());
+        let mut bad = compact.clone();
+        bad[i] ^= 1;
+        assert!(authenticated(&bad, &compact_pin).is_err());
+    }
+    let mut trailing = FORMAT_COMPACT.to_vec();
+    trailing.extend_from_slice(&((compressed.len() + 1) as u64).to_le_bytes());
+    trailing.extend_from_slice(&compressed);
+    trailing.push(0);
+    trailing.extend_from_slice(b"proj");
+    assert!(
+        split(&trailing)
+            .unwrap_err()
+            .contains("trailing writer envelope bytes")
+    );
 }

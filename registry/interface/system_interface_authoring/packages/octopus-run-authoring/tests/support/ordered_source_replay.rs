@@ -412,8 +412,23 @@ async fn exercise_interrupted_source_order(
                 // Seed the independent seal and frontier with a legacy carrier.
                 // Its authenticated history is deliberately unusable: migration
                 // must rebuild, not import the supplied writer state.
+                assert!(bytes.starts_with(b"OCTP4902"));
                 let (body, image) = writer_run::checkpoint::split(bytes).unwrap();
-                let mut legacy: serde_json::Value = serde_json::from_slice(body).unwrap();
+                // A compatible legacy OCTP4901 v4 carrier must restore and upgrade
+                // incrementally to the exact same OCTP4902 digest as a cold fold.
+                let mut legacy_v4 = b"OCTP4901".to_vec();
+                legacy_v4.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                legacy_v4.extend_from_slice(&body);
+                legacy_v4.extend_from_slice(image.unwrap());
+                let legacy_v4_pin = {
+                    let mut hasher = blake3::Hasher::new_derive_key("octopus verified detached writer checkpoint v3");
+                    hasher.update(&legacy_v4);
+                    blake3::Hasher::finalize(&hasher).to_hex().to_string()
+                };
+                let (upgraded_bytes, upgraded_pin) = bootstrap(Some((&legacy_v4, &legacy_v4_pin))).unwrap();
+                assert_eq!(&upgraded_pin, pin);
+                assert_eq!(&upgraded_bytes, bytes);
+                let mut legacy: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 legacy["version"] = serde_json::json!(3);
                 legacy["state"]["current"] = serde_json::json!([]);
                 let body = serde_json::to_vec(&legacy).unwrap();
@@ -509,18 +524,27 @@ async fn exercise_interrupted_source_order(
                 assert_eq!(cold.writer_history.lock().unwrap().len(),1);
                 let (body,projection) = writer_run::checkpoint::split(bytes).unwrap();
                 assert!(projection.is_some());
-                let mut doc: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let mut doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let key = pinned.content.to_hex();
                 let expected = doc["state"]["conflict_preimages"][&key].as_str().unwrap().to_owned();
                 let other = ContentHash::of_bytes(b"not its preimage").to_hex();
                 assert_ne!(expected, other);
                 doc["state"]["conflict_preimages"][&key] = serde_json::json!(&other);
-                let mut forged=bytes.clone();
+                let mut forged_body = body.into_owned();
                 let needle=format!("\"{key}\":\"{expected}\"");
-                let start=body.windows(needle.len()).position(|v|v==needle.as_bytes()).unwrap()+needle.len()-1-expected.len();
-                let offset=body.as_ptr() as usize - bytes.as_ptr() as usize + start;
-                forged[offset..offset+expected.len()].copy_from_slice(other.as_bytes());
-                assert_eq!(serde_json::from_slice::<serde_json::Value>(writer_run::checkpoint::split(&forged).unwrap().0).unwrap(), doc);
+                let start=forged_body.windows(needle.len()).position(|v|v==needle.as_bytes()).unwrap()+needle.len()-1-expected.len();
+                forged_body[start..start+expected.len()].copy_from_slice(other.as_bytes());
+                let forged_compressed = {
+                    use std::io::Write;
+                    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                    enc.write_all(&forged_body).unwrap();
+                    enc.finish().unwrap()
+                };
+                let mut forged = b"OCTP4902".to_vec();
+                forged.extend_from_slice(&(forged_compressed.len() as u64).to_le_bytes());
+                forged.extend_from_slice(&forged_compressed);
+                forged.extend_from_slice(projection.unwrap());
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&writer_run::checkpoint::split(&forged).unwrap().0).unwrap(), doc);
                 assert!(bootstrap(Some((&forged,pin))).is_err());
 
                 {

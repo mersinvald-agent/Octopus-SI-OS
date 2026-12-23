@@ -650,11 +650,11 @@ impl Ledger {
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Image {
-    index: InterfaceArrivalProjection,
-    submitted: Vec<(String, RuntimeCoordinateKey)>,
-    scoped: Vec<(String, RuntimeCoordinateKey)>,
-    unattributed: BTreeSet<String>,
-    arrival_scopes: std::collections::BTreeMap<u64, (u64, String, RuntimeCoordinateKey)>,
+    pub(crate) index: InterfaceArrivalProjection,
+    pub(crate) submitted: Vec<(String, RuntimeCoordinateKey)>,
+    pub(crate) scoped: Vec<(String, RuntimeCoordinateKey)>,
+    pub(crate) unattributed: BTreeSet<String>,
+    pub(crate) arrival_scopes: std::collections::BTreeMap<u64, (u64, String, RuntimeCoordinateKey)>,
 }
 impl Ledger {
     pub(super) fn into_image(self)->Image{
